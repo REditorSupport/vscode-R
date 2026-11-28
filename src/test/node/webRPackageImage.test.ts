@@ -8,6 +8,8 @@ import {
     packageImageBootstrap,
 } from '../../webr/packageImage';
 import { packageDigest } from '../../webr/packageContext';
+import { WebRPackageCapture } from '../../webr/packageCapture';
+import { prepareWebRViewers } from '../../webr/viewers';
 import { prepareNodeWebR } from '../../webr/nodeRuntime';
 import { cp, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -55,6 +57,70 @@ suite('webR read-only package images', function () {
             await assert.rejects(
                 runtime.FS.writeFile('/session-library/fixture/snapshot', new Uint8Array([0])),
             );
+        } finally {
+            runtime?.close();
+            await rm(root, { recursive: true, force: true });
+        }
+    });
+    test('keeps unrelated packages visible and detects same-version in-place rebuilds', async () => {
+        const root = await mkdtemp(path.join(tmpdir(), 'r-catalogue-'));
+        let runtime: WebR | undefined;
+        try {
+            const baseUrl = await prepareNodeWebR(root, (stage) =>
+                cp(path.dirname(require.resolve('webr')), stage, { recursive: true }),
+            );
+            const { WebR: Runtime } = await import('webr');
+            runtime = new Runtime({ baseUrl, interactive: false });
+            await runtime.init();
+            await runtime.FS.mkdir('/tmp/vscode-r-interactive');
+            await prepareWebRViewers(runtime);
+            const warnings: string[] = [];
+            const capture = new WebRPackageCapture(
+                runtime,
+                webcrypto as Pick<Crypto, 'randomUUID' | 'subtle'>,
+                (message) => warnings.push(message),
+            );
+            await capture.start();
+            await runtime.evalRVoid(`
+                dir.create("/testlib")
+                for (pkg in c("workingfixture","linkedfixture")) {
+                    path <- file.path("/testlib", pkg)
+                    dir.create(file.path(path, "Meta"), recursive=TRUE)
+                    writeLines(c(paste("Package:", pkg), "Version: 1.0"), file.path(path,"DESCRIPTION"))
+                    saveRDS(list(), file.path(path,"Meta","package.rds"))
+                    writeLines("export(original)", file.path(path,"NAMESPACE"))
+                }
+                writeLines("outside", "/tmp/outside")
+                stopifnot(file.symlink("/tmp/outside","/testlib/linkedfixture/extra"))
+                .libPaths(c("/testlib", .libPaths()))
+            `);
+            const first = await capture.capture();
+            const original = first?.context.packages.find(
+                (p) => p.name === 'workingfixture',
+            )?.archive;
+            assert.ok(original);
+            assert.equal(
+                first?.context.packages.find((p) => p.name === 'linkedfixture')?.unavailable,
+                true,
+            );
+            assert.equal(first?.archives.size, 1);
+            assert.match(warnings[0], /linkedfixture/);
+            await runtime.evalRVoid(
+                'writeLines("export(replacement)", "/testlib/workingfixture/NAMESPACE")',
+            );
+            const changed = await capture.capture();
+            const replacement = changed?.context.packages.find(
+                (p) => p.name === 'workingfixture',
+            )?.archive;
+            assert.ok(replacement && replacement !== original);
+            await runtime.evalRVoid('unlink("/testlib/workingfixture", recursive=TRUE)');
+            const removed = await capture.capture();
+            assert.ok(removed);
+            assert.equal(
+                removed.context.packages.some((p) => p.name === 'workingfixture'),
+                false,
+            );
+            assert.equal(warnings.length, 1);
         } finally {
             runtime?.close();
             await rm(root, { recursive: true, force: true });

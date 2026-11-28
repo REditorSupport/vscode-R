@@ -17,11 +17,15 @@ export class WebRPackageCapture {
     private readonly bundled = new Map<string, string>();
     private published = new Map<string, { identity: string; archive?: string }>();
     private previous?: string;
+    private catalogue?: string;
+    private failures = new Map<string, string>();
+    private retryAt = 0;
     private revision = 0;
 
     constructor(
         private readonly runtime: WebR,
         private readonly crypto: Pick<Crypto, 'randomUUID' | 'subtle'>,
+        private readonly warn?: (message: string) => void,
     ) {
         this.libraryId = crypto.randomUUID();
     }
@@ -46,34 +50,50 @@ export class WebRPackageCapture {
     ): Promise<WebRPackageContextEvent | undefined> {
         const { packages, attached } = state ?? (await readExecutionLibrary(this.runtime));
         const signature = JSON.stringify([packages, attached]);
-        if (signature === this.previous) {
+        if (signature === this.previous && (!this.failures.size || Date.now() < this.retryAt)) {
             return;
         }
         const next = new Map<string, { identity: string; archive?: string }>();
         const archives = new Map<string, Uint8Array<ArrayBuffer>>();
         const visible: WebRSessionPackage[] = [];
+        const failures = new Map<string, string>();
         for (const pkg of packages) {
             const identity = this.identity(pkg);
-            let archive: string | undefined;
+            const entry: WebRSessionPackage = { name: pkg.name, version: pkg.version };
             if (this.bundled.get(pkg.name) !== identity) {
                 const old = this.published.get(pkg.name);
-                if (old?.identity === identity) {
-                    archive = old.archive;
+                if (old?.identity === identity && old.archive) {
+                    entry.archive = old.archive;
                 } else {
-                    const bytes = await capturePackageImage(this.runtime, pkg);
-                    archive = await packageDigest(bytes, this.crypto);
-                    archives.set(archive, bytes);
+                    try {
+                        const bytes = await capturePackageImage(this.runtime, pkg);
+                        entry.archive = await packageDigest(bytes, this.crypto);
+                        archives.set(entry.archive, bytes);
+                    } catch (error) {
+                        // A nonportable package must not conceal unrelated installs or removals.
+                        entry.unavailable = true;
+                        const message = String(error);
+                        failures.set(pkg.name, message);
+                        if (this.failures.get(pkg.name) !== message) {
+                            this.warn?.(
+                                `Cannot share the files of ${pkg.name} with the language server: ${message}`,
+                            );
+                        }
+                    }
                 }
             }
-            visible.push(
-                archive
-                    ? { name: pkg.name, version: pkg.version, archive }
-                    : { name: pkg.name, version: pkg.version },
-            );
-            next.set(pkg.name, { identity, archive });
+            visible.push(entry);
+            next.set(pkg.name, { identity, archive: entry.archive });
         }
         this.published = next;
         this.previous = signature;
+        this.failures = failures;
+        this.retryAt = Date.now() + 5000;
+        const catalogue = JSON.stringify([visible, attached]);
+        if (catalogue === this.catalogue) {
+            return;
+        }
+        this.catalogue = catalogue;
         return {
             type: 'packageContext',
             context: {

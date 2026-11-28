@@ -30,7 +30,9 @@ function verifiedContext(value: unknown): WebRPackageContext {
                 pkg &&
                 isPackageName(pkg.name) &&
                 typeof pkg.version === 'string' &&
-                (pkg.archive === undefined || isArchiveDigest(pkg.archive)),
+                (pkg.archive === undefined || isArchiveDigest(pkg.archive)) &&
+                (pkg.unavailable === undefined ||
+                    (pkg.unavailable === true && pkg.archive === undefined)),
         )
     ) {
         throw new Error('Invalid webR session package context.');

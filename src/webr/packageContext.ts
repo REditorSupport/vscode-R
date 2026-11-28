@@ -3,6 +3,8 @@ export interface WebRSessionPackage {
     version: string;
     /** Digest of the immutable installed package image. Omitted for bundled R packages. */
     archive?: string;
+    /** Present on the search path, but its bytes could not be shared. */
+    unavailable?: true;
 }
 
 export interface WebRPackageContext {
