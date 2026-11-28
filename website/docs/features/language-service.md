@@ -1,5 +1,7 @@
 # R Language Service
 
+See [webR capabilities](./webr.md) for desktop and browser features.
+
 ## Language server runtime
 
 vscode-R’s webR integration is **experimental**. Its implementation and behavior

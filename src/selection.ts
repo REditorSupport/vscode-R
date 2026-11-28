@@ -4,8 +4,7 @@ import { commands, Position, Range, TextEditor, window, workspace } from 'vscode
 
 import { LineCache } from './lineCache';
 
-export function getWordOrSelection(): string | undefined {
-    const textEditor = window.activeTextEditor;
+export function getWordOrSelection(textEditor = window.activeTextEditor): string | undefined {
     if (!textEditor) {
         return;
     }

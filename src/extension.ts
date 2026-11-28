@@ -2,6 +2,7 @@
 
 // interfaces, functions, etc. provided by vscode
 import { WebRSessionFiles } from './webr/sessionFiles';
+import { createEditorRunCommands } from './editorRunCommands';
 import * as vscode from 'vscode';
 import * as os from 'os';
 import path = require('path');
@@ -99,19 +100,11 @@ export async function activate(
         'r.createRTerm': rTerminal.createRTerm,
 
         // run code from editor in terminal
-        'r.nrow': () => rTerminal.runSelectionOrWord(['nrow']),
-        'r.length': () => rTerminal.runSelectionOrWord(['length']),
-        'r.head': () => rTerminal.runSelectionOrWord(['head']),
-        'r.thead': () => rTerminal.runSelectionOrWord(['t', 'head']),
-        'r.names': () => rTerminal.runSelectionOrWord(['names']),
-        'r.view': () => rTerminal.runSelectionOrWord(['View']),
+        ...createEditorRunCommands((code) => rTerminal.runTextInTerm(code)),
         'r.runSource': () => rTerminal.runSource(false),
         'r.runSelection': (code?: string) =>
             code ? rTerminal.runTextInTerm(code) : rTerminal.runSelection(),
-        'r.runFromLineToEnd': rTerminal.runFromLineToEnd,
-        'r.runFromBeginningToLine': rTerminal.runFromBeginningToLine,
         'r.runSelectionRetainCursor': rTerminal.runSelectionRetainCursor,
-        'r.runCommandWithSelectionOrWord': rTerminal.runCommandWithSelectionOrWord,
         'r.runCommandWithEditorPath': rTerminal.runCommandWithEditorPath,
         'r.runCommand': rTerminal.runCommand,
         'r.runSourcewithEcho': rmarkdown.runSourceWithEcho,

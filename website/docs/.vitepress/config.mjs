@@ -74,6 +74,7 @@ export default defineConfig({
                     { text: 'R Language Service', link: '/features/language-service' },
                     { text: 'Interacting with R terminals', link: '/features/r-terminals' },
                     { text: 'R Interactive (experimental)', link: '/features/r-interactive' },
+                    { text: 'webR capabilities', link: '/features/webr' },
                     { text: 'Interactive viewers', link: '/features/interactive-viewers' },
                     { text: 'Sidebar user interface', link: '/features/sidebar' },
                     { text: 'Plot viewer', link: '/features/plot-viewer' },

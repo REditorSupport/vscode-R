@@ -57,6 +57,51 @@ const command = (id, ...args) => vscode.commands.executeCommand(id, ...args);
 const items = cell => cell.outputs.flatMap(out => out.items);
 const stdout = cell => items(cell).filter(i => i.mime.endsWith('.stdout')).map(i => new TextDecoder().decode(i.data)).join('');
 
+async function editorRunCommands(notebook) {
+    const source = await editor('left <- 10L\nmiddle <- left + 1L\nright <- middle + 1L\nrows_for_test\n');
+    const declared = vscode.extensions.getExtension('REditorSupport.r').packageJSON.contributes.commands;
+    const run = async (id, ...args) => {
+        const descriptor = declared.find(c => c.command === id);
+        assert(descriptor && !descriptor.enablement?.includes('!r.webExtension'), id + ' is disabled in web VS Code.');
+        const index = notebook.cellCount;
+        await vscode.window.showTextDocument(source.document, source.viewColumn, false);
+        await command(id, ...args);
+        await until(() => typeof notebook.cellAt(index)?.executionSummary?.success === 'boolean',
+            id + ' did not finish.');
+        const cell = notebook.cellAt(index);
+        assert(cell.executionSummary.success, id + ' failed: ' +
+            items(cell).map(i => new TextDecoder().decode(i.data)).join(' '));
+        return cell;
+    };
+    source.selection = new vscode.Selection(1, 8, 1, 11);
+    let cell = await run('r.runFromBeginningToLine');
+    assert(cell.document.getText() === 'left <- 10L\nmiddle <- left + 1L', 'Run from beginning should include the entire end line.');
+    await command('r.runCommand', 'rows_for_test <- data.frame(a = 1:7, b = 11:17)');
+    cell = await run('r.runFromLineToEnd');
+    assert(cell.document.getText() === 'middle <- left + 1L\nright <- middle + 1L\nrows_for_test\n', 'Run to end should start at column zero of the selected line.');
+    source.selection = new vscode.Selection(3, 4, 3, 4);
+    for (const [id, expression] of [
+        ['r.nrow','nrow(rows_for_test)'], ['r.length','length(rows_for_test)'],
+        ['r.names','names(rows_for_test)'], ['r.head','head(rows_for_test)'],
+        ['r.thead','t(head(rows_for_test))'], ['r.view','View(rows_for_test)'],
+    ]) {
+        cell = await run(id);
+        assert(cell.document.getText() === expression, id + ' used the wrong word.');
+        if (id === 'r.nrow') assert(stdout(cell).includes('7'), 'Expected seven rows.');
+        if (id === 'r.length') assert(stdout(cell).includes('2'), 'Expected two columns.');
+        if (id === 'r.names') assert(stdout(cell).includes('"b"'), 'Expected the column names.');
+        if (id === 'r.view') {
+            const preview = items(cell).find(x => x.mime === 'application/vnd.vscode-r.display+json');
+            assert(preview && JSON.parse(new TextDecoder().decode(preview.data)).kind === 'table',
+                'View should publish a rich table from the selected object.');
+        }
+    }
+    source.selection = new vscode.Selection(3, 0, 3, 13);
+    cell = await run('r.runCommandWithSelectionOrWord', 'c(nrow($$), length($$))');
+    assert(cell.document.getText() === 'c(nrow(rows_for_test), length(rows_for_test))' &&
+        stdout(cell).includes('7 2'), 'The template should substitute every placeholder.');
+}
+
 async function notebookLanguagePolicy(source, files) {
     const settings = vscode.workspace.getConfiguration('r');
     const previousRuntime = settings.inspect('lsp.runtime')?.globalValue;
@@ -372,6 +417,8 @@ exports.run = async () => {
         ].join('\n'));
         const widget = rich(notebook.cellAt(notebook.cellCount - 1)).find(p => p.kind === 'htmlText');
         assert(widget?.text.includes('html-widget') && widget.text.includes('plotly'), 'A live Plotly widget should retain its JavaScript and data.');
+
+        await editorRunCommands(notebook);
 
         const savedUri = files.uri('transcript.rnb');
         const snapshot = new TextEncoder().encode(JSON.stringify({version:1,metadata:{},cells:[]}));
