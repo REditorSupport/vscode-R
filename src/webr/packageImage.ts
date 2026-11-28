@@ -125,23 +125,67 @@ export async function readExecutionLibrary(
     return JSON.parse(result) as { packages: PackageLocation[]; attached: string[] };
 }
 
+/** The image excludes mtimes and compression headers. It contains sorted relative
+ * names, exact lengths, and every regular file byte in the installed directory. */
+async function readCanonicalPackage(
+    runtime: WebR,
+    path: string,
+    target: string,
+): Promise<Uint8Array<ArrayBuffer>> {
+    const script = `globalThis.Module.vscodeRWritePackageImage(${JSON.stringify(path)},${JSON.stringify(target)})`;
+    try {
+        await runtime.evalRVoid('webr::eval_js(script)', { env: { script } });
+        return new Uint8Array(await runtime.FS.readFile(target));
+    } finally {
+        await runtime.FS.unlink(target).catch(() => undefined);
+    }
+}
+
 export async function capturePackageImage(
     runtime: WebR,
     pkg: PackageLocation,
 ): Promise<Uint8Array<ArrayBuffer>> {
-    const target = '/tmp/vscode-r-interactive/package-image';
-    const script = `globalThis.Module.vscodeRWritePackageImage(${JSON.stringify(pkg.path)},${JSON.stringify(target)})`;
-    try {
-        await runtime.evalRVoid('webr::eval_js(script)', { env: { script } });
-        const bytes = new Uint8Array(await runtime.FS.readFile(target));
-        return new Uint8Array(
-            await new Response(
-                new Blob([bytes]).stream().pipeThrough(new CompressionStream('gzip')),
-            ).arrayBuffer(),
-        );
-    } finally {
-        await runtime.FS.unlink(target).catch(() => undefined);
+    const bytes = await readCanonicalPackage(
+        runtime,
+        pkg.path,
+        '/tmp/vscode-r-interactive/package-image',
+    );
+    return new Uint8Array(
+        await new Response(
+            new Blob([bytes]).stream().pipeThrough(new CompressionStream('gzip')),
+        ).arrayBuffer(),
+    );
+}
+
+/** Compare the private loaded namespace to a session image without loading its code. */
+export async function privatePackageDigest(runtime: WebR, name: string): Promise<string> {
+    const path = await runtime.evalRString('getNamespaceInfo(asNamespace(name), "path")', {
+        env: { name },
+    });
+    const bytes = await readCanonicalPackage(runtime, path, '/tmp/vscode-r-private-package-image');
+    return packageDigest(bytes, globalThis.crypto);
+}
+
+/** Verify the transport digest before decompressing any session data. */
+async function decodePackageImage(
+    bytes: Uint8Array<ArrayBuffer>,
+    archive: string,
+): Promise<Uint8Array<ArrayBuffer>> {
+    if (!isArchiveDigest(archive) || (await packageDigest(bytes, globalThis.crypto)) !== archive) {
+        throw new Error('Invalid webR session package image.');
     }
+    return new Uint8Array(
+        await new Response(
+            new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip')),
+        ).arrayBuffer(),
+    );
+}
+
+export async function sessionPackageDigest(
+    bytes: Uint8Array<ArrayBuffer>,
+    archive: string,
+): Promise<string> {
+    return packageDigest(await decodePackageImage(bytes, archive), globalThis.crypto);
 }
 
 /** Mount a checked, read-only copy of the exact package directory that R installed. */
@@ -150,18 +194,10 @@ export async function mountPackageImage(
     pkg: WebRSessionPackage,
     bytes: Uint8Array<ArrayBuffer>,
 ): Promise<void> {
-    if (
-        !isPackageName(pkg.name) ||
-        !isArchiveDigest(pkg.archive) ||
-        (await packageDigest(bytes, globalThis.crypto)) !== pkg.archive
-    ) {
+    if (!isPackageName(pkg.name) || !pkg.archive) {
         throw new Error('Invalid webR session package image.');
     }
-    const raw = new Uint8Array(
-        await new Response(
-            new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip')),
-        ).arrayBuffer(),
-    );
+    const raw = await decodePackageImage(bytes, pkg.archive);
     const length = new DataView(raw.buffer).getUint32(0, true);
     const startOfData = 4 + length;
     if (startOfData > raw.length) {
