@@ -7,7 +7,10 @@ when available. If it cannot find R, it starts the WebAssembly build of R
 (webR) in a separate worker when you open an R document. Use `webR` to choose
 this runtime explicitly or `native` to require a native installation.
 `r.lsp.enabled` controls both runtimes. Reload the window after changing the
-runtime setting.
+runtime setting. With the default `r.lsp.multiServer = false`, open files share
+one server and the first workspace folder supplies its runtime preference. With
+`r.lsp.multiServer = true`, each workspace folder uses its own preference. If an initialized webR worker
+stops, choose **Retry** to reopen the current documents with a new worker.
 
 The first webR session requires internet access to download the pinned runtime,
 language server and packages. Downloads are cached in extension storage. The

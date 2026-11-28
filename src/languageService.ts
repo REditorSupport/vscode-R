@@ -87,6 +87,63 @@ export class LanguageService implements Disposable {
         }
     }
 
+    /** Retry the same client so it re-registers its providers and reopens current buffers. */
+    private offerWebRRetry(client: CancellableLanguageClient, reason: string): void {
+        const key = [...this.clients].find(([, active]) => active === client)?.[0];
+        if (!key || this.disposed || client.isRunning()) {
+            return;
+        }
+        client.cancelStartup();
+        const generation = client.startupSignal;
+        let attempted = false;
+        let nextDocument: Disposable | undefined;
+        const retry = async () => {
+            if (attempted) {
+                return;
+            }
+            attempted = true;
+            nextDocument?.dispose();
+            if (
+                this.disposed ||
+                this.clients.get(key) !== client ||
+                client.startupSignal !== generation ||
+                client.isRunning() ||
+                this.initSet.has(key)
+            ) {
+                return;
+            }
+            this.startingClients.add(client);
+            try {
+                await client.start();
+            } catch (error) {
+                this.offerWebRRetry(client, String(error));
+            } finally {
+                this.startingClients.delete(client);
+            }
+        };
+        // Per-resource clients already retry on document open. The global client
+        // stays registered with the service even when its connection has closed.
+        if (key === 'global') {
+            nextDocument = workspace.onDidOpenTextDocument((doc) => {
+                if (doc.languageId === 'r' || doc.languageId === 'rmd') {
+                    void retry();
+                }
+            });
+            this.listeners.push(nextDocument);
+        }
+        this.outputChannel.appendLine(`The webR language server stopped: ${reason}`);
+        void window
+            .showErrorMessage(
+                'The webR language server stopped. Restart it for open R documents?',
+                'Retry',
+            )
+            .then((action) => {
+                if (action === 'Retry') {
+                    void retry();
+                }
+            });
+    }
+
     dispose(): Promise<void> {
         return (this.shutdown ??= this.stopLanguageService());
     }
@@ -348,9 +405,16 @@ export class LanguageService implements Disposable {
                     };
                 },
                 closed: () => {
-                    return {
-                        action: CloseAction.DoNotRestart,
-                    };
+                    if (!rPath && !this.disposed && client.isRunning()) {
+                        // The language client unregisters disconnected providers after
+                        // this callback. Offer recovery once that cleanup has finished.
+                        setTimeout(
+                            () => this.offerWebRRetry(client, 'Worker connection closed.'),
+                            0,
+                        );
+                        return { action: CloseAction.DoNotRestart, handled: true };
+                    }
+                    return { action: CloseAction.DoNotRestart };
                 },
             },
         };

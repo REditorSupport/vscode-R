@@ -1,16 +1,6 @@
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import {
-    lstat,
-    mkdir,
-    mkdtemp,
-    readFile,
-    readdir,
-    rename,
-    rm,
-    stat,
-    writeFile,
-} from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { extract } from 'tar';
@@ -77,27 +67,38 @@ async function prepareWorker(stage: string): Promise<void> {
     await writeFile(file, bootstrap + worker.replace(original, portable));
 }
 
-/** Inventory the runtime binaries and lazy VFS files. The download already verified their contents. */
+/** Verify the runtime binaries and lazy VFS contents, including after an editor restart. */
 async function signature(directory: string): Promise<string> {
-    const inventory: string[] = [];
-    async function file(relative: string): Promise<void> {
-        const entry = await stat(path.join(directory, relative));
+    const files = [...assets];
+    async function walk(relative: string): Promise<void> {
+        if (!(await lstat(path.join(directory, relative))).isDirectory()) {
+            throw new InvalidAsset('Invalid webR asset directory: ' + relative);
+        }
+        for (const entry of await readdir(path.join(directory, relative), {
+            withFileTypes: true,
+        })) {
+            const name = relative + '/' + entry.name;
+            if (entry.isDirectory()) {
+                await walk(name);
+            } else {
+                files.push(name);
+            }
+        }
+    }
+    await walk('vfs');
+    const digest = createHash('sha256');
+    for (const relative of files.sort()) {
+        const file = path.join(directory, relative);
+        const entry = await lstat(file);
         if (!entry.isFile()) {
             throw new InvalidAsset('Invalid webR asset: ' + relative);
         }
-        inventory.push(relative + '\0' + entry.size);
+        digest.update(relative).update('\0').update(String(entry.size)).update('\0');
+        for await (const bytes of createReadStream(file)) {
+            digest.update(bytes as Buffer);
+        }
     }
-    async function tree(relative: string): Promise<void> {
-        const entries = await readdir(path.join(directory, relative), { withFileTypes: true });
-        await Promise.all(
-            entries.map((entry) => {
-                const name = relative + '/' + entry.name;
-                return entry.isDirectory() ? tree(name) : file(name);
-            }),
-        );
-    }
-    await Promise.all([...assets.map(file), tree('vfs')]);
-    return createHash('sha256').update(inventory.sort().join('\n')).digest('hex');
+    return digest.digest('hex');
 }
 
 async function state(directory: string): Promise<'missing' | 'ready' | 'incomplete'> {

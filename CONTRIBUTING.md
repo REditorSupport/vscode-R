@@ -90,6 +90,15 @@ VS Code profile. This case uses an unavailable R executable and downloads the
 pinned webR assets. It checks Outline and Go to Definition across two unsaved R
 documents, then edits a declaration and checks the new symbol.
 
+### Releasing the webR language service
+
+The pinned Wasm build of languageserver 0.3.22 predates the exported
+`run_embedded()` entry point. Development builds use checksummed upstream R
+modules with that binary. Before releasing this feature, pin a published Wasm
+package that exports the supported entry point from [languageserver #905](https://github.com/REditorSupport/languageserver/pull/905), remove the temporary source
+overlay, and repeat the desktop and browser open-document tests. The loader
+prefers the exported entry point whenever the selected binary provides it.
+
 ## Testing R Interactive
 
 The [architecture and backend contract](src/interactive/README.md) live beside the implementation. User setup and behavior belong in the [R Interactive documentation page](https://reditorsupport.github.io/vscode-R/features/r-interactive).
