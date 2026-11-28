@@ -81,8 +81,8 @@
   },
   {
     "name": "languageserver",
-    "sourceRevision": "d511cc8007bdf0b1094027479d45443bca874873",
-    "sha256": "ddb7cfe9c2abdf9b008b8ce173b086a2e251245e7ab28419a5a3a5acd6337920",
+    "sourceRevision": "edffffc283df64c805affeddb9ab35736f6ec9e5",
+    "sha256": "5503d3c988faab83aa24b58e634f3bce9abe859a88b90a1c30d97d0eecf1fdde",
     "bundledPath": "src/webr/resources/languageserver.tgz"
   },
   {
