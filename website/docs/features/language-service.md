@@ -31,10 +31,15 @@ session downloads its pinned runtime, supporting packages and development R
 modules. Subsequent starts reuse cached assets. The worker analyzes
 open editor buffers locally, including unsaved changes. Cross-file navigation
 and rename cover open documents served by the same language client. Package
-completion and signatures reflect the language worker's library. Installing
-a package in an Interactive webR session changes that session's execution
-library only. Native R can additionally index closed files and use the
-project's R library.
+completion, help and signatures for a bound webR notebook use read-only images
+of its execution session’s installed packages. After `install.packages("data.table")`,
+`library(data.t…)` and `data.table::` offer that package and its exports.
+`library(data.table)` adds its attached names to unqualified completion.
+The package context refreshes after a cell settles and stays available while the
+next cell is busy. Each session has its own library and search order. Ordinary
+source files keep the workspace context. The execution and analysis workers
+keep separate R objects. Native R can additionally index closed files and use
+the project's R library.
 
 When renaming a project-level symbol with webR, review the edits in VS Code.
 The preview covers open files in the same workspace folder. Closed files can
@@ -265,6 +270,6 @@ workspace preference. `r.lsp.enabled` controls both.
 
 The browser language worker provides Outline, completion, hover, signature
 help and Go to Definition for open buffers, including unsaved edits. It can
-serve requests while Interactive code is running. Package-aware results use
-its own language-service library. Whole-project indexing and tools that launch
+serve requests while Interactive code is running. Bound notebooks share the
+installed-package context of their own execution worker. Whole-project indexing and tools that launch
 a native executable require a workspace extension host with native R.

@@ -116,6 +116,80 @@ async function notebookLanguagePolicy(source, files) {
     }
 }
 
+async function notebookPackageCompletion() {
+    // This document and the execution notebook use distinct language workers.
+    // All three completion checks come from normal VS Code commands, including
+    // while another cell blocks the execution worker.
+    const text = 'probe_ready <- TRUE\ndata.table::fr\nlibrary(data.t)\nsetDTthre';
+    const probes = [
+        {line:1, column:'data.table::fr'.length, label:'fread'},
+        {line:2, column:'library(data.t'.length, label:'data.table'},
+        {line:3, column:'setDTthre'.length, label:'setDTthreads'},
+    ];
+    const labels = async (document, context) => {
+        const result = await command('vscode.executeCompletionItemProvider', document.uri, new vscode.Position(context.line,context.column));
+        return result?.items.map(item => typeof item.label === 'string' ? item.label : item.label.label) ?? [];
+    };
+    const available = async doc => Promise.all(probes.map(async item => (await labels(doc,item)).includes(item.label)));
+    const scope = async (doc, expected) => {
+        await until(async () => {
+            const outline = await command('vscode.executeDocumentSymbolProvider', doc.uri);
+            if (!outline?.some(symbol=>symbol.name==='probe_ready')) {return false;}
+            const actual = await available(doc);
+            return actual.every((value,index) => value === expected[index]);
+        }, 'Incorrect package completions for '+doc.uri.toString()+', expected '+expected.join('/'));
+    };
+    async function notebook() {
+        await command('r.interactive.new');
+        const book = vscode.window.activeNotebookEditor?.notebook;
+        assert(book?.notebookType === 'r-interactive','No active webR notebook');
+        const change = new vscode.WorkspaceEdit();
+        change.set(book.uri,[vscode.NotebookEdit.insertCells(0,[
+            new vscode.NotebookCellData(vscode.NotebookCellKind.Code,text,'r'),
+        ])]);
+        assert(await vscode.workspace.applyEdit(change),'Could not add completion probe to notebook');
+        return book;
+    }
+    const a = await notebook();
+    const input = a.cellAt(0).document;
+    await scope(input, [false,false,false]);
+    await command('r.runCommand','install.packages("data.table")');
+    await scope(input, [true,true,false]);
+    // Use a computed package name. Static parsing of this cell alone cannot
+    // infer which package was put on the evaluation session's search path.
+    await command('r.runCommand','pkg <- paste("data", "table", sep="."); library(pkg, character.only=TRUE)');
+    await scope(input,[true,true,true]);
+    await command('r.runCommand', 'detach(paste0("package:", pkg), character.only=TRUE)');
+    await scope(input,[true,true,false]);
+    await command('r.runCommand','library(pkg, character.only=TRUE)');
+    await scope(input,[true,true,true]);
+
+    const b = await notebook();
+    await scope(b.cellAt(0).document,[false,false,false]);
+    const project = (await editor(text)).document;
+    await scope(project,[false,false,false]);
+
+    await vscode.window.showNotebookDocument(a);
+    if (globalThis.crossOriginIsolated && typeof SharedArrayBuffer !== 'undefined') {
+        const index = a.cellCount;
+        const busy = command('r.runCommand','cat("busy\\n"); repeat { Sys.sleep(0.05) }');
+        try {
+            await until(()=>a.cellCount>index && stdout(a.cellAt(index)).includes('busy'),'Calculation did not start');
+            const response = await Promise.race([
+                available(input),
+                new Promise((_,reject)=>setTimeout(()=>reject(new Error('Completion waited on the execution worker')),8000)),
+            ]);
+            assert(response.every(Boolean),'Lost runtime package completions during calculation.');
+        } finally {
+            await command('r.interactive.interrupt');
+            await busy;
+        }
+    }
+    await command('r.interactive.restart');
+    await scope(input,[false,false,false]);
+    console.log('Verified session-installed packages, attached exports, isolation and restart in browser completion.');
+}
+
 exports.run = async () => {
     const files = testFiles();
     try {
@@ -226,6 +300,7 @@ exports.run = async () => {
         await command('r.runCommand','exists("held_value", inherits = FALSE)');
         assert(stdout(reopened.cellAt(1)).includes('FALSE'), 'Reopening retained stale R state.');
         await notebookLanguagePolicy(first, files);
+        await notebookPackageCompletion();
         console.log('Verified webR language features, R Interactive execution, files, and transcript reopening.');
     } finally {
         await command('r.interactive.stopAll');

@@ -1,9 +1,11 @@
+import { DesktopWebRPackageSource } from './webRPackageStore';
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
 import { randomUUID } from 'crypto';
 import { AgentClient } from './client';
 import {
+    identifier,
     AgentConfig,
     AgentSnapshot,
     DEFAULT_MAX_ASSET_BYTES,
@@ -1796,6 +1798,17 @@ export class InteractiveManager
         }
     }
 
+    private updateLanguageEnvironment(target: session.Session, manifest: SessionManifest): void {
+        if (manifest.provider === 'webr' && manifest.capabilities.webRPackageContext) {
+            target.webRPackageSource ??= new DesktopWebRPackageSource(
+                path.join(this.root, identifier(manifest.id)),
+                manifest.generation,
+            );
+            target.webRPackageSource.update(manifest.webRPackageRevision);
+        }
+        session.updateSessionLanguageEnvironment(target, manifest.rPath, manifest.libraryPaths);
+    }
+
     private registerTarget(client: AgentClient): session.Session {
         const manifest = client.manifest;
         const target = session.registerSessionTransport(
@@ -1813,7 +1826,7 @@ export class InteractiveManager
         target.pid = String(manifest.rPid ?? '');
         target.rVer = manifest.rVersion ?? '';
         target.processExited = manifest.status === 'exited';
-        session.updateSessionLanguageEnvironment(target, manifest.rPath, manifest.libraryPaths);
+        this.updateLanguageEnvironment(target, manifest);
         target.label = manifest.label;
         target.execute = async (code) => {
             const view = [...this.views.values()].find((item) => item.target === target);
@@ -1923,11 +1936,7 @@ export class InteractiveManager
         view.target.pid = String(snapshot.manifest.rPid ?? '');
         view.target.rVer = snapshot.manifest.rVersion ?? '';
         view.target.processExited = snapshot.manifest.status === 'exited';
-        session.updateSessionLanguageEnvironment(
-            view.target,
-            snapshot.manifest.rPath,
-            snapshot.manifest.libraryPaths,
-        );
+        this.updateLanguageEnvironment(view.target, snapshot.manifest);
         view.base = snapshot.manifest.assetBase
             ? (
                   await vscode.env.asExternalUri(vscode.Uri.parse(snapshot.manifest.assetBase))
@@ -2184,11 +2193,7 @@ export class InteractiveManager
             if (Array.isArray(event.data.libraryPaths)) {
                 view.client.manifest.libraryPaths = event.data.libraryPaths.map(String);
             }
-            session.updateSessionLanguageEnvironment(
-                view.target,
-                view.client.manifest.rPath,
-                view.client.manifest.libraryPaths,
-            );
+            this.updateLanguageEnvironment(view.target, view.client.manifest);
             if (typeof event.data.runtimeSessionId === 'string') {
                 view.client.manifest.runtimeSessionId = event.data.runtimeSessionId;
             }
@@ -3569,11 +3574,7 @@ export class InteractiveManager
             target.pid = String(snapshot.manifest.rPid ?? '');
             target.rVer = snapshot.manifest.rVersion ?? '';
             target.processExited = snapshot.manifest.status === 'exited';
-            session.updateSessionLanguageEnvironment(
-                target,
-                snapshot.manifest.rPath,
-                snapshot.manifest.libraryPaths,
-            );
+            this.updateLanguageEnvironment(target, snapshot.manifest);
             view.prompts.clear();
             if (snapshot.workspace) {
                 target.workspaceData = snapshot.workspace as unknown as session.WorkspaceData;

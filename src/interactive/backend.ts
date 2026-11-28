@@ -9,6 +9,7 @@ export interface RuntimeMetadata {
     runtimeSessionId?: string;
     rPath?: string;
     libraryPaths?: string[];
+    webRPackageRevision?: number;
 }
 export const INSPECTION_METHODS = [
     'workspace',

@@ -3,6 +3,7 @@ import { ChannelType, WebR } from 'webr';
 import { OutputQueue } from '../interactive/outputQueue';
 import { WebRConsole, type WebRConsoleEvent } from '../webr/console';
 import { WEBR_BASE_URL } from '../webr/runtime';
+import type { WebRPackageContext } from '../webr/packageContext';
 import { sessionDirectory } from './files';
 import { BrowserViewers } from './viewers';
 import { webRWidgetHtml } from '../webr/widgetHtml';
@@ -32,6 +33,8 @@ export class BrowserSession implements vscode.Disposable {
     private readonly outputLimit =
         1024 * 1024 * vscode.workspace.getConfiguration('r').get('interactive.maxOutputSizeMiB', 4);
     private closed = false;
+    private packageArchives = new Map<string, Uint8Array<ArrayBuffer>>();
+    private packages?: WebRPackageContext;
     private readonly lifetime = new AbortController();
 
     readonly viewers: BrowserViewers;
@@ -39,6 +42,7 @@ export class BrowserSession implements vscode.Disposable {
         private readonly controller: vscode.NotebookController,
         extension: vscode.Uri,
         doc: vscode.NotebookDocument,
+        private readonly packagesChanged: () => void,
     ) {
         this.viewers = new BrowserViewers(extension, doc, (method, params) =>
             this.run(async () => {
@@ -49,6 +53,22 @@ export class BrowserSession implements vscode.Disposable {
                 return worker.console.inspect(method, params);
             }),
         );
+    }
+
+    get packageContext(): WebRPackageContext | undefined {
+        return this.packages;
+    }
+
+    readPackageArchive(digest: string): Uint8Array<ArrayBuffer> | undefined {
+        return this.packageArchives.get(digest);
+    }
+
+    private clearPackages(): void {
+        this.packageArchives.clear();
+        if (this.packages) {
+            this.packages = undefined;
+            this.packagesChanged();
+        }
     }
 
     // Queue file operations and submissions together. A stopped generation must
@@ -87,6 +107,10 @@ export class BrowserSession implements vscode.Disposable {
                 (event) => this.onEvent(event),
                 this.supportsInterrupt,
                 (error) => {
+                    if (this.closed || this.worker?.console !== session) {
+                        return;
+                    }
+                    this.clearPackages();
                     this.failed = new Error(
                         'The webR worker ended. Restart the session to run more code.',
                         { cause: error },
@@ -96,6 +120,7 @@ export class BrowserSession implements vscode.Disposable {
             const ready = session.start().catch((error: unknown) => {
                 session.close();
                 if (this.worker?.console === session) {
+                    this.clearPackages();
                     this.worker = undefined;
                 }
                 throw error;
@@ -188,6 +213,29 @@ export class BrowserSession implements vscode.Disposable {
     }
 
     private onEvent(event: WebRConsoleEvent): void {
+        if (event.type === 'packageContext') {
+            if (this.closed || this.failed) {
+                return;
+            }
+            // Publish the inventory and its immutable bytes together. A language
+            // request can read this snapshot even while the next R cell is busy.
+            const retained = new Map<string, Uint8Array<ArrayBuffer>>();
+            for (const { archive } of event.context.packages) {
+                if (!archive) {
+                    continue;
+                }
+                const bytes = event.archives.get(archive) ?? this.packageArchives.get(archive);
+                if (!bytes) {
+                    // Keep the last complete generation if an incomplete delta arrives.
+                    return;
+                }
+                retained.set(archive, bytes);
+            }
+            this.packageArchives = retained;
+            this.packages = event.context;
+            this.packagesChanged();
+            return;
+        }
         if (event.type === 'viewer' && !this.closed) {
             const p = event.params;
             const view = vscode.workspace
@@ -284,6 +332,7 @@ export class BrowserSession implements vscode.Disposable {
 
     dispose(): void {
         this.closed = true;
+        this.clearPackages();
         if (this.current) {
             this.current.input.cancel();
             this.current.output.dispose();
