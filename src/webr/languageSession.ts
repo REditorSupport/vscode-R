@@ -2,7 +2,12 @@ import { WebR } from 'webr';
 import { Message } from 'vscode-jsonrpc';
 import { downloadWebRAsset, type LoadWebRAsset } from './assets';
 import { LanguageDocuments } from './languageDocuments';
-import { mountPackageImage } from './packageImage';
+import {
+    mountPackageImage,
+    packageImageBootstrap,
+    privatePackageDigest,
+    sessionPackageDigest,
+} from './packageImage';
 import type { WebRPackageContext, WebRPackageSource, WebRSessionPackage } from './packageContext';
 import packages from './packages.json';
 import serverModules from './serverModules.json';
@@ -42,8 +47,56 @@ export async function createWebRLanguageSession(
     // A user package with another build of a pinned namespace cannot be loaded
     // alongside it. Its name remains visible, with metadata marked unavailable.
     const reserved = new Set(toolPackages);
-    const unavailable = (pkg: WebRSessionPackage) =>
-        pkg.unavailable === true || (Boolean(pkg.archive) && reserved.has(pkg.name));
+    const privateDigests = new Map<string, string | null>();
+    // Keep at most one comparison per reserved name, including across worker
+    // replacement. The verified compressed digest identifies the session image.
+    const comparisons = new Map<string, { archive: string; matches: boolean }>();
+    const digestWorkers = new WeakSet<WebR>();
+
+    async function unavailablePackages(
+        runtime: WebR,
+        context: WebRPackageContext,
+    ): Promise<string[]> {
+        const missing: string[] = [];
+        for (const pkg of context.packages) {
+            if (pkg.unavailable) {
+                missing.push(pkg.name);
+                continue;
+            }
+            if (!pkg.archive || !reserved.has(pkg.name) || !packageSource) {
+                continue;
+            }
+            let result = comparisons.get(pkg.name);
+            if (result?.archive !== pkg.archive) {
+                let expected = privateDigests.get(pkg.name);
+                if (expected === undefined) {
+                    if (!digestWorkers.has(runtime)) {
+                        await runtime.evalRVoid('webr::eval_js(script)', {
+                            env: { script: packageImageBootstrap },
+                        });
+                        digestWorkers.add(runtime);
+                    }
+                    // The distribution can contain lazy data or unsupported links.
+                    // If its canonical image is unavailable, only this namespace is hidden.
+                    expected = await privatePackageDigest(runtime, pkg.name).catch(() => null);
+                    lifetime.signal.throwIfAborted();
+                    privateDigests.set(pkg.name, expected);
+                }
+                const matches =
+                    expected !== null &&
+                    (await sessionPackageDigest(
+                        await packageSource.readArchive(pkg.archive),
+                        pkg.archive,
+                    )) === expected;
+                result = { archive: pkg.archive, matches };
+                comparisons.set(pkg.name, result);
+            }
+            if (!result.matches) {
+                missing.push(pkg.name);
+            }
+        }
+        return missing;
+    }
 
     let queue = Promise.resolve();
     let shutdown = false;
@@ -71,7 +124,7 @@ export async function createWebRLanguageSession(
         const added: string[] = [];
         try {
             for (const pkg of entries) {
-                if (!pkg.archive || !packageSource || unavailable(pkg)) {
+                if (!pkg.archive || !packageSource || pkg.unavailable || reserved.has(pkg.name)) {
                     continue;
                 }
                 lifetime.signal.throwIfAborted();
@@ -90,6 +143,7 @@ export async function createWebRLanguageSession(
             return;
         }
         if (context) {
+            const unavailable = await unavailablePackages(runtime, context);
             await runtime.evalRVoid(
                 'assign("session_context", lapply(jsonlite::fromJSON(context), as.character), envir=.GlobalEnv)',
                 {
@@ -97,9 +151,7 @@ export async function createWebRLanguageSession(
                         context: JSON.stringify({
                             installed: context.packages.map((pkg) => pkg.name),
                             attached: context.attached,
-                            unavailable: context.packages
-                                .filter(unavailable)
-                                .map((pkg) => pkg.name),
+                            unavailable,
                             revision: context.libraryId + ':' + context.revision,
                         }),
                     },
@@ -217,7 +269,9 @@ export async function createWebRLanguageSession(
         const old = new Map(applied?.packages.map((p) => [p.name, p.archive]));
         const current = new Map(next?.packages.map((p) => [p.name, p.archive]));
         const additions =
-            next?.packages.filter((p) => p.archive && !unavailable(p) && !old.has(p.name)) ?? [];
+            next?.packages.filter(
+                (p) => p.archive && !p.unavailable && !reserved.has(p.name) && !old.has(p.name),
+            ) ?? [];
         // R caches loaded namespace DLLs. Replacing/removing their files underneath a
         // live worker can leave stale functions. Start the replacement before retiring it.
         const replaced =

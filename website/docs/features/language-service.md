@@ -38,8 +38,9 @@ of its execution session’s installed packages. After `install.packages("data.t
 The package context refreshes after a cell settles and stays available while the
 next cell is busy. Each session has its own library and search order. Ordinary
 source files keep the workspace context. The language worker keeps its own pinned
-tooling and bootstrap namespaces. If a session-installed package shadows one of
-those names, or its files cannot be mirrored, its name still completes in
+tooling and bootstrap namespaces. When a session uses the same installed build, its normal metadata is available.
+If the session uses different contents under one of those names, or its files
+cannot be mirrored, its name still completes in
 `library()`. Package hover explains why namespace metadata is unavailable for
 that build. The execution and analysis workers keep separate R objects. Native R can additionally index closed files and use
 the project's R library.
