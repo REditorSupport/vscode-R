@@ -1,0 +1,498 @@
+import * as vscode from 'vscode';
+import type { WebRFileAccess, WebRFileStat } from './filesystem';
+
+export const WEBR_FILE_SCHEME = 'vscode-r-webr';
+const identifier = /^[A-Za-z0-9_-]{1,100}$/;
+
+function validPath(path: string): boolean {
+    return (
+        path === '/' ||
+        (path.startsWith('/') &&
+            !path.includes('\\') &&
+            !path.includes('\0') &&
+            path
+                .slice(1)
+                .split('/')
+                .every((part) => part && part !== '.' && part !== '..'))
+    );
+}
+
+export function sessionFileUri(id: string, generation: string, file: string): vscode.Uri {
+    if (!identifier.test(id) || !identifier.test(generation) || !validPath(file)) {
+        throw new Error('Invalid webR session file.');
+    }
+    return vscode.Uri.from({
+        scheme: WEBR_FILE_SCHEME,
+        authority: id,
+        path: '/' + generation + file,
+    });
+}
+
+export interface WebRFileOwner {
+    id: string;
+    generation: string;
+    path: string;
+}
+export function sessionFileOwner(uri: vscode.Uri): WebRFileOwner | undefined {
+    if (
+        uri.scheme !== WEBR_FILE_SCHEME ||
+        !identifier.test(uri.authority) ||
+        uri.query ||
+        uri.fragment
+    ) {
+        return;
+    }
+    const match = /^\/([^/]+)(\/.*)?$/.exec(uri.path);
+    if (!match || !identifier.test(match[1]) || !validPath(match[2] ?? '/')) {
+        return;
+    }
+    return { id: uri.authority, generation: match[1], path: match[2] ?? '/' };
+}
+
+export interface WebRFileSession {
+    id: string;
+    generation: string;
+    label: string;
+    files(): Promise<WebRFileAccess>;
+    initialDirectory: string;
+    /** The genuine host workspace URI mounted at /project in a desktop agent. */
+    projectUri?: vscode.Uri;
+    onOpen?(uri: vscode.Uri): void;
+}
+
+function key(id: string, generation: string): string {
+    return id + '/' + generation;
+}
+function child(directory: string, name: string): string {
+    return (directory === '/' ? '' : directory) + '/' + name;
+}
+function parent(file: string): string {
+    return file.slice(0, file.lastIndexOf('/')) || '/';
+}
+
+function fileError(error: unknown): Error {
+    if (error instanceof vscode.FileSystemError) {
+        return error;
+    }
+    const text = error instanceof Error ? error.message : String(error);
+    const match = /WebRFileError\[(\w+)\]: (.*)/s.exec(text);
+    if (match) {
+        switch (match[1]) {
+            case 'FileNotFound':
+                return vscode.FileSystemError.FileNotFound(match[2]);
+            case 'FileExists':
+                return vscode.FileSystemError.FileExists(match[2]);
+            case 'FileNotADirectory':
+                return vscode.FileSystemError.FileNotADirectory(match[2]);
+            case 'FileIsADirectory':
+                return vscode.FileSystemError.FileIsADirectory(match[2]);
+            case 'NoPermissions':
+                return vscode.FileSystemError.NoPermissions(match[2]);
+            case 'FileModifiedSince':
+                return vscode.FileSystemError.Unavailable(
+                    'The file changed in webR. Reopen or compare the current file before saving.',
+                );
+            case 'Unavailable':
+                return vscode.FileSystemError.Unavailable(match[2]);
+        }
+    }
+    return vscode.FileSystemError.Unavailable(text);
+}
+
+function fileType(type: 'file' | 'directory'): vscode.FileType {
+    return type === 'file' ? vscode.FileType.File : vscode.FileType.Directory;
+}
+
+type Choice = vscode.QuickPickItem & { path?: string; action?: 'new' | 'path' };
+
+/** One VS Code file system for all live worker generations in this extension host. */
+export class WebRSessionFiles implements vscode.FileSystemProvider, vscode.Disposable {
+    private readonly sessions = new Map<string, WebRFileSession>();
+    private readonly changed = new vscode.EventEmitter<vscode.FileChangeEvent[]>();
+    readonly onDidChangeFile = this.changed.event;
+    private readonly versions = new Map<string, string>();
+    private readonly observed = new Map<string, string>();
+    private readonly watched = new Map<string, { uri: vscode.Uri; count: number }>();
+    private readonly queued = new Map<string, vscode.Uri>();
+    private refreshing = false;
+    /** A desktop host can already be restoring this generation during editor reload. */
+    waitForReconnect?: (id: string, generation: string) => Promise<unknown> | undefined;
+    private readonly registration: vscode.Disposable;
+    private readonly closeListener: vscode.Disposable;
+
+    constructor() {
+        this.registration = vscode.workspace.registerFileSystemProvider(WEBR_FILE_SCHEME, this, {
+            isCaseSensitive: true,
+        });
+        this.closeListener = vscode.workspace.onDidCloseTextDocument((doc) => {
+            if (doc.uri.scheme === WEBR_FILE_SCHEME) {
+                this.versions.delete(doc.uri.toString());
+            }
+        });
+    }
+
+    add(session: WebRFileSession): vscode.Disposable {
+        const identity = key(session.id, session.generation);
+        this.sessions.set(identity, session);
+        this.refresh(session.id, session.generation);
+        return new vscode.Disposable(() => {
+            if (this.sessions.get(identity) !== session) {
+                return;
+            }
+            this.sessions.delete(identity);
+            for (const uri of new Set([...this.versions.keys(), ...this.observed.keys()])) {
+                const owner = sessionFileOwner(vscode.Uri.parse(uri));
+                if (owner && key(owner.id, owner.generation) === identity) {
+                    // A dirty editor can reconnect to this generation. Its next
+                    // save must still compare the original read revision.
+                    if (!vscode.workspace.textDocuments.some((doc) => doc.uri.toString() === uri)) {
+                        this.versions.delete(uri);
+                    }
+                    this.observed.delete(uri);
+                }
+            }
+        });
+    }
+
+    private session(owner: WebRFileOwner): WebRFileSession {
+        const session = this.sessions.get(key(owner.id, owner.generation));
+        if (!session) {
+            throw vscode.FileSystemError.Unavailable(
+                'This webR session generation is not connected. Reconnect to it to access its files.',
+            );
+        }
+        return session;
+    }
+
+    private async access<T>(
+        uri: vscode.Uri,
+        action: (fs: WebRFileAccess, path: string) => Promise<T>,
+    ): Promise<T> {
+        const owner = sessionFileOwner(uri);
+        if (!owner) {
+            throw vscode.FileSystemError.FileNotFound(uri);
+        }
+        if (!this.sessions.has(key(owner.id, owner.generation))) {
+            await this.waitForReconnect?.(owner.id, owner.generation);
+        }
+        const session = this.session(owner);
+        try {
+            return await action(await session.files(), owner.path);
+        } catch (error) {
+            throw fileError(error);
+        }
+    }
+
+    async stat(uri: vscode.Uri): Promise<vscode.FileStat> {
+        const result = await this.access(uri, (fs, path) => fs.stat(path));
+        this.observed.set(uri.toString(), result.version);
+        return {
+            type: fileType(result.type),
+            size: result.size,
+            mtime: result.mtime,
+            ctime: result.ctime,
+            permissions: result.readonly ? vscode.FilePermission.Readonly : undefined,
+        };
+    }
+
+    async readDirectory(uri: vscode.Uri): Promise<[string, vscode.FileType][]> {
+        return (await this.access(uri, (fs, path) => fs.readDirectory(path))).map(([name, t]) => [
+            name,
+            fileType(t),
+        ]);
+    }
+
+    async readFile(uri: vscode.Uri): Promise<Uint8Array> {
+        const result = await this.access(uri, (fs, path) => fs.readFile(path));
+        const id = uri.toString();
+        const dirty = vscode.workspace.textDocuments.some(
+            (doc) => doc.isDirty && doc.uri.toString() === id,
+        );
+        if (!dirty || !this.versions.has(id)) {
+            this.versions.set(id, result.version);
+        }
+        this.observed.set(id, result.version);
+        return result.bytes;
+    }
+
+    async writeFile(
+        uri: vscode.Uri,
+        bytes: Uint8Array,
+        options: { create: boolean; overwrite: boolean },
+    ): Promise<void> {
+        const id = uri.toString();
+        const before = this.versions.get(id);
+        const existed = before !== undefined || this.observed.has(id) || !options.create;
+        const version = await this.access(uri, (fs, path) =>
+            fs.writeFile(path, bytes, { ...options, expected: before }),
+        );
+        this.versions.set(id, version);
+        this.observed.set(id, version);
+        this.change(uri, existed ? vscode.FileChangeType.Changed : vscode.FileChangeType.Created);
+    }
+
+    async createDirectory(uri: vscode.Uri): Promise<void> {
+        await this.access(uri, (fs, path) => fs.createDirectory(path));
+        this.change(uri, vscode.FileChangeType.Created);
+    }
+
+    async delete(uri: vscode.Uri, options: { recursive: boolean }): Promise<void> {
+        await this.access(uri, (fs, path) => fs.delete(path, options));
+        this.versions.delete(uri.toString());
+        this.observed.delete(uri.toString());
+        this.change(uri, vscode.FileChangeType.Deleted);
+    }
+
+    async rename(from: vscode.Uri, to: vscode.Uri, options: { overwrite: boolean }): Promise<void> {
+        const source = sessionFileOwner(from),
+            dest = sessionFileOwner(to);
+        if (!source || !dest || source.id !== dest.id || source.generation !== dest.generation) {
+            throw vscode.FileSystemError.NoPermissions(
+                'Rename is limited to one webR session generation.',
+            );
+        }
+        await this.access(from, (fs, path) => fs.rename(path, dest.path, options));
+        this.versions.delete(from.toString());
+        this.observed.delete(from.toString());
+        this.change(from, vscode.FileChangeType.Deleted);
+        this.change(to, vscode.FileChangeType.Created);
+    }
+
+    private change(uri: vscode.Uri, type: vscode.FileChangeType): void {
+        const owner = sessionFileOwner(uri)!;
+        this.changed.fire([
+            { uri, type },
+            {
+                uri: sessionFileUri(owner.id, owner.generation, parent(owner.path)),
+                type: vscode.FileChangeType.Changed,
+            },
+        ]);
+    }
+
+    watch(uri: vscode.Uri): vscode.Disposable {
+        const id = uri.toString(),
+            entry = this.watched.get(id) ?? { uri, count: 0 };
+        entry.count++;
+        this.watched.set(id, entry);
+        return new vscode.Disposable(() => {
+            if (--entry.count === 0) {
+                this.watched.delete(id);
+                this.observed.delete(id);
+            }
+        });
+    }
+
+    /** R can modify files without going through the provider. Check open files after a cell settles. */
+    refresh(id: string, generation: string): void {
+        for (const uri of [
+            ...vscode.workspace.textDocuments.map((d) => d.uri),
+            ...[...this.watched.values()].map((x) => x.uri),
+        ]) {
+            const owner = sessionFileOwner(uri);
+            if (owner?.id === id && owner.generation === generation) {
+                this.queued.set(uri.toString(), uri);
+            }
+        }
+        if (!this.refreshing && this.queued.size) {
+            void this.refreshFiles();
+        }
+    }
+
+    private async refreshFiles(): Promise<void> {
+        this.refreshing = true;
+        try {
+            while (this.queued.size) {
+                const [id, uri] = this.queued.entries().next().value!;
+                this.queued.delete(id);
+                const previous = this.observed.get(id);
+                try {
+                    const current = await this.access(uri, (fs, path) => fs.stat(path));
+                    this.observed.set(id, current.version);
+                    if (
+                        previous !== current.version ||
+                        (current.type === 'directory' && this.watched.has(id))
+                    ) {
+                        this.changed.fire([{ uri, type: vscode.FileChangeType.Changed }]);
+                    }
+                } catch (error) {
+                    if (
+                        error instanceof vscode.FileSystemError &&
+                        error.code === 'FileNotFound' &&
+                        previous
+                    ) {
+                        this.observed.delete(id);
+                        this.changed.fire([{ uri, type: vscode.FileChangeType.Deleted }]);
+                    }
+                }
+            }
+        } finally {
+            this.refreshing = false;
+        }
+    }
+
+    async open(id?: string, generation?: string, path?: string, create = false): Promise<void> {
+        if (!this.sessions.size) {
+            throw new Error('Start a webR Interactive session to open a session file.');
+        }
+        const selected =
+            id && generation
+                ? this.session({ id, generation, path: '/' })
+                : this.sessions.size === 1
+                  ? this.sessions.values().next().value
+                  : (
+                        await vscode.window.showQuickPick(
+                            [...this.sessions.values()].map((session) => ({
+                                label: session.label,
+                                description: 'webR',
+                                session,
+                            })),
+                            { title: 'Open webR Session File' },
+                        )
+                    )?.session;
+        if (!selected) {
+            return;
+        }
+        let file = path ?? selected.initialDirectory;
+        for (;;) {
+            const uri = sessionFileUri(selected.id, selected.generation, file);
+            if (selected.projectUri && (file === '/project' || file.startsWith('/project/'))) {
+                let target = selected.projectUri;
+                const segments =
+                    file === '/project' ? [] : file.slice('/project/'.length).split('/');
+                for (const [index, segment] of segments.entries()) {
+                    target = vscode.Uri.joinPath(target, segment);
+                    try {
+                        if (
+                            (await vscode.workspace.fs.stat(target)).type &
+                            vscode.FileType.SymbolicLink
+                        ) {
+                            throw vscode.FileSystemError.NoPermissions(
+                                'Open symbolic links through the host workspace.',
+                            );
+                        }
+                    } catch (error) {
+                        if (
+                            !create ||
+                            index !== segments.length - 1 ||
+                            !(error instanceof vscode.FileSystemError) ||
+                            error.code !== 'FileNotFound'
+                        ) {
+                            throw error;
+                        }
+                    }
+                }
+                try {
+                    if ((await vscode.workspace.fs.stat(target)).type & vscode.FileType.Directory) {
+                        const choice = await vscode.window.showOpenDialog({
+                            defaultUri: target,
+                            canSelectMany: false,
+                            openLabel: 'Open Project File',
+                        });
+                        if (!choice?.[0]) {
+                            return;
+                        }
+                        target = choice[0];
+                    }
+                } catch (error) {
+                    if (
+                        !create ||
+                        !(error instanceof vscode.FileSystemError) ||
+                        error.code !== 'FileNotFound'
+                    ) {
+                        throw error;
+                    }
+                    // Use normal editor creation for a new file on the actual host.
+                    const newFile = new vscode.WorkspaceEdit();
+                    newFile.createFile(target, { ignoreIfExists: true });
+                    if (!(await vscode.workspace.applyEdit(newFile))) {
+                        throw new Error('Could not create the project file.');
+                    }
+                }
+                await vscode.commands.executeCommand('vscode.open', target, {
+                    preserveFocus: false,
+                });
+                selected.onOpen?.(target);
+                return;
+            }
+            let stat: WebRFileStat;
+            try {
+                stat = await this.access(uri, (fs, p) => fs.stat(p));
+            } catch (error) {
+                if (
+                    !create ||
+                    !(error instanceof vscode.FileSystemError) ||
+                    error.code !== 'FileNotFound'
+                ) {
+                    throw error;
+                }
+                await this.writeFile(uri, new Uint8Array(), { create: true, overwrite: false });
+                stat = { type: 'file', size: 0, mtime: 0, ctime: 0, version: '' };
+            }
+            if (stat.type === 'file') {
+                await vscode.commands.executeCommand('vscode.open', uri, { preserveFocus: false });
+                selected.onOpen?.(uri);
+                return;
+            }
+            const entries = await this.access(uri, (fs, p) => fs.readDirectory(p));
+            const choices: Choice[] = [];
+            if (file !== '/') {
+                choices.push({ label: '$(arrow-up) ..', path: parent(file) });
+            }
+            if (file === '/' && selected.projectUri) {
+                choices.push({
+                    label: '$(folder) project',
+                    description: 'Mounted project on the R host',
+                    path: '/project',
+                });
+            }
+            for (const [name, type] of entries.sort(([a], [b]) => a.localeCompare(b))) {
+                if (file === '/' && name === 'project' && selected.projectUri) {
+                    continue;
+                }
+                choices.push({
+                    label: `$(${type === 'directory' ? 'folder' : 'file'}) ${name}`,
+                    path: child(file, name),
+                });
+            }
+            if (!stat.readonly) {
+                choices.push({ label: '$(new-file) New file…', action: 'new' });
+            }
+            choices.push({ label: '$(go-to-file) Open by path…', action: 'path' });
+            const choice = await vscode.window.showQuickPick(choices, {
+                title: `webR: ${selected.label} · ${file}`,
+                placeHolder: 'Session files are lost when this webR generation stops.',
+            });
+            if (!choice) {
+                return;
+            }
+            if (choice.path) {
+                file = choice.path;
+                create = false;
+                continue;
+            }
+            const value = await vscode.window.showInputBox({
+                title:
+                    choice.action === 'new' ? 'Create webR Session File' : 'Open webR Session File',
+                value: file === '/' ? '/' : file + '/',
+                validateInput: (input) =>
+                    validPath(input) ? undefined : 'Enter an absolute webR path.',
+            });
+            if (value === undefined) {
+                return;
+            }
+            file = value;
+            create = choice.action === 'new';
+        }
+    }
+
+    dispose(): void {
+        this.registration.dispose();
+        this.closeListener.dispose();
+        this.changed.dispose();
+        this.sessions.clear();
+        this.watched.clear();
+        this.queued.clear();
+        this.versions.clear();
+        this.observed.clear();
+    }
+}

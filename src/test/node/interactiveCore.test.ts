@@ -98,6 +98,7 @@ suite('Interactive session button', () => {
             true,
             true,
         );
+        assert.strictEqual(presentation.label, 'webR: Analysis · idle');
         assert.match(presentation.description, /webR · Agent PID 456/);
         assert.match(presentation.tooltip, /Provider: webR/);
         assert.match(presentation.tooltip, /Agent PID: 456/);

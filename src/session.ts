@@ -3,6 +3,7 @@
 import type { DesktopWebRPackageSource } from './interactive/webRPackageStore';
 
 import { isDeepStrictEqual } from 'node:util';
+import { WEBR_FILE_SCHEME } from './webr/sessionFiles';
 import * as fs from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import { pathExists, readJson } from './fileSystem';
@@ -336,12 +337,14 @@ function retargetDocuments(previous: Session, next?: Session): void {
         if (owner !== previous) {
             continue;
         }
-        if (next) {
+        const uri = Uri.parse(key);
+        // A virtual file names its worker generation. A session restart cannot
+        // transfer that file or any unsaved editor contents to the replacement.
+        if (next && (uri.scheme !== WEBR_FILE_SCHEME || previous === next)) {
             documentSessions.set(key, next);
         } else {
             documentSessions.delete(key);
         }
-        const uri = Uri.parse(key);
         // All cells of a notebook use the same language client.
         changed.add(
             uri.scheme === 'vscode-notebook-cell'

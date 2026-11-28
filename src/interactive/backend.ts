@@ -1,3 +1,4 @@
+import type { WebRFileAccess } from '../webr/filesystem';
 import type { HtmlBundle } from './htmlBundle';
 import type { AgentSettings, Submission } from './protocol';
 
@@ -92,6 +93,7 @@ export type BackendEvent = (
 ) & { executionId?: string };
 
 export interface SessionBackend {
+    readonly webRFiles?: WebRFileAccess;
     readonly ownership: BackendOwnership;
     readonly capabilities: BackendCapabilities;
     onEvent(listener: (event: BackendEvent) => void): () => void;

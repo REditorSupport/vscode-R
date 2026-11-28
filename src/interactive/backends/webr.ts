@@ -1,3 +1,4 @@
+import { createWebRFileAccess, type WebRFileAccess } from '../../webr/filesystem';
 import { webcrypto } from 'node:crypto';
 import { DesktopWebRPackageStore } from '../webRPackageStore';
 import { WebRConsole, WebRConsoleEvent } from '../../webr/console';
@@ -7,8 +8,10 @@ import type { AgentSettings, Submission } from '../protocol';
 /** An R runtime managed by the session agent's Node process. */
 export class WebRBackend implements SessionBackend {
     readonly ownership = 'managed' as const;
+    webRFiles?: WebRFileAccess;
     readonly capabilities = {
         streaming: true,
+        webRFiles: true,
         stdin: true,
         debugger: false,
         tables: true,
@@ -25,6 +28,7 @@ export class WebRBackend implements SessionBackend {
     private readonly listeners = new Set<(event: BackendEvent) => void>();
     private console?: WebRConsole;
     private current?: string;
+    private openFiles: { path: string; create: boolean }[] = [];
     private inputId = 0;
     private stopped = false;
     private readonly packages: DesktopWebRPackageStore;
@@ -74,6 +78,7 @@ export class WebRBackend implements SessionBackend {
             await runtime.FS.mkdir('/project');
             await runtime.FS.mount('NODEFS', { root: this.settings.directory }, '/project');
             await runtime.evalRVoid('base::setwd("/project")');
+            this.webRFiles = createWebRFileAccess(runtime);
             const rVersion = await runtime.evalRString('R.version.string');
             await this.publishPackages();
             if (!this.stopped) {
@@ -126,6 +131,9 @@ export class WebRBackend implements SessionBackend {
             case 'started':
             case 'stream':
                 this.emit({ ...event, executionId });
+                break;
+            case 'openFile':
+                this.openFiles.push({ path: event.path, create: event.create });
                 break;
             case 'input':
                 this.emit({
@@ -181,6 +189,15 @@ export class WebRBackend implements SessionBackend {
                         this.current = undefined;
                         if (!this.stopped) {
                             this.emit({ type: 'finished', executionId: submission.id, state });
+                            // File operations may now use the idle worker.
+                            for (const params of this.openFiles.splice(0)) {
+                                this.emit({
+                                    type: 'notification',
+                                    executionId: submission.id,
+                                    method: 'webR/openFile',
+                                    params,
+                                });
+                            }
                         }
                     },
                     (error: unknown) => {

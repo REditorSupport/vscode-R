@@ -42,6 +42,8 @@ import { CancellableLanguageClient } from './languageServerClient';
 import { withRpcCancellation } from './nativeRpc';
 import { prepareNodeWebR } from './webr/nodeRuntime';
 import { resolveExecutable } from './interactive/executable';
+import { WEBR_FILE_SCHEME, sessionFileOwner } from './webr/sessionFiles';
+import { Message } from 'vscode-jsonrpc';
 import { cachedWebRAssets } from './webr/assetCache';
 import { createWebRLanguageSession } from './webr/languageSession';
 import { createWebRMessageTransports } from './webr/messageTransports';
@@ -231,7 +233,8 @@ export class LanguageService implements Disposable {
             (filter) =>
                 'scheme' in filter &&
                 (filter.scheme === 'vscode-notebook-cell' ||
-                    filter.scheme === 'vscode-interactive-input'),
+                    filter.scheme === 'vscode-interactive-input' ||
+                    filter.scheme === WEBR_FILE_SCHEME),
         );
         // An unrooted server resolves opaque document paths against cwd, which
         // makes languageserver discard cells when the session lives under /tmp.
@@ -395,6 +398,7 @@ export class LanguageService implements Disposable {
                 },
                 handleDiagnostics: (uri, diagnostics, next) => {
                     const supportedSchemes = [
+                        WEBR_FILE_SCHEME,
                         'file',
                         'untitled',
                         'vscode-notebook-cell',
@@ -471,6 +475,48 @@ export class LanguageService implements Disposable {
                                 : undefined,
                     });
                     client.ownResource(() => session.close());
+                    if (
+                        target &&
+                        selector.some(
+                            (filter) => 'scheme' in filter && filter.scheme === WEBR_FILE_SCHEME,
+                        )
+                    ) {
+                        // The VS Code selector matches a path. URI authority still distinguishes
+                        // separate host sessions that happen to use the same generation string.
+                        const worker = {
+                            ...session,
+                            dispatch(message: Message) {
+                                if (Message.isRequest(message) || Message.isNotification(message)) {
+                                    const uri = (
+                                        message.params as
+                                            | { textDocument?: { uri?: unknown } }
+                                            | undefined
+                                    )?.textDocument?.uri;
+                                    if (typeof uri === 'string') {
+                                        const owner = sessionFileOwner(Uri.parse(uri));
+                                        if (
+                                            !owner ||
+                                            `${owner.id}:${owner.generation}` !== target.sessionId
+                                        ) {
+                                            return Promise.resolve(
+                                                Message.isRequest(message)
+                                                    ? [
+                                                          {
+                                                              jsonrpc: '2.0',
+                                                              id: message.id,
+                                                              result: null,
+                                                          },
+                                                      ]
+                                                    : [],
+                                            );
+                                        }
+                                    }
+                                }
+                                return session.dispatch(message);
+                            },
+                        };
+                        return createWebRMessageTransports(worker);
+                    }
                     return createWebRMessageTransports(session);
                 },
                 clientOptions,
@@ -520,7 +566,8 @@ export class LanguageService implements Disposable {
         const isR = virtualOnly
             ? (doc: TextDocument) =>
                   (doc.uri.scheme === 'vscode-interactive-input' ||
-                      doc.uri.scheme === 'vscode-notebook-cell') &&
+                      doc.uri.scheme === 'vscode-notebook-cell' ||
+                      doc.uri.scheme === WEBR_FILE_SCHEME) &&
                   (doc.languageId === 'r' || doc.languageId === 'rmd')
             : isOrdinaryRDocument;
         if (workspace.textDocuments.some(isR)) {
@@ -583,6 +630,12 @@ export class LanguageService implements Disposable {
         switch (uri.scheme) {
             case 'untitled':
                 return uri.scheme;
+            case WEBR_FILE_SCHEME: {
+                const owner = sessionFileOwner(uri);
+                return owner
+                    ? `${WEBR_FILE_SCHEME}://${owner.id}/${owner.generation}`
+                    : uri.toString();
+            }
             case 'vscode-notebook-cell':
                 return `vscode-notebook:${uri.fsPath}`;
             default:
@@ -601,14 +654,20 @@ export class LanguageService implements Disposable {
         const didOpenTextDocument = async (document: TextDocument) => {
             if (
                 virtualOnly &&
-                !['vscode-notebook-cell', 'vscode-interactive-input'].includes(document.uri.scheme)
+                !['vscode-notebook-cell', 'vscode-interactive-input', WEBR_FILE_SCHEME].includes(
+                    document.uri.scheme,
+                )
             ) {
                 return;
             }
             if (
-                !['file', 'untitled', 'vscode-notebook-cell', 'vscode-interactive-input'].includes(
-                    document.uri.scheme,
-                )
+                ![
+                    'file',
+                    'untitled',
+                    'vscode-notebook-cell',
+                    'vscode-interactive-input',
+                    WEBR_FILE_SCHEME,
+                ].includes(document.uri.scheme)
             ) {
                 return;
             }
@@ -619,7 +678,8 @@ export class LanguageService implements Disposable {
 
             const target =
                 document.uri.scheme === 'vscode-interactive-input' ||
-                document.uri.scheme === 'vscode-notebook-cell'
+                document.uri.scheme === 'vscode-notebook-cell' ||
+                document.uri.scheme === WEBR_FILE_SCHEME
                     ? boundSessionForDocument(document.uri)
                     : undefined;
             const owner = target && {
@@ -630,17 +690,33 @@ export class LanguageService implements Disposable {
                 target ? Uri.file(target.workingDir) : document.uri,
             );
 
-            if (document.uri.scheme === 'vscode-interactive-input') {
+            const sessionFile = document.uri.scheme === WEBR_FILE_SCHEME;
+            if (document.uri.scheme === 'vscode-interactive-input' || sessionFile) {
+                const file = sessionFileOwner(document.uri);
+                if (
+                    sessionFile &&
+                    (!file ||
+                        target?.interactiveProvider !== 'webr' ||
+                        target.sessionId !== `${file.id}:${file.generation}`)
+                ) {
+                    return;
+                }
                 // The same key as the queue and close use, which skip encoding.
                 const key = this.getKey(document.uri);
                 if (!this.checkClient(key)) {
-                    const selector = [
-                        {
-                            scheme: 'vscode-interactive-input',
-                            language: 'r',
-                            pattern: document.uri.fsPath,
-                        },
-                    ];
+                    const selector = file
+                        ? ['r', 'rmd'].map((language) => ({
+                              scheme: WEBR_FILE_SCHEME,
+                              language,
+                              pattern: `/${file.generation}/**`,
+                          }))
+                        : [
+                              {
+                                  scheme: 'vscode-interactive-input',
+                                  language: 'r',
+                                  pattern: document.uri.fsPath,
+                              },
+                          ];
                     await this.startDocumentClient(
                         key,
                         selector,
@@ -836,7 +912,13 @@ export class LanguageService implements Disposable {
         };
         this.listeners.push(
             onDidBindSessionDocument((uri) => {
-                if (!['vscode-notebook-cell', 'vscode-interactive-input'].includes(uri.scheme)) {
+                if (
+                    ![
+                        'vscode-notebook-cell',
+                        'vscode-interactive-input',
+                        WEBR_FILE_SCHEME,
+                    ].includes(uri.scheme)
+                ) {
                     return;
                 }
                 const document = workspace.textDocuments.find(
