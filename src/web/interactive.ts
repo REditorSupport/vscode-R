@@ -258,7 +258,8 @@ export class BrowserInteractive implements vscode.Disposable {
             const registration = this.files.add({
                 id,
                 generation,
-                label: `webR · ${notebookLabel(doc)}`,
+                label: notebookLabel(doc),
+                location: doc.uri,
                 initialDirectory: '/workspace',
                 files: () => owner.fileAccess(),
             });
