@@ -87,9 +87,9 @@ async function editorRunCommands(notebook) {
     ]) {
         cell = await run(id);
         assert(cell.document.getText() === expression, id + ' used the wrong word.');
-        if (id === 'r.nrow') assert(stdout(cell).includes('7'), 'Expected seven rows.');
-        if (id === 'r.length') assert(stdout(cell).includes('2'), 'Expected two columns.');
-        if (id === 'r.names') assert(stdout(cell).includes('"b"'), 'Expected the column names.');
+        if (id === 'r.nrow') {assert(stdout(cell).includes('7'), 'Expected seven rows.');}
+        if (id === 'r.length') {assert(stdout(cell).includes('2'), 'Expected two columns.');}
+        if (id === 'r.names') {assert(stdout(cell).includes('"b"'), 'Expected the column names.');}
         if (id === 'r.view') {
             const preview = items(cell).find(x => x.mime === 'application/vnd.vscode-r.display+json');
             assert(preview && JSON.parse(new TextDecoder().decode(preview.data)).kind === 'table',
