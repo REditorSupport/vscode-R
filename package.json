@@ -35,7 +35,8 @@
     "onWebviewPanel:r.htmlViewer",
     "onLanguage:r",
     "onLanguage:rmd",
-    "onNotebook:r-interactive"
+    "onNotebook:r-interactive",
+    "onFileSystem:vscode-r-webr"
   ],
   "main": "./dist/extension",
   "browser": "./dist/web-extension.js",
@@ -904,6 +905,12 @@
         "enablement": "!r.webExtension"
       },
       {
+        "command": "r.interactive.openSessionFile",
+        "title": "Open webR Session File…",
+        "category": "R",
+        "icon": "$(folder-opened)"
+      },
+      {
         "command": "r.interactive.open",
         "title": "Open Interactive Session",
         "category": "R"
@@ -1542,6 +1549,11 @@
       ],
       "view/item/context": [
         {
+          "command": "r.interactive.openSessionFile",
+          "when": "view == rInteractiveSessions && viewItem == rInteractiveSession.webR",
+          "group": "session@0"
+        },
+        {
           "command": "r.workspaceViewer.view",
           "group": "inline",
           "when": "view == workspaceViewer && (viewItem == rootNode || viewItem == viewableNode)"
@@ -1628,67 +1640,67 @@
         },
         {
           "command": "r.interactive.cleanAssets",
-          "when": "view == rInteractiveSessions && viewItem == rInteractiveSession",
+          "when": "view == rInteractiveSessions && viewItem =~ /^rInteractiveSession(?:[.]webR)?$/",
           "group": "maintenance@1"
         },
         {
           "command": "r.interactive.history",
-          "when": "view == rInteractiveSessions && viewItem == rInteractiveSession",
+          "when": "view == rInteractiveSessions && viewItem =~ /^rInteractiveSession(?:[.]webR)?$/",
           "group": "session@0"
         },
         {
           "command": "r.interactive.plots",
-          "when": "view == rInteractiveSessions && viewItem == rInteractiveSession",
+          "when": "view == rInteractiveSessions && viewItem =~ /^rInteractiveSession(?:[.]webR)?$/",
           "group": "session@1"
         },
         {
           "command": "r.interactive.cancelQueued",
-          "when": "view == rInteractiveSessions && viewItem == rInteractiveSession",
+          "when": "view == rInteractiveSessions && viewItem =~ /^rInteractiveSession(?:[.]webR)?$/",
           "group": "session@2"
         },
         {
           "command": "r.interactive.input",
-          "when": "view == rInteractiveSessions && viewItem == rInteractiveSession",
+          "when": "view == rInteractiveSessions && viewItem =~ /^rInteractiveSession(?:[.]webR)?$/",
           "group": "session@3"
         },
         {
           "command": "r.interactive.takeControl",
-          "when": "view == rInteractiveSessions && viewItem == rInteractiveSession",
+          "when": "view == rInteractiveSessions && viewItem =~ /^rInteractiveSession(?:[.]webR)?$/",
           "group": "session@4"
         },
         {
           "command": "r.interactive.rename",
-          "when": "view == rInteractiveSessions && viewItem == rInteractiveSession",
+          "when": "view == rInteractiveSessions && viewItem =~ /^rInteractiveSession(?:[.]webR)?$/",
           "group": "session@5"
         },
         {
           "command": "r.interactive.info",
-          "when": "view == rInteractiveSessions && viewItem == rInteractiveSession",
+          "when": "view == rInteractiveSessions && viewItem =~ /^rInteractiveSession(?:[.]webR)?$/",
           "group": "session@6"
         },
         {
           "command": "r.interactive.export",
-          "when": "view == rInteractiveSessions && viewItem == rInteractiveSession",
+          "when": "view == rInteractiveSessions && viewItem =~ /^rInteractiveSession(?:[.]webR)?$/",
           "group": "session@7"
         },
         {
           "command": "r.interactive.detach",
-          "when": "view == rInteractiveSessions && viewItem == rInteractiveSession",
+          "when": "view == rInteractiveSessions && viewItem =~ /^rInteractiveSession(?:[.]webR)?$/",
           "group": "session@8"
         },
         {
           "command": "r.interactive.restart",
-          "when": "view == rInteractiveSessions && viewItem == rInteractiveSession",
+          "when": "view == rInteractiveSessions && viewItem =~ /^rInteractiveSession(?:[.]webR)?$/",
           "group": "session@9"
         },
         {
           "command": "r.interactive.stop",
-          "when": "view == rInteractiveSessions && viewItem == rInteractiveSession && !listMultiSelection",
+          "when": "view == rInteractiveSessions && viewItem =~ /^rInteractiveSession(?:[.]webR)?$/ && !listMultiSelection",
           "group": "session@10"
         },
         {
           "command": "r.interactive.stopSelected",
-          "when": "view == rInteractiveSessions && viewItem == rInteractiveSession && listMultiSelection",
+          "when": "view == rInteractiveSessions && viewItem =~ /^rInteractiveSession(?:[.]webR)?$/ && listMultiSelection",
           "group": "session@11"
         }
       ],
