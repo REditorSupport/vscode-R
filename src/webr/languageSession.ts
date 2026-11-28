@@ -47,12 +47,22 @@ export async function createWebRLanguageSession(options: {
         await runtime.evalRVoid(
             '.libPaths(c("/language-library", .libPaths())); loadNamespace("collections")',
         );
-        // The published Wasm binary supplies compiled providers. Load the matching upstream
-        // embedded entry point in a private environment until an integrated binary is published.
-        await runtime.evalRVoid('server_api <- new.env(parent = asNamespace("languageserver"))');
-        for (const asset of serverModules) {
-            await runtime.FS.writeFile('/tmp/server.R', await loadAsset(asset, lifetime.signal));
-            await runtime.evalRVoid('sys.source("/tmp/server.R", envir = server_api)');
+        if (
+            await runtime.evalRBoolean('"run_embedded" %in% getNamespaceExports("languageserver")')
+        ) {
+            await runtime.evalRVoid('server_api <- asNamespace("languageserver")');
+        } else {
+            // Compatibility for the pinned 0.3.22 Wasm build, which predates run_embedded().
+            await runtime.evalRVoid(
+                'server_api <- new.env(parent = asNamespace("languageserver"))',
+            );
+            for (const asset of serverModules) {
+                await runtime.FS.writeFile(
+                    '/tmp/server.R',
+                    await loadAsset(asset, lifetime.signal),
+                );
+                await runtime.evalRVoid('sys.source("/tmp/server.R", envir = server_api)');
+            }
         }
         await runtime.evalRVoid('dispatch_lsp <- server_api$run_embedded()');
         signal?.throwIfAborted();

@@ -66,11 +66,20 @@ suite('cached webR Node worker', function () {
             const repaired = await prepareNodeWebR(root, unpack);
             assert.notEqual(repaired, first);
             assert.equal(installs, 2);
-            await rm(path.join(repaired, '.complete'));
-            const third = await prepareNodeWebR(root, unpack);
-            assert.notEqual(third, repaired);
-            assert.equal(await prepareNodeWebR(root, unpack), third);
+            // A damaged binary can have the original length and marker.
+            const binary = await readFile(path.join(repaired, 'R.wasm'));
+            const damaged = Buffer.from(binary);
+            damaged[damaged.length - 1] ^= 1;
+            await writeFile(path.join(repaired, 'R.wasm'), damaged);
+            const valid = await prepareNodeWebR(root, unpack);
+            assert.notEqual(valid, repaired);
+            assert.ok((await readFile(path.join(valid, 'R.wasm'))).equals(binary));
             assert.equal(installs, 3);
+            await rm(path.join(valid, '.complete'));
+            const fourth = await prepareNodeWebR(root, unpack);
+            assert.notEqual(fourth, valid);
+            assert.equal(await prepareNodeWebR(root, unpack), fourth);
+            assert.equal(installs, 4);
         } finally {
             await rm(root, { recursive: true, force: true });
         }
