@@ -90,6 +90,17 @@ export const fileSystemBootstrap = String.raw`(() => {
         )
             fail('NoPermissions', 'The webR filesystem root cannot be replaced or removed.');
     }
+    // Emscripten keeps cwd as a path string. Moving an ancestor would leave
+    // R resolving subsequent relative paths against the old, missing directory.
+    function protectWorkingDirectory(path) {
+        const cwd = fs.cwd();
+        if (cwd === path || cwd.startsWith(path + '/')) {
+            fail(
+                'NoPermissions',
+                'Change the R working directory before moving or deleting its directory tree.',
+            );
+        }
+    }
     function metadata(path, node) {
         const s = node.node_ops.getattr(node);
         const directory = fs.isDir(node.mode);
@@ -258,11 +269,11 @@ export const fileSystemBootstrap = String.raw`(() => {
             case 'delete': {
                 mutable(q.path);
                 node = lookup(q.path);
+                if (fs.isDir(node.mode)) protectWorkingDirectory(q.path);
                 if (fs.isDir(node.mode) && q.recursive) {
                     const nodes = [];
                     walk(q.path, nodes);
-                    // Check the R working directory and every parent's deletion
-                    // permissions before removing any children.
+                    // Check every parent's deletion permissions before removing children.
                     for (const [, child] of nodes) {
                         const error = fs.mayDelete(child.parent, child.name, fs.isDir(child.mode));
                         if (error) throw new fs.ErrnoError(error);
@@ -282,8 +293,12 @@ export const fileSystemBootstrap = String.raw`(() => {
                 if (q.to.startsWith(q.path + '/'))
                     fail('NoPermissions', 'A directory cannot be moved inside itself.');
                 if (destination && !q.overwrite) fail('FileExists', 'The target already exists.');
+                if (destination && fs.isDir(destination.mode)) protectWorkingDirectory(q.to);
                 // A moved tree must not move mountpoints, special nodes or reserved scratch.
-                if (fs.isDir(node.mode)) walk(q.path, []);
+                if (fs.isDir(node.mode)) {
+                    protectWorkingDirectory(q.path);
+                    walk(q.path, []);
+                }
                 fs.rename(q.path, q.to);
                 return null;
             }
@@ -303,14 +318,125 @@ export const fileSystemBootstrap = String.raw`(() => {
         parts(result);
         return result;
     }
+    let project;
+    // The desktop backend calls this once, immediately after mounting its trusted
+    // project. A later NODEFS mount at the same virtual name cannot replace it.
+    module.vscodeRPinFileProject = () => {
+        if (project) return null;
+        const mount = fs.lookupNode(fs.root, 'project').mounted;
+        if (!mount || mount.type !== fs.filesystems.NODEFS)
+            throw Error('Expected the native project mount.');
+        const builtin = (name) =>
+            globalThis.process.getBuiltinModule?.(name) ??
+            globalThis.process.mainModule.require(name);
+        const host = builtin('node:fs'),
+            paths = builtin('node:path');
+        project = { mount, host, paths, root: host.realpathSync(mount.opts.root) };
+        return null;
+    };
+    function isProject(path) {
+        if (!project || (path !== '/project' && !path.startsWith('/project/'))) return false;
+        const mount = fs.lookupNode(fs.root, 'project').mounted;
+        if (mount !== project.mount || mount.type !== fs.filesystems.NODEFS)
+            fail('NoPermissions', 'The native project mount has changed.');
+        return true;
+    }
+    function projectFile(path) {
+        const { mount, host, paths, root } = project;
+        if (host.realpathSync(mount.opts.root) !== root)
+            fail('NoPermissions', 'The native project directory has changed.');
+        let node = mount.root,
+            native = root,
+            stat;
+        for (const name of parts(path).slice(1)) {
+            node = fs.lookupNode(node, name);
+            native = paths.join(native, name);
+            stat = host.lstatSync(native);
+            if (
+                node.mounted ||
+                node.mount !== mount ||
+                stat.isSymbolicLink() ||
+                (!stat.isDirectory() && !stat.isFile())
+            )
+                fail(
+                    'NoPermissions',
+                    'The pager requires a regular file inside the native project.',
+                );
+        }
+        const relative = paths.relative(root, host.realpathSync(native));
+        if (
+            !stat?.isFile() ||
+            !relative ||
+            relative === '..' ||
+            relative.startsWith('..' + paths.sep) ||
+            paths.isAbsolute(relative)
+        )
+            fail('NoPermissions', 'The pager requires a regular file inside the native project.');
+        return { native, stat };
+    }
+    function projectPage(path) {
+        const { host } = project;
+        const file = projectFile(path);
+        const fd = host.openSync(
+            file.native,
+            host.constants.O_RDONLY | (host.constants.O_NOFOLLOW ?? 0),
+        );
+        try {
+            const opened = host.fstatSync(fd);
+            if (
+                !opened.isFile() ||
+                opened.size > 1024 * 1024 ||
+                opened.dev !== file.stat.dev ||
+                opened.ino !== file.stat.ino
+            )
+                fail('Unavailable', 'The native project file changed or exceeds 1 MiB.');
+            const bytes = new Uint8Array(opened.size + 1);
+            let size = 0;
+            while (size < bytes.length) {
+                const count = host.readSync(fd, bytes, size, bytes.length - size, null);
+                if (!count) break;
+                size += count;
+            }
+            if (size !== opened.size)
+                fail('Unavailable', 'The native project file changed while reading.');
+            return {
+                bytes: bytes.subarray(0, size),
+                remove() {
+                    const current = projectFile(path);
+                    if (
+                        current.stat.dev !== opened.dev ||
+                        current.stat.ino !== opened.ino ||
+                        current.stat.size !== opened.size ||
+                        current.stat.mtimeMs !== opened.mtimeMs
+                    )
+                        fail('Unavailable', 'The native project file changed before removal.');
+                    host.unlinkSync(current.native);
+                },
+            };
+        } finally {
+            host.closeSync(fd);
+        }
+    }
     module.vscodeRFileHook = (encoded) => {
         const q = JSON.parse(decoder.decode(asBytes(encoded)));
         let path = absolute(q.cwd, q.path);
         if (q.action === 'pager') {
-            const original = lookup(path);
-            if (!fs.isFile(original.mode) || original.node_ops.getattr(original).size > 1024 * 1024)
-                fail('Unavailable', 'The webR pager accepts regular text files up to 1 MiB.');
-            const text = decoder.decode(fs.readFile(path)).replace(/[^\n]\x08/g, '');
+            let bytes, remove;
+            if (isProject(path)) {
+                const page = projectPage(path);
+                bytes = page.bytes;
+                remove = page.remove;
+            } else {
+                const original = lookup(path);
+                if (
+                    !fs.isFile(original.mode) ||
+                    original.node_ops.getattr(original).size > 1024 * 1024
+                )
+                    fail('Unavailable', 'The webR pager accepts regular text files up to 1 MiB.');
+                bytes = fs.readFile(path);
+                remove = () => fs.unlink(path);
+            }
+            const text = decoder.decode(bytes).replace(/[^\n]\x08/g, '');
             const title =
                 String(q.title || 'R help')
                     .replace(/[^A-Za-z0-9_-]+/g, '-')
@@ -321,21 +447,12 @@ export const fileSystemBootstrap = String.raw`(() => {
             // Exclusive creation avoids following or replacing an existing name.
             fs.writeFile(output, new TextEncoder().encode(text), { flags: 1 | 64 | 128 | 131072 });
             fs.chmod(output, 0o444);
-            if (q.remove === true) fs.unlink(path);
+            if (q.remove === true) remove();
             path = output;
         } else if (q.action === 'editor') {
             // A desktop /project path is opened by the owning native workspace,
             // which performs its own containment check. Every other path is MEMFS.
-            let nativeProject = false;
-            if (path === '/project' || path.startsWith('/project/')) {
-                try {
-                    const mount = fs.lookupNode(fs.root, 'project').mounted;
-                    nativeProject = !!mount && mount.type === fs.filesystems.NODEFS;
-                } catch (e) {
-                    if (!missing(e)) throw e;
-                }
-            }
-            if (!nativeProject) {
+            if (!isProject(path)) {
                 const node = lookup(path, true);
                 if (node && !fs.isFile(node.mode))
                     fail('FileIsADirectory', 'Expected a regular file.');

@@ -380,6 +380,47 @@ suite('R Interactive webR provider', function () {
         assert.deepEqual(openedPaths(custom), []);
     });
 
+    test('pages native project files into read-only snapshots while keeping generic file access isolated', async () => {
+        const files = new AgentWebRFileAccess(client);
+        const title = 'Project note';
+        const name = "notes #1 ('demo').txt";
+        const target = path.join(project, name);
+        fs.writeFileSync(target, 'first line\nsecond line\n');
+        const page = await submit(
+            `file.show(${JSON.stringify(name)}, title=${JSON.stringify(title)}, delete.file=TRUE)`,
+        );
+        assert.equal((await wait(page, 'finished')).data.state, 'success', output(page));
+        const notification = await wait(page, 'notification');
+        assert.equal(notification.data.method, 'webR/openFile');
+        const params = notification.data.params as { path: string; create: boolean };
+        assert.equal(params.create, false);
+        assert.match(params.path, /^\/tmp\/.+\.txt$/);
+        assert.equal((await files.stat(params.path)).readonly, true);
+        assert.equal(
+            new TextDecoder().decode((await files.readFile(params.path)).bytes),
+            'first line\nsecond line\n',
+        );
+        assert.equal(fs.existsSync(target), false);
+        fs.writeFileSync(target, 'retained');
+        const keep = await submit(`file.show(${JSON.stringify(name)})`);
+        assert.equal((await wait(keep, 'finished')).data.state, 'success', output(keep));
+        await wait(keep, 'notification');
+        assert.equal(fs.readFileSync(target, 'utf8'), 'retained');
+        await assert.rejects(files.readFile('/project/' + name), { code: 'NoPermissions' });
+
+        // A directory junction works without special symlink privileges on Windows.
+        const outside = path.join(root, 'outside-project');
+        fs.mkdirSync(outside);
+        fs.writeFileSync(path.join(outside, 'example.txt'), 'unrelated');
+        fs.symlinkSync(outside, path.join(project, 'linked'), 'junction');
+        const link = await submit('file.show("linked/example.txt", delete.file=TRUE)');
+        assert.equal((await wait(link, 'finished')).data.state, 'error');
+        assert.equal(fs.readFileSync(path.join(outside, 'example.txt'), 'utf8'), 'unrelated');
+        assert.ok(
+            !events.some((event) => event.executionId === link && event.type === 'notification'),
+        );
+    });
+
     test('downloads a repository index with private host scratch files and the R project as its working directory', async () => {
         // This makes the upstream synchronous HTTP bridge fail in the launcher
         // directory even when a privileged runner could write to a read-only folder.

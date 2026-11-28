@@ -77,6 +77,7 @@ export class WebRBackend implements SessionBackend {
             await console.start();
             await runtime.FS.mkdir('/project');
             await runtime.FS.mount('NODEFS', { root: this.settings.directory }, '/project');
+            await runtime.evalRVoid('webr::eval_js("globalThis.Module.vscodeRPinFileProject()")');
             await runtime.evalRVoid('base::setwd("/project")');
             this.webRFiles = createWebRFileAccess(runtime);
             const rVersion = await runtime.evalRString('R.version.string');
