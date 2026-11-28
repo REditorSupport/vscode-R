@@ -7,6 +7,8 @@ import type { WebRPackageContext, WebRPackageSource, WebRSessionPackage } from '
 import packages from './packages.json';
 import serverModules from './serverModules.json';
 
+const toolPackages = packages.map((asset) => asset.name);
+
 export interface WebRLanguageSession {
     dispatch(message: Message): Promise<Message[]>;
     refreshPackageContext(): Promise<void>;
@@ -37,6 +39,12 @@ export async function createWebRLanguageSession(
     const lifetime = new AbortController();
     const owned = new Set<WebR>();
     const documents = new LanguageDocuments();
+    // A user package with another build of a pinned namespace cannot be loaded
+    // alongside it. Its name remains visible, with metadata marked unavailable.
+    const reserved = new Set(toolPackages);
+    const unavailable = (pkg: WebRSessionPackage) =>
+        pkg.unavailable === true || (Boolean(pkg.archive) && reserved.has(pkg.name));
+
     let queue = Promise.resolve();
     let shutdown = false;
     function release(runtime: WebR) {
@@ -63,7 +71,7 @@ export async function createWebRLanguageSession(
         const added: string[] = [];
         try {
             for (const pkg of entries) {
-                if (!pkg.archive || !packageSource) {
+                if (!pkg.archive || !packageSource || unavailable(pkg)) {
                     continue;
                 }
                 lifetime.signal.throwIfAborted();
@@ -83,12 +91,17 @@ export async function createWebRLanguageSession(
         }
         if (context) {
             await runtime.evalRVoid(
-                'assign("session_context", list(installed=as.character(unlist(installed)), attached=as.character(unlist(attached)), revision=revision), envir=.GlobalEnv)',
+                'assign("session_context", lapply(jsonlite::fromJSON(context), as.character), envir=.GlobalEnv)',
                 {
                     env: {
-                        installed: context.packages.map((p) => p.name),
-                        attached: context.attached,
-                        revision: context.libraryId + ':' + context.revision,
+                        context: JSON.stringify({
+                            installed: context.packages.map((pkg) => pkg.name),
+                            attached: context.attached,
+                            unavailable: context.packages
+                                .filter(unavailable)
+                                .map((pkg) => pkg.name),
+                            revision: context.libraryId + ':' + context.revision,
+                        }),
                     },
                 },
             );
@@ -121,11 +134,27 @@ export async function createWebRLanguageSession(
                 }
             }
             await runtime.FS.unlink('/tmp/pkg.tgz');
+            await runtime.evalRVoid(
+                '.libPaths(c("/language-library", .libPaths())); loadNamespace("collections")',
+            );
+            if (packageSource) {
+                // Additional dependencies such as jsonlite and withr can first be
+                // used after initialization. Resolve them all against our pinned
+                // library while the user's package images are still invisible.
+                await runtime.evalRVoid(
+                    'invisible(lapply(names, loadNamespace, lib.loc="/language-library"))',
+                    { env: { names: toolPackages } },
+                );
+                const loaded = await runtime.evalRString(
+                    'paste(loadedNamespaces(), collapse="\\n")',
+                );
+                for (const name of loaded.split('\n')) {
+                    reserved.add(name);
+                }
+            }
             await runtime.FS.mkdir('/session-library');
             await mount(runtime, context?.packages ?? []);
-            await runtime.evalRVoid(
-                '.libPaths(c("/session-library", "/language-library", .libPaths())); loadNamespace("collections")',
-            );
+            await runtime.evalRVoid('.libPaths(c("/session-library", .libPaths()))');
             // Prefer an integrated, compatible published API. The current pinned Wasm binary
             // predates it, so development builds pair its providers with verified upstream modules.
             const exported = await runtime.evalRBoolean(
@@ -187,7 +216,8 @@ export async function createWebRLanguageSession(
         }
         const old = new Map(applied?.packages.map((p) => [p.name, p.archive]));
         const current = new Map(next?.packages.map((p) => [p.name, p.archive]));
-        const additions = next?.packages.filter((p) => p.archive && !old.has(p.name)) ?? [];
+        const additions =
+            next?.packages.filter((p) => p.archive && !unavailable(p) && !old.has(p.name)) ?? [];
         // R caches loaded namespace DLLs. Replacing/removing their files underneath a
         // live worker can leave stale functions. Start the replacement before retiring it.
         const replaced =
