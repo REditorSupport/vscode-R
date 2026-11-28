@@ -15,6 +15,7 @@ import {
     SessionBackend,
     StopRefusedError,
     inspectionMethod,
+    isViewerInspection,
 } from './backend';
 import {
     AGENT_PROTOCOL,
@@ -638,17 +639,25 @@ export class SessionAgent {
                 this.state('busy');
                 break;
             case 'inspect': {
-                if (this.backend.capabilities.inspection === false) {
+                const request = {
+                    method: inspectionMethod(params.method),
+                    params: object(params.params ?? {}),
+                    timeout: 5000,
+                };
+                if (
+                    this.backend.capabilities.inspection === false &&
+                    !(this.backend.capabilities.viewerInspection && isViewerInspection(request))
+                ) {
                     throw new Error('This runtime does not support inspection');
                 }
-                if (params.method === 'workspace') {
+                if (request.method === 'workspace') {
                     if (!this.current) {
                         await this.refreshWorkspace();
                     }
                     result = this.workspace ?? {};
                     break;
                 }
-                const method = inspectionMethod(params.method);
+                const { method } = request;
                 // Opening a viewer and closing a handle change what every client
                 // of the session sees, while reading a page does not.
                 if (method === 'jdv_open_viewer' || method === 'jdv_handle_close') {
@@ -657,7 +666,7 @@ export class SessionAgent {
                 if (this.current) {
                     // A cleared output must not keep its value alive. R releases
                     // the handle once it is idle, before the next cell runs.
-                    const handle = object(params.params ?? {}).handle_id;
+                    const handle = request.params.handle_id;
                     if (method === 'jdv_handle_close' && typeof handle === 'string') {
                         this.pendingHandleCloses.set(handle, 0);
                         result = true;
@@ -665,11 +674,7 @@ export class SessionAgent {
                     }
                     throw new Error('R is busy; cached data remains available. Retry when idle.');
                 }
-                result = await this.backend.inspect({
-                    method,
-                    params: object(params.params ?? {}),
-                    timeout: 5000,
-                });
+                result = await this.backend.inspect(request);
                 break;
             }
             case 'asset': {
@@ -756,7 +761,7 @@ export class SessionAgent {
             this.handleBackendEvent(event);
         } catch (error) {
             // Storage failures must never stop draining runtime output.
-            if (event.type === 'display') {
+            if (event.type === 'display' || event.type === 'widget') {
                 const key = event.executionId ?? 'session';
                 if (this.retentionWarnings.has(key)) {
                     return;
@@ -830,6 +835,12 @@ export class SessionAgent {
                 this.input = { ...event.data, executionId: executionId ?? this.current };
                 this.event('input', this.input, executionId);
                 this.state('input');
+                break;
+            case 'widget':
+                this.display(
+                    { kind: 'html', asset: this.assets.importHtmlFiles(event.files) },
+                    executionId,
+                );
                 break;
             case 'display':
                 this.display(event.data, executionId);
