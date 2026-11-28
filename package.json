@@ -1969,7 +1969,7 @@
           ],
           "default": "auto",
           "scope": "resource",
-          "description": "Select the language server runtime. The webR integration is experimental. Its implementation and behavior may change substantially between releases."
+          "description": "Select the language server runtime for source editors. R Interactive inputs and cells follow their session provider. The webR integration is experimental. Its implementation and behavior may change substantially between releases."
         },
         "r.lsp.enabled": {
           "type": "boolean",
