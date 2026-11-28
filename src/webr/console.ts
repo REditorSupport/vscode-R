@@ -48,7 +48,11 @@ export class WebRConsole {
         private readonly onExit?: (error?: Error) => void,
         crypto: Pick<Crypto, 'randomUUID' | 'subtle'> = globalThis.crypto,
     ) {
-        this.packages = new WebRPackageCapture(runtime, crypto);
+        this.packages = new WebRPackageCapture(runtime, crypto, (message) => {
+            if (!this.closed) {
+                this.onEvent({ type: 'stream', channel: 'stderr', text: message + '\n' });
+            }
+        });
     }
 
     async start(): Promise<void> {

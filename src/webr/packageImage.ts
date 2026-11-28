@@ -15,13 +15,24 @@ export const packageImageBootstrap = String.raw`(() => {
     const fs = globalThis.Module.FS;
     const encoder = new TextEncoder();
     let descriptions = new Map();
+    let bundled;
     const packageName = /^[A-Za-z][A-Za-z0-9.]*$/;
     function fileStamp(path) {
         const stat = fs.stat(path);
         return [stat.ino, stat.size, stat.mtime.getTime(), stat.ctime.getTime()].join(':');
     }
-    function packageStamp(path) {
-        return [fs.stat(path).ino, fileStamp(path + '/DESCRIPTION'), fileStamp(path + '/Meta/package.rds')].join(':');
+    function packageStamp(path, name) {
+        const root = fs.stat(path);
+        const fields = [root.ino, fileStamp(path + '/DESCRIPTION'), fileStamp(path + '/Meta/package.rds')];
+        if (bundled && bundled.get(path) !== root.ino) {
+            fields.push(fileStamp(path));
+            // Detect in-place rebuilds of the same version, even when DESCRIPTION is preserved.
+            for (const relative of ['NAMESPACE', 'Meta/nsInfo.rds', 'R/' + name + '.rdx',
+                'R/' + name + '.rdb', 'help/' + name + '.rdx', 'help/' + name + '.rdb', 'libs/' + name + '.so']) {
+                try { fields.push(fileStamp(path + '/' + relative)); } catch { fields.push(''); }
+            }
+        }
+        return fields.join(':');
     }
     globalThis.Module.vscodeRPackageList = (paths, attached) => {
         const found = new Map();
@@ -32,7 +43,7 @@ export const packageImageBootstrap = String.raw`(() => {
                 const path = lib.replace(/\/$/, '') + '/' + name;
                 let signature;
                 try {
-                    signature = packageStamp(path);
+                    signature = packageStamp(path, name);
                 } catch {
                     continue; // Lock directories and other incomplete installations.
                 }
@@ -44,12 +55,13 @@ export const packageImageBootstrap = String.raw`(() => {
                     if (!version) continue;
                     // Reading can materialize lazy files in the bundled distribution.
                     fs.readFile(path + '/Meta/package.rds');
-                    info = {name, version, path, stamp: packageStamp(path)};
+                    info = {name, version, path, stamp: packageStamp(path, name)};
                 }
                 found.set(name, info); // First match in .libPaths() wins.
                 next.set(path, info);
             }
         }
+        if (!bundled) bundled = new Map([...next.keys()].map(path => [path, fs.stat(path).ino]));
         descriptions = next;
         const packages = [...found.values()].sort((a,b) => a.name < b.name ? -1 : 1);
         return JSON.stringify({packages, attached});
