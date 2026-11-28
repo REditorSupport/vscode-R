@@ -55,7 +55,7 @@
           "id": "workspaceViewer",
           "title": "R",
           "icon": "./images/Rlogo.svg",
-          "when": "r.isActive"
+          "when": "r.isActive || r.webExtension"
         }
       ]
     },
@@ -71,7 +71,8 @@
           "id": "workspaceViewer",
           "name": "Workspace",
           "icon": "./images/Rlogo.svg",
-          "contextualTitle": "R"
+          "contextualTitle": "R",
+          "when": "!r.webExtension"
         },
         {
           "id": "rHelpPages",
@@ -1737,17 +1738,17 @@
         },
         {
           "command": "r.interactive.connect",
-          "when": "view == rInteractiveSessions",
+          "when": "view == rInteractiveSessions && !r.webExtension",
           "group": "navigation@2"
         },
         {
           "command": "r.interactive.refresh",
-          "when": "view == rInteractiveSessions",
+          "when": "view == rInteractiveSessions && !r.webExtension",
           "group": "navigation@3"
         },
         {
           "command": "r.interactive.stopSelected",
-          "when": "view == rInteractiveSessions",
+          "when": "view == rInteractiveSessions && !r.webExtension",
           "group": "navigation@4"
         },
         {

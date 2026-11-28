@@ -13,6 +13,7 @@ import { createWebRMessageTransports } from '../webr/messageTransports';
 import { cachedWebRAssets } from '../webr/assetCache';
 import { WEBR_BASE_URL } from '../webr/runtime';
 import type { BrowserInteractive } from './interactive';
+import { WEBR_FILE_SCHEME } from '../webr/sessionFiles';
 
 /** The service provides one retry action for startup and worker failures. */
 class WorkerLanguageClient extends LanguageClient {
@@ -37,18 +38,32 @@ interface ClientSlot {
 }
 
 /** A notebook filter is matched against the owning notebook URI, not the cell URI. */
-function notebookSelector(notebook: vscode.NotebookDocument): DocumentFilter[] {
+function notebookSelector(notebook: vscode.NotebookDocument, files?: string): DocumentFilter[] {
     const pattern = notebook.uri.fsPath.replace(/[?*{}[\]]/g, (char) => `[${char}]`);
-    return rLanguages.map((language) => ({
+    const selectors: DocumentFilter[] = rLanguages.map((language) => ({
         language,
         notebook: { notebookType: interactiveType, scheme: notebook.uri.scheme, pattern },
     }));
+    if (files) {
+        selectors.push(
+            ...rLanguages.map((language) => ({
+                language,
+                scheme: WEBR_FILE_SCHEME,
+                pattern: files,
+            })),
+        );
+    }
+    return selectors;
 }
 
 /** The provider selector matches fsPath. Virtual notebooks can also differ only
  * in URI authority or query. Keep their text and requests in the owning worker.
  */
-function notebookSession(owner: vscode.Uri, session: WebRLanguageSession): WebRLanguageSession {
+function notebookSession(
+    owner: vscode.NotebookDocument,
+    session: WebRLanguageSession,
+    interactive: BrowserInteractive,
+): WebRLanguageSession {
     return {
         close: () => session.close(),
         refreshPackageContext: () => session.refreshPackageContext(),
@@ -60,12 +75,14 @@ function notebookSession(owner: vscode.Uri, session: WebRLanguageSession): WebRL
                 const params = message.params as { textDocument?: { uri?: unknown } } | undefined;
                 if (typeof params?.textDocument?.uri === 'string') {
                     const cell = vscode.Uri.parse(params.textDocument.uri);
-                    if (
-                        cell.scheme !== 'vscode-notebook-cell' ||
-                        cell.authority !== owner.authority ||
-                        cell.path !== owner.path ||
-                        cell.query !== owner.query
-                    ) {
+                    const matches =
+                        cell.scheme === WEBR_FILE_SCHEME
+                            ? interactive.fileNotebook(cell) === owner
+                            : cell.scheme === 'vscode-notebook-cell' &&
+                              cell.authority === owner.uri.authority &&
+                              cell.path === owner.uri.path &&
+                              cell.query === owner.uri.query;
+                    if (!matches) {
                         return Promise.resolve(
                             Message.isRequest(message)
                                 ? [{ jsonrpc: '2.0', id: message.id, result: null }]
@@ -92,6 +109,7 @@ export class BrowserLanguageService implements vscode.Disposable {
         private readonly interactive: BrowserInteractive,
     ) {
         this.listeners = [
+            interactive.onDidChangeFileOwners(() => this.refresh()),
             interactive.onDidChangePackages((notebook) => {
                 const slot = this.clients.get(notebook.uri.toString());
                 if (slot?.client.isRunning()) {
@@ -141,8 +159,16 @@ export class BrowserLanguageService implements vscode.Disposable {
         const desired = new Map<string, DocumentFilter[]>();
         if (settings.get('lsp.enabled', true)) {
             const sources = new Set<string>();
+            const filesFor = new Set<vscode.NotebookDocument>();
             const otherNotebooks = new Set<string>();
             for (const doc of vscode.workspace.textDocuments) {
+                if (doc.uri.scheme === WEBR_FILE_SCHEME) {
+                    const owner = this.interactive.fileNotebook(doc.uri);
+                    if (owner && rLanguages.includes(doc.languageId)) {
+                        filesFor.add(owner);
+                    }
+                    continue;
+                }
                 if (
                     rLanguages.includes(doc.languageId) &&
                     doc.uri.scheme !== 'vscode-notebook-cell'
@@ -152,6 +178,7 @@ export class BrowserLanguageService implements vscode.Disposable {
             }
             for (const notebook of vscode.workspace.notebookDocuments) {
                 if (
+                    !filesFor.has(notebook) &&
                     !notebook
                         .getCells()
                         .some((cell) => rLanguages.includes(cell.document.languageId))
@@ -159,7 +186,10 @@ export class BrowserLanguageService implements vscode.Disposable {
                     continue;
                 }
                 if (notebook.notebookType === interactiveType) {
-                    desired.set(notebook.uri.toString(), notebookSelector(notebook));
+                    desired.set(
+                        notebook.uri.toString(),
+                        notebookSelector(notebook, this.interactive.fileSelector(notebook)),
+                    );
                 } else {
                     otherNotebooks.add(notebook.notebookType);
                 }
@@ -225,7 +255,7 @@ export class BrowserLanguageService implements vscode.Disposable {
                 }
                 current.session = session;
                 return createWebRMessageTransports(
-                    key === 'source' ? session : notebookSession(vscode.Uri.parse(key), session),
+                    owner ? notebookSession(owner, session, this.interactive) : session,
                 );
             },
             {

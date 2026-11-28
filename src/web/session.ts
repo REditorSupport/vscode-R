@@ -5,6 +5,7 @@ import { WebRConsole, type WebRConsoleEvent } from '../webr/console';
 import { WEBR_BASE_URL } from '../webr/runtime';
 import type { WebRPackageContext } from '../webr/packageContext';
 import { sessionDirectory } from './files';
+import { createWebRFileAccess, type WebRFileAccess } from '../webr/filesystem';
 import { BrowserViewers } from './viewers';
 import { webRWidgetHtml } from '../webr/widgetHtml';
 
@@ -25,7 +26,12 @@ interface ActiveCell {
 export class BrowserSession implements vscode.Disposable {
     private readonly supportsInterrupt =
         globalThis.crossOriginIsolated === true && typeof SharedArrayBuffer !== 'undefined';
-    private worker?: { runtime: WebR; console: WebRConsole; ready: Promise<void> };
+    private worker?: {
+        runtime: WebR;
+        console: WebRConsole;
+        ready: Promise<void>;
+        files: WebRFileAccess;
+    };
     private current?: ActiveCell;
     private queue = Promise.resolve();
     private executionOrder = 0;
@@ -43,6 +49,9 @@ export class BrowserSession implements vscode.Disposable {
         extension: vscode.Uri,
         doc: vscode.NotebookDocument,
         private readonly packagesChanged: () => void,
+        private readonly stateChanged: () => void,
+        private readonly filesChanged: () => void,
+        private readonly openFile: (path: string, create: boolean) => Promise<void>,
     ) {
         this.viewers = new BrowserViewers(extension, doc, (method, params) =>
             this.run(async () => {
@@ -53,6 +62,22 @@ export class BrowserSession implements vscode.Disposable {
                 return worker.console.inspect(method, params);
             }),
         );
+    }
+
+    async fileAccess(): Promise<WebRFileAccess> {
+        const worker = this.getWorker();
+        await worker.ready;
+        return worker.files;
+    }
+
+    get state(): string {
+        if (this.closed || this.failed) {
+            return 'Stopped';
+        }
+        if (this.current) {
+            return 'Running';
+        }
+        return this.worker ? 'Ready' : 'Ready to start';
     }
 
     get packageContext(): WebRPackageContext | undefined {
@@ -97,7 +122,6 @@ export class BrowserSession implements vscode.Disposable {
         if (!this.worker) {
             const runtime = new WebR({
                 baseUrl: WEBR_BASE_URL,
-                homedir: sessionDirectory,
                 channelType: this.supportsInterrupt
                     ? ChannelType.SharedArrayBuffer
                     : ChannelType.PostMessage,
@@ -115,17 +139,33 @@ export class BrowserSession implements vscode.Disposable {
                         'The webR worker ended. Restart the session to run more code.',
                         { cause: error },
                     );
+                    this.stateChanged();
                 },
             );
-            const ready = session.start().catch((error: unknown) => {
-                session.close();
-                if (this.worker?.console === session) {
-                    this.clearPackages();
-                    this.worker = undefined;
-                }
-                throw error;
-            });
-            this.worker = { runtime, console: session, ready };
+            const ready = session
+                .start()
+                .then(async () => {
+                    // The execution working directory is distinct from webR's retained
+                    // /home/web_user. Both live in this worker's virtual filesystem.
+                    await runtime.FS.mkdir(sessionDirectory);
+                    await runtime.evalRVoid('base::setwd(directory)', {
+                        env: { directory: sessionDirectory },
+                    });
+                })
+                .catch((error: unknown) => {
+                    session.close();
+                    if (this.worker?.console === session) {
+                        this.clearPackages();
+                        this.worker = undefined;
+                    }
+                    throw error;
+                });
+            const files = createWebRFileAccess(runtime, (operation) => this.run(operation));
+            this.worker = { runtime, console: session, ready, files };
+            void ready.then(
+                () => this.stateChanged(),
+                () => this.stateChanged(),
+            );
         }
         return this.worker;
     }
@@ -171,6 +211,7 @@ export class BrowserSession implements vscode.Disposable {
             ),
         };
         this.current = active;
+        this.stateChanged();
         execution.executionOrder = ++this.executionOrder;
         execution.start(Date.now());
         let success = false;
@@ -208,11 +249,23 @@ export class BrowserSession implements vscode.Disposable {
             if (this.current === active) {
                 this.current = undefined;
                 execution.end(success, Date.now());
+                this.filesChanged();
+                this.stateChanged();
             }
         }
     }
 
     private onEvent(event: WebRConsoleEvent): void {
+        if (event.type === 'openFile') {
+            if (!this.closed) {
+                void this.openFile(event.path, event.create).catch((error: unknown) => {
+                    if (!this.closed) {
+                        void vscode.window.showErrorMessage(String(error));
+                    }
+                });
+            }
+            return;
+        }
         if (event.type === 'packageContext') {
             if (this.closed || this.failed) {
                 return;
