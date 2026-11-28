@@ -84,6 +84,45 @@ suite('webR virtual filesystem', function () {
         await assert.rejects(files.stat(renamed), { code: 'FileNotFound' });
     });
 
+    test('protects the working directory and its ancestors during directory mutations', async () => {
+        const active = folder + '/active';
+        const cwd = active + '/nested';
+        const sibling = folder + '/act';
+        await files.createDirectory(active);
+        await files.createDirectory(cwd);
+        await files.createDirectory(sibling);
+        const original = await runtime.evalRString('getwd()');
+        await runtime.evalRVoid('setwd(path); writeLines("before", "original.txt")', {
+            env: { path: cwd },
+        });
+        try {
+            await assert.rejects(files.rename(active, folder + '/moved', { overwrite: false }), {
+                code: 'NoPermissions',
+            });
+            await assert.rejects(files.rename(sibling, active, { overwrite: true }), {
+                code: 'NoPermissions',
+            });
+            await assert.rejects(files.rename(sibling, cwd, { overwrite: true }), {
+                code: 'NoPermissions',
+            });
+            await assert.rejects(files.delete(active, { recursive: true }), {
+                code: 'NoPermissions',
+            });
+            assert.equal(await runtime.evalRString('getwd()'), cwd);
+            assert.equal(await runtime.evalRString('readLines("original.txt")'), 'before');
+            await runtime.evalRVoid('writeLines("after", "relative.txt")');
+            assert.equal(
+                new TextDecoder().decode((await files.readFile(cwd + '/relative.txt')).bytes),
+                'after\n',
+            );
+            await assert.rejects(files.stat(folder + '/moved'), { code: 'FileNotFound' });
+            // A common name prefix is not an ancestor.
+            await files.rename(sibling, folder + '/sibling', { overwrite: false });
+        } finally {
+            await runtime.evalRVoid('setwd(path)', { env: { path: original } });
+        }
+    });
+
     test('rejects a stale save even when R preserves the original size and modification time', async () => {
         const file = folder + '/sample.bin';
         // R may rewrite data and restore its timestamp, as data-copying tools do.
