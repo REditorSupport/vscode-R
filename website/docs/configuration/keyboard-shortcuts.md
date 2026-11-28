@@ -150,7 +150,7 @@ R commands in the terminal:
 1. `r.runCommand` to make a keybinding to run any R expression.
 2. `r.runCommandWithEditorPath` to create a keybinding for an R expression where
    the placeholder value `$$` is interpolated with the current file path.
-3. `runCommandWithSelectionOrWord` to create a keybinding for an R expression
+3. `r.runCommandWithSelectionOrWord` to create a keybinding for an R expression
    where `$$` is interpolated with the current selection or the current word the
    cursor is on.
 
