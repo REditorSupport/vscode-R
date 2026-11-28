@@ -320,6 +320,7 @@ export class InteractiveManager
                                   webR.map((manifest) => ({
                                       label: manifest.label,
                                       description: this.sessionChoiceDescription(manifest),
+                                      detail: manifest.directory + ' · ' + manifest.id.slice(0, 8),
                                       manifest,
                                   })),
                                   { title: 'Open webR Session File' },

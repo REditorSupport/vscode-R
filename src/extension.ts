@@ -281,7 +281,7 @@ export async function activate(
 
     // initialize the package/help related functions
     globalRHelp = await rHelp.initializeHelp(context, rExtension);
-    const sessionFiles = new WebRSessionFiles();
+    const sessionFiles = new WebRSessionFiles(context.workspaceState);
     context.subscriptions.push(new InteractiveManager(context, sessionFiles), sessionFiles);
 
     // register codelens and completion providers for r markdown and r files
