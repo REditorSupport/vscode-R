@@ -244,8 +244,12 @@ export class LanguageService implements Disposable {
         const debug = this.config.get<boolean>('lsp.debug');
         const useRenvLibPath = this.config.get<boolean>('useRenvLibPath') ?? false;
         const policy = resourceConfig.get<string>('lsp.runtime', 'auto');
+        // Interactive input/cell clients follow their bound runtime in auto mode.
+        // Ordinary source files keep their shared workspace language server.
+        const useWebR =
+            policy === 'webR' || (policy === 'auto' && target?.interactiveProvider === 'webr');
         const resolution =
-            policy === 'webR' || target?.rPath
+            useWebR || target?.rPath
                 ? undefined
                 : await withRpcCancellation(
                       () => resolveRPath(resource, policy === 'native'),
@@ -254,7 +258,7 @@ export class LanguageService implements Disposable {
         if (this.disposed) {
             throw new Error('The R language service is shutting down.');
         }
-        const rPath = policy === 'webR' ? '' : target?.rPath || resolution?.path || '';
+        const rPath = useWebR ? '' : target?.rPath || resolution?.path || '';
         if (!rPath && policy === 'auto' && resolution?.setting) {
             const message = `Cannot find the R executable configured by r.${resolution.setting}. Fix or clear this setting, or set r.lsp.runtime to "webR", then reload the window.`;
             this.outputChannel.appendLine(`Skipping the R language server in ${cwd}. ${message}`);
@@ -605,7 +609,7 @@ export class LanguageService implements Disposable {
                         selector,
                         target?.workingDir ?? folder?.uri.fsPath ?? os.homedir(),
                         folder,
-                        folder?.uri,
+                        folder?.uri ?? document.uri,
                         target,
                     );
                 }
@@ -790,7 +794,10 @@ export class LanguageService implements Disposable {
                     return;
                 }
                 const document = workspace.textDocuments.find(
-                    (doc) => this.getKey(doc.uri) === this.getKey(uri),
+                    (doc) =>
+                        !doc.isClosed &&
+                        (doc.languageId === 'r' || doc.languageId === 'rmd') &&
+                        this.getKey(doc.uri) === this.getKey(uri),
                 );
                 if (document) {
                     updateDocument(document, true);
