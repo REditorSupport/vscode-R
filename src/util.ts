@@ -84,7 +84,11 @@ export function getRPathConfigEntry(term: boolean = false): string {
 
 let pendingMissingRMessage: Promise<void> | undefined;
 
-export async function getRpath(quote = false, resource?: vscode.Uri): Promise<string | undefined> {
+export async function getRpath(
+    quote = false,
+    resource?: vscode.Uri,
+    warnIfMissing = true,
+): Promise<string | undefined> {
     const configEntry = getRPathConfigEntry();
     const resolution = await resolveBackgroundR(
         getRPathResolverDependencies(resource),
@@ -92,7 +96,7 @@ export async function getRpath(quote = false, resource?: vscode.Uri): Promise<st
     );
     const rpath = formatRPath(resolution, quote, process.platform);
 
-    if (!rpath && !pendingMissingRMessage) {
+    if (!rpath && warnIfMissing && !pendingMissingRMessage) {
         const clearPending = () => {
             pendingMissingRMessage = undefined;
         };
