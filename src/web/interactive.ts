@@ -29,7 +29,7 @@ export class BrowserInteractive implements vscode.Disposable {
         'R (webR)',
     );
     private readonly sessions = new Map<vscode.NotebookDocument, BrowserSession>();
-    private readonly files = new WebRSessionFiles();
+    private readonly files: WebRSessionFiles;
     private readonly treeChanges = new vscode.EventEmitter<void>();
     private readonly registrationsByNotebook = new Map<
         vscode.NotebookDocument,
@@ -50,6 +50,7 @@ export class BrowserInteractive implements vscode.Disposable {
     private disposed = false;
 
     constructor(private readonly context: vscode.ExtensionContext) {
+        this.files = new WebRSessionFiles(context.workspaceState);
         this.controller.supportedLanguages = ['r'];
         this.controller.supportsExecutionOrder = true;
         this.controller.description = 'webR (experimental) · R in this browser';
