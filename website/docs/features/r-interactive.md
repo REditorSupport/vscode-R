@@ -4,6 +4,7 @@ R Interactive runs R independently of the VS Code extension host. Each session h
 
 ::: warning Experimental
 R Interactive was introduced in vscode-R 3.2.0 ([PR #1805](https://github.com/REditorSupport/vscode-R/pull/1805)). The feature and its `r.interactive.*` settings may change in future releases.
+The webR backend is experimental. Its implementation and behavior may change substantially between releases.
 :::
 
 ## Requirements and setup
