@@ -623,6 +623,11 @@ dispatch_message <- function(line) {
     )
 
     if (payload$method %in% names(handlers)) {
+      # rpc_send() must not wait for a reply while a handler runs: the poll that
+      # would read it is scheduled only after this dispatch returns.
+      answering <- .sess_env$answering_request
+      .sess_env$answering_request <- TRUE
+      on.exit(.sess_env$answering_request <- answering, add = TRUE)
       tryCatch(
         {
           res <- handlers[[payload$method]](payload$params)

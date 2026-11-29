@@ -128,6 +128,55 @@ local({
   expect_identical(jdv::jdv_connection()$state, "embedded")
   jdv::jdv_disconnect()
 
+  # A View() reached while sess answers a socket request cannot wait for the
+  # `jdv/address` reply, which only the next poll would read. It falls back to
+  # the sess viewer instead of blocking R.
+  unlockBinding("request_client", ns)
+  assign("request_client", original_request_client, envir = ns)
+  lockBinding("request_client", ns)
+  messages <- local({
+    workspace_name <- basename(tempfile("jdv_workspace_"))
+    assign(workspace_name, sample, envir = .GlobalEnv)
+    # connect() sets the directory that request IDs are made in.
+    previous_tempdir <- runtime$tempdir
+    runtime$tempdir <- tempdir()
+    on.exit(
+      {
+        setTimeLimit(elapsed = Inf)
+        runtime$tempdir <- previous_tempdir
+        rm(list = workspace_name, envir = .GlobalEnv)
+      },
+      add = TRUE
+    )
+    setTimeLimit(elapsed = 10, transient = TRUE)
+    sess:::dispatch_message(as.character(jsonlite::toJSON(
+      list(
+        jsonrpc = "2.0",
+        id = "workspace-view",
+        method = "workspace_view",
+        params = list(name = workspace_name)
+      ),
+      auto_unbox = TRUE
+    )))
+    read_messages()
+  })
+  reply <- Filter(function(message) identical(message$id, "workspace-view"), messages)
+  expect_identical(length(reply), 1L)
+  expect_true(isTRUE(reply[[1L]]$result))
+  # The time limit only keeps a regression from blocking the tests; its error
+  # would also end in the fallback, so the request itself must not be sent.
+  expect_false(any(vapply(
+    messages,
+    function(message) identical(message$method, "jdv/address"),
+    logical(1L)
+  )))
+  expect_true(any(vapply(
+    messages,
+    function(message) identical(message$method, "dataview"),
+    logical(1L)
+  )))
+  expect_identical(jdv::jdv_connection()$state, "disconnected")
+
   # A minimal viewer host: it records every line that jdv sends.
   received <- tempfile(fileext = ".jsonl")
   port <- NULL

@@ -57,6 +57,12 @@ rpc_send <- function(method, params = list(), request = FALSE) {
 
   msg <- list(jsonrpc = "2.0", method = method, params = params)
 
+  if (request && isTRUE(.sess_env$answering_request)) {
+    # The reply could only be read after the current request returns, so
+    # waiting for it would block R. Callers fall back as for a failed request.
+    stop("A request to VS Code cannot wait for its reply while R answers a VS Code request.")
+  }
+
   req_id <- NULL
   if (request) {
     req_id <- basename(tempfile("req_", tmpdir = .sess_env$tempdir))
