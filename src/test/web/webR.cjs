@@ -69,6 +69,22 @@ exports.run = async () => {
                 && (location.range ?? location.targetSelectionRange).start.line === 0);
         }, 'Definition did not resolve across the virtual and unsaved documents.');
 
+        const settings = vscode.workspace.getConfiguration('r');
+        const previousDiagnostics = settings.inspect('lsp.diagnostics')?.globalValue;
+        try {
+            const broken = (await editor('value <- )\n')).document;
+            const hasSyntaxError = () => vscode.languages.getDiagnostics(broken.uri)
+                .some(diagnostic => diagnostic.source === 'R' && diagnostic.severity === vscode.DiagnosticSeverity.Error);
+            await settings.update('lsp.diagnostics', true, vscode.ConfigurationTarget.Global);
+            await until(hasSyntaxError, 'The browser language server did not report the syntax error.');
+            await settings.update('lsp.diagnostics', false, vscode.ConfigurationTarget.Global);
+            await until(() => !hasSyntaxError(), 'Disabling diagnostics did not clear the open document.');
+            await settings.update('lsp.diagnostics', true, vscode.ConfigurationTarget.Global);
+            await until(hasSyntaxError, 'Enabling diagnostics did not recheck the open document.');
+        } finally {
+            await settings.update('lsp.diagnostics', previousDiagnostics, vscode.ConfigurationTarget.Global);
+        }
+
         await vscode.window.showTextDocument(first);
         const edit = new vscode.WorkspaceEdit();
         edit.replace(first.uri, new vscode.Range(0,0,0,9),'triple_it');
