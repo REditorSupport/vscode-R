@@ -15,14 +15,18 @@ function segments(path: string): string[] {
     return parts;
 }
 
-export async function importFiles(runtime: WebR, files: readonly vscode.Uri[]): Promise<void> {
+export async function importFiles(
+    runtime: WebR,
+    files: readonly vscode.Uri[],
+    directoryRoot = sessionDirectory,
+): Promise<void> {
     for (const file of files) {
         const folder = vscode.workspace.getWorkspaceFolder(file);
         const relative = folder
             ? vscode.workspace.asRelativePath(file)
             : file.path.slice(file.path.lastIndexOf('/') + 1);
         const parts = segments(relative);
-        let directory = sessionDirectory;
+        let directory = directoryRoot;
         for (const part of parts.slice(0, -1)) {
             directory += '/' + part;
             if (!(await runtime.FS.analyzePath(directory)).exists) {
@@ -30,7 +34,7 @@ export async function importFiles(runtime: WebR, files: readonly vscode.Uri[]): 
             }
         }
         const data = await vscode.workspace.fs.readFile(file);
-        await runtime.FS.writeFile(sessionDirectory + '/' + parts.join('/'), data);
+        await runtime.FS.writeFile(directoryRoot + '/' + parts.join('/'), data);
     }
 }
 
@@ -38,10 +42,11 @@ export async function exportFile(
     runtime: WebR,
     source: string,
     destination: vscode.Uri,
+    directoryRoot = sessionDirectory,
 ): Promise<void> {
     if (vscode.workspace.fs.isWritableFileSystem(destination.scheme) === false) {
         throw new Error('Select a destination that permits writing files.');
     }
-    const data = await runtime.FS.readFile(sessionDirectory + '/' + segments(source).join('/'));
+    const data = await runtime.FS.readFile(directoryRoot + '/' + segments(source).join('/'));
     await vscode.workspace.fs.writeFile(destination, data);
 }

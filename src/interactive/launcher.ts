@@ -215,8 +215,10 @@ export async function launchAgent(
     runtime = hostNodeRuntime(),
     log: (text: string) => void = () => undefined,
 ): Promise<SessionManifest> {
-    const supervisor = prepareSupervisor(config.supervision, config.directory);
-    runtime = await prepareNodeRuntime(config.directory, runtime);
+    // Resolve and launch native infrastructure outside the mounted contents of a bundle.
+    const launchDirectory = config.projectBundle ? os.homedir() : config.directory;
+    const supervisor = prepareSupervisor(config.supervision, launchDirectory);
+    runtime = await prepareNodeRuntime(launchDirectory, runtime);
     const node = runtime.executable;
     ensureStorageDirectory(config.storage, path.dirname(config.storage));
     const file = path.join(config.storage, 'config.json');
@@ -245,7 +247,7 @@ export async function launchAgent(
                       file,
                   ];
         try {
-            await run(supervisor.executable, args, { env, cwd: config.directory, timeout: 10000 });
+            await run(supervisor.executable, args, { env, cwd: launchDirectory, timeout: 10000 });
         } catch (error) {
             // A failed command may already have started an agent. Falling back now
             // could create two R processes using the same session registry.
@@ -265,7 +267,7 @@ export async function launchAgent(
             const child = spawn(node, [agent, file], {
                 detached: true,
                 windowsHide: true,
-                cwd: config.directory,
+                cwd: launchDirectory,
                 env,
                 stdio: ['ignore', descriptor, descriptor],
             });
@@ -296,7 +298,10 @@ export async function launchAgent(
             child.unref();
             fs.closeSync(log);
         `;
-        await run(node, ['-e', bootstrap, agent, file], { env });
+        await run(node, ['-e', bootstrap, agent, file], {
+            env,
+            ...(config.projectBundle && { cwd: launchDirectory }),
+        });
     }
     const deadline = Date.now() + 30000;
     while (Date.now() < deadline) {

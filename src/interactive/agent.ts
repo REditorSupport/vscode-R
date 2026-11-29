@@ -194,6 +194,7 @@ export class SessionAgent {
             label: config.label,
             host: os.hostname(),
             directory: config.directory,
+            projectBundle: config.projectBundle,
             endpoint: localEndpoint(this.runtime, 'control.sock'),
             token: randomBytes(32).toString('hex'),
             agentPid: process.pid,
