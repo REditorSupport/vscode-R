@@ -617,7 +617,7 @@ export class SessionAgent {
                 this.input = undefined;
                 this.state('busy');
                 break;
-            case 'inspect':
+            case 'inspect': {
                 if (this.backend.capabilities.inspection === false) {
                     throw new Error('This runtime does not support inspection');
                 }
@@ -628,15 +628,22 @@ export class SessionAgent {
                     result = this.workspace ?? {};
                     break;
                 }
+                const method = inspectionMethod(params.method);
+                // Opening a viewer and closing a handle change what every client
+                // of the session sees, while reading a page does not.
+                if (method === 'jdv_open_viewer' || method === 'jdv_handle_close') {
+                    this.requireControl(client);
+                }
                 if (this.current) {
                     throw new Error('R is busy; cached data remains available. Retry when idle.');
                 }
                 result = await this.backend.inspect({
-                    method: inspectionMethod(params.method),
+                    method,
                     params: object(params.params ?? {}),
                     timeout: 5000,
                 });
                 break;
+            }
             case 'asset': {
                 result = this.assets.read(String(params.id), 2 * 1024 * 1024).toString('base64');
                 break;

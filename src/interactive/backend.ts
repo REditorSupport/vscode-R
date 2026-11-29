@@ -121,9 +121,11 @@ export function socketInspectionMethod(method: InspectionMethod): boolean {
 }
 
 export function inspectionMethod(value: unknown): InspectionMethod {
+    // The value is checked as given, so the method that is authorized is the one that runs.
     if (
-        !(INSPECTION_METHODS as readonly string[]).includes(String(value)) &&
-        !(SOCKET_INSPECTION_METHODS as readonly string[]).includes(String(value))
+        typeof value !== 'string' ||
+        (!(INSPECTION_METHODS as readonly string[]).includes(value) &&
+            !(SOCKET_INSPECTION_METHODS as readonly string[]).includes(value))
     ) {
         throw new Error('Unsupported inspection method');
     }

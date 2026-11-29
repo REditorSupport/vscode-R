@@ -929,6 +929,46 @@ suite('Interactive backend contract', function () {
             observer.close();
         }
     });
+    test('observers read jdv handle pages but cannot open viewers or close handles', async () => {
+        const requests: InspectionRequest[] = [];
+        backend.inspectResult = (request) => {
+            requests.push(request);
+            return Promise.resolve({ json: '{}' });
+        };
+        const observer = new AgentClient(client.manifest);
+        await observer.connect();
+        try {
+            for (const method of ['jdv_open_viewer', 'jdv_handle_close']) {
+                await assert.rejects(
+                    observer.request('inspect', { method, params: { handle_id: 'h1' } }),
+                    /observing/,
+                );
+                // A method that only converts to an allowed name is not one.
+                await assert.rejects(
+                    observer.request('inspect', { method: [method], params: { handle_id: 'h1' } }),
+                    /Unsupported inspection method/,
+                );
+            }
+            await observer.request('inspect', {
+                method: 'jdv_handle_request',
+                params: { handle_id: 'h1', method: 'grid/rows', params: {} },
+            });
+            assert.deepStrictEqual(
+                requests.map((request) => request.method),
+                ['jdv_handle_request'],
+            );
+            await client.request('inspect', {
+                method: 'jdv_handle_close',
+                params: { handle_id: 'h1' },
+            });
+            assert.deepStrictEqual(
+                requests.map((request) => request.method),
+                ['jdv_handle_request', 'jdv_handle_close'],
+            );
+        } finally {
+            observer.close();
+        }
+    });
     test('expires runtime requests in replay and translates opaque reply IDs', async () => {
         backend.emit({ type: 'clientRequest', id: 'backend-opaque', method: 'choose', params: {} });
         await until(() => events.some((event) => event.type === 'clientRequest'));
