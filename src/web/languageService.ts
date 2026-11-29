@@ -101,6 +101,7 @@ export class BrowserLanguageService implements vscode.Disposable {
             {
                 documentSelector: [{ language: 'r' }, { language: 'rmd' }],
                 outputChannel: this.output,
+                synchronize: { configurationSection: 'r.lsp' },
                 revealOutputChannelOn: RevealOutputChannelOn.Never,
                 initializationFailedHandler: () => false,
                 errorHandler: {
