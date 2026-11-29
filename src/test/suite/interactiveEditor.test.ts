@@ -128,9 +128,12 @@ suite('Interactive VS Code integration', function () {
             .getConfiguration('r')
             .update('interactive.storagePath', root, vscode.ConfigurationTarget.Global);
         // Reproduce the user profile setting that makes lintr read virtual cell paths.
+        // These tests check the sess viewer's lists, snapshots and full views. When
+        // jdv is installed it serves View() and inline outputs instead; its viewer is
+        // covered by the Node tests with a real R session.
         fs.writeFileSync(
             path.join(root, '.Rprofile'),
-            'options(languageserver.lint_cache = TRUE)\n',
+            'options(languageserver.lint_cache = TRUE, sess.dataviewer = "sess")\n',
         );
         previousRProfile = process.env.R_PROFILE_USER;
         resources.add('environment', 'R_PROFILE_USER', () => {
