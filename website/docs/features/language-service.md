@@ -20,6 +20,12 @@ workspace. Package information reflects the packages installed in the worker.
 The native server can additionally index closed files and use your project's R
 library.
 
+When renaming a project-level symbol with webR, review the edits in VS Code.
+The preview covers open files in the same workspace folder. Closed files can
+still contain the old name. Renaming a local variable inside a function works
+directly. Adding or removing a workspace folder updates which open buffers
+can refer to each other, including buffers with unsaved edits.
+
 The
 [R language server](https://github.com/REditorSupport/languageserver#servers-implemented)
 implements the
