@@ -3,10 +3,38 @@ import * as sinon from 'sinon';
 import * as vscode from 'vscode';
 import * as path from 'path';
 import { HelpPanel } from '../../helpViewer/panel';
-import type { HelpFile, RHelp } from '../../helpViewer';
+import { initializeHelp, type HelpFile, type RHelp } from '../../helpViewer';
 import * as util from '../../util';
 import { trackModuleTimers, type ModuleTimerTracker } from '../common/fakeTimers';
 import { mockExtensionContext } from '../common/mockvscode';
+
+suite('Native Help runtime', () => {
+    test('selects the host workspace for native Help even when a virtual project is first', async () => {
+        const sandbox = sinon.createSandbox();
+        try {
+            const native = vscode.Uri.file(path.resolve('native-project'));
+            const virtual = vscode.Uri.from({
+                scheme: 'vscode-r-project',
+                authority: 'analysis.webrproj',
+                path: '/project-id/Analysis',
+            });
+            const folders = sandbox.stub(vscode.workspace, 'workspaceFolders');
+            const resolveR = sandbox.stub(util, 'getRpath').resolves(undefined);
+            sandbox.stub(vscode.commands, 'executeCommand').resolves();
+            const context = { extensionUri: vscode.Uri.file(__dirname) } as vscode.ExtensionContext;
+            const api = {} as Parameters<typeof initializeHelp>[1];
+            folders.get(() => [{ uri: virtual }, { uri: native }]);
+            await initializeHelp(context, api);
+            sinon.assert.calledOnceWithExactly(resolveR, false, native, false);
+            resolveR.resetHistory();
+            folders.get(() => [{ uri: virtual }]);
+            await initializeHelp(context, api);
+            sinon.assert.calledOnceWithExactly(resolveR, false, undefined, false);
+        } finally {
+            sandbox.restore();
+        }
+    });
+});
 
 suite('Help panel navigation', () => {
     let sandbox: sinon.SinonSandbox;
