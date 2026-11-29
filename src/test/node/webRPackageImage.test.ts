@@ -54,6 +54,16 @@ suite('webR read-only package images', function () {
                 Array.from(await runtime.FS.readFile('/session-library/fixture/snapshot')),
                 Array.from({ length: 256 }, (_, i) => i),
             );
+            // Official webR package installs use a WORKERFS image. Its child
+            // nodes may lack .mount even though they belong to this package.
+            const mounted = await capturePackageImage(runtime, {
+                ...pkg,
+                path: '/session-library/fixture',
+            });
+            assert.equal(
+                await packageDigest(mounted, webcrypto as Pick<Crypto, 'subtle'>),
+                archive,
+            );
             await assert.rejects(
                 runtime.FS.writeFile('/session-library/fixture/snapshot', new Uint8Array([0])),
             );
