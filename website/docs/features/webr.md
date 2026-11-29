@@ -1,5 +1,10 @@
 # webR capabilities
 
+::: warning Experimental
+vscode-R’s webR integration is experimental on desktop and in VS Code for the Web.
+Its implementation and behavior may change substantially between releases.
+:::
+
 webR runs R in a WebAssembly worker and uses packages built for that runtime.
 In a trusted desktop or Remote workspace, choose **webR** when creating an
 [R Interactive](./r-interactive.md) session. In browser-only VS Code, the R
