@@ -1839,9 +1839,15 @@
         "r.lsp.runtime": {
           "type": "string",
           "enum": ["auto", "native", "webR"],
+          "enumItemLabels": [null, null, "webR (experimental)"],
+          "enumDescriptions": [
+            "Use native R when available. Otherwise use the experimental webR integration.",
+            "Require a native R installation.",
+            "Analyze open documents in a webR worker. The first session downloads a pinned runtime and supporting packages."
+          ],
           "default": "auto",
           "scope": "resource",
-          "description": "Language server runtime. Auto uses native R when available and webR otherwise. webR downloads a pinned runtime and package library on first use and analyzes open documents."
+          "description": "Select the language server runtime. The webR integration is experimental. Its implementation and behavior may change substantially between releases."
         },
         "r.lsp.enabled": {
           "type": "boolean",

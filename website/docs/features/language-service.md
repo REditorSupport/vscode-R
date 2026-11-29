@@ -2,6 +2,9 @@
 
 ## Language server runtime
 
+vscode-R’s webR integration is **experimental**. Its implementation and behavior
+may change substantially between releases, including when `auto` selects webR.
+
 With `r.lsp.runtime` set to `auto`, vscode-R uses your configured R installation
 when available. If it cannot find R, it starts the WebAssembly build of R
 (webR) in a separate worker when you open an R document. Use `webR` to choose

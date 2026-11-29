@@ -150,6 +150,10 @@ longer forces the standard viewer: if that was your 2.x configuration, set
 The following settings could be set up to deviate from the default behavior:
 
 - `r.lsp.enabled`: Enable the R language server (default).
+- `r.lsp.runtime` selects the runtime for source editors. The default, `auto`,
+  uses native R when available and falls back to webR. Set `native` to require
+  a native R installation or `webR` to use the experimental integration.
+  Its implementation and behavior may change substantially between releases.
 - `r.executablePath`: Path to the vanilla R binary used to launch the R Language
   Server and other background processes. Examples: `/usr/bin/R`
   (Linux/macOS), `C:\\Program Files\\R\\R-4.1.0\\bin\\x64\\R.exe` (Windows). If
