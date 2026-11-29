@@ -20,6 +20,8 @@ export interface SessionIdentity {
 }
 
 export interface SessionManifest extends SessionIdentity {
+    /** Canonical bundle path on the R host, for an owned webR project. */
+    projectBundle?: string;
     protocol: number;
     label: string;
     host: string;
@@ -87,6 +89,7 @@ export interface AgentSnapshot {
 }
 
 export interface AgentSettings extends SessionIdentity {
+    projectBundle?: string;
     /** Completed processes whose transcripts precede this generation in the same window. */
     previousGenerations?: string[];
     label: string;

@@ -36,11 +36,20 @@
     "onLanguage:r",
     "onLanguage:rmd",
     "onNotebook:r-interactive",
-    "onFileSystem:vscode-r-webr"
+    "onFileSystem:vscode-r-webr",
+    "onFileSystem:vscode-r-project"
   ],
   "main": "./dist/extension",
   "browser": "./dist/web-extension.js",
   "contributes": {
+    "customEditors": [
+      {
+        "viewType": "r.webRProject",
+        "displayName": "webR Project",
+        "selector": [{ "filenamePattern": "*.webrproj" }],
+        "priority": "default"
+      }
+    ],
     "terminal": {
       "profiles": [
         {
@@ -901,6 +910,16 @@
         "title": "Open webR Session File…",
         "category": "R",
         "icon": "$(folder-opened)"
+      },
+      {
+        "command": "r.webR.newProject",
+        "title": "New webR Project…",
+        "category": "R"
+      },
+      {
+        "command": "r.webR.openProject",
+        "title": "Open webR Project…",
+        "category": "R"
       },
       {
         "command": "r.interactive.open",
@@ -2778,6 +2797,7 @@
     "test:node": "mocha \"out/test/node/**/*.test.js\" --config .mocharc.interactive.cjs",
     "test:extension": "vscode-test",
     "test:web": "pnpm run compile && pnpm --allow-build=@playwright/browser-chromium dlx @vscode/test-web@0.0.81 --browser chromium --headless --coi --quality stable --extensionId REditorSupport.r-syntax --extensionDevelopmentPath=. --extensionTestsPath=src/test/web/webR.cjs",
+    "test:web:project": "pnpm run compile && pnpm --allow-build=@playwright/browser-chromium dlx @vscode/test-web@0.0.81 --browser chromium --headless --coi --quality stable --extensionId REditorSupport.r-syntax --extensionDevelopmentPath=. --extensionTestsPath=src/test/web/webRProject.cjs",
     "test:activation": "node --test scripts/activation-environment.test.cjs && node scripts/test-activation.cjs",
     "lint": "oxlint src",
     "format": "oxfmt .",
@@ -2821,12 +2841,14 @@
   },
   "dependencies": {
     "@vscode/codicons": "0.0.46-24",
+    "@zip.js/zip.js": "2.25.0",
     "ag-grid-community": "^36.3.0",
     "apache-arrow": "21.2.0",
     "cheerio": "1.2.0",
     "ejs": "^7.0.2",
     "highlight.js": "^11.12.0",
     "js-yaml": "^5.5.0",
+    "proper-lockfile": "4.1.2",
     "tar": "7.5.24",
     "vscode-jsonrpc": "10.0.0",
     "vscode-languageclient": "^11.0.0",

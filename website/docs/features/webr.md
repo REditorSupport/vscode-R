@@ -27,6 +27,43 @@ installed on that server.
 
 ## Files and session lifetime
 
+### Portable webR projects
+
+Use **R: New webR Project…** to create a `.webrproj` file. To reopen one, use
+**File → Open File…** or **R: Open webR Project…**. VS Code opens the project as
+an Explorer workspace and starts its webR Interactive session once the workspace
+is trusted. With Workspace Trust enabled, opening a bundle from outside a trusted
+workspace asks whether you trust its authors before its workspace settings take
+effect. Reopening on the same R host can reconnect to the existing session.
+If VS Code first displays a binary editor, choose **Reopen Editor With… → webR Project**.
+
+Create `fit.R` in Explorer, save it, then run `source("fit.R")` in Interactive.
+The R working directory is `/project`. For example,
+`write.csv(mtcars, "cars.csv", row.names = FALSE)` adds `cars.csv` to the
+project. Editor saves and R file changes from completed cells go back into the
+bundle. On desktop the session agent can finish a cell and save its files after
+VS Code closes. In the browser, wait for the cell to finish before closing the tab.
+
+To move a project, copy the saved `.webrproj` file. Its version-one ZIP format
+has a `manifest.json` containing `{"format":1}` and a `files/` directory with
+the project contents. To carry an R object with the project, save it explicitly,
+for example with `saveRDS(model, "model.rds")`, then load it with `readRDS()` in
+the next session. The R heap, worker-local package library, and files under
+`/tmp` or `/home/web_user` belong to the running session.
+
+On desktop and Remote SSH, save the bundle on the R host. In browser-only VS Code,
+choose a backing filesystem that the browser can reopen and write. A read-only
+repository can supply a project to inspect. Saving requires a writable copy and
+a browser with Web Locks. If another program replaces the bundle, vscode-R reports
+the conflict and preserves the other version. On desktop the error identifies
+the working directory where you can recover changes. In the browser, export the
+R copy or use **Save As…** for an unsaved editor before reloading the window.
+
+Projects support ordinary files and directories with portable names, up to
+10,000 entries, 64 MiB per file, and 128 MiB of uncompressed file data.
+
+### Session files
+
 - **Desktop and Remote.** The session's initial `/project` directory mounts the selected host project. R can source a helper or write a CSV there directly. **Open webR Session File…** opens project files in the host workspace. Worker-local files such as those in `/tmp` use the owning session and generation. Closing and reconnecting to a supervised session retains its objects and files. Stop or restart ends that runtime.
 - **Browser.** The session starts in `/workspace`. **Import Files into webR…** copies selected workspace files into that directory. **Export File from webR…** copies a result to a writable workspace destination. Use **Open webR Session File…** in Session Actions or the session tree to edit a live worker file. Its source commands target the owning notebook. Closing the notebook, reloading the page, or restarting ends access to that generation.
 - **History.** Desktop sessions have a durable journal and asset store, session naming and binding, queued-cell cancellation, history search, plot browsing, export and cleanup commands. Browser notebooks support New, Open, Manage, Interrupt, Restart, Stop and Stop All. Save an `.rnb` notebook to retain cells and outputs across reloads. Reopening creates a fresh R environment.

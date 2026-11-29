@@ -1,4 +1,6 @@
 'use strict';
+import { registerWebRProjects } from './webr/projectWorkspace';
+import { createDesktopProjectHost } from './interactive/projectHost';
 
 // interfaces, functions, etc. provided by vscode
 import { WebRSessionFiles } from './webr/sessionFiles';
@@ -275,7 +277,12 @@ export async function activate(
     // initialize the package/help related functions
     globalRHelp = await rHelp.initializeHelp(context, rExtension);
     const sessionFiles = new WebRSessionFiles(context.workspaceState);
-    context.subscriptions.push(new InteractiveManager(context, sessionFiles), sessionFiles);
+    const interactive = new InteractiveManager(context, sessionFiles);
+    context.subscriptions.push(
+        interactive,
+        sessionFiles,
+        registerWebRProjects(context, createDesktopProjectHost(context, interactive)),
+    );
 
     // register codelens and completion providers for r markdown and r files
     const codeLensProvider = new rmarkdown.RMarkdownCodeLensProvider();

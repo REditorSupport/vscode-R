@@ -14,6 +14,9 @@ importers:
       '@vscode/codicons':
         specifier: 0.0.46-24
         version: 0.0.46-24
+      '@zip.js/zip.js':
+        specifier: 2.25.0
+        version: 2.25.0
       ag-grid-community:
         specifier: ^36.3.0
         version: 36.3.0
@@ -32,6 +35,9 @@ importers:
       js-yaml:
         specifier: ^5.5.0
         version: 5.5.0
+      proper-lockfile:
+        specifier: 4.1.2
+        version: 4.1.2
       tar:
         specifier: 7.5.24
         version: 7.5.24
@@ -1432,6 +1438,10 @@ packages:
 
   '@xterm/xterm@5.5.0':
     resolution: {integrity: sha512-hqJHYaQb5OptNunnyAnkHyM8aCjZ1MEIDTQu1iIbbTD/xops91NB5yq1ZK/dC2JDbVWtF23zUtl9JE2NqwT87A==}
+
+  '@zip.js/zip.js@2.25.0':
+    resolution: {integrity: sha512-oNRqUuU1XFu6G5d7Z0jufJ9dS9WteO0xiU/PNxsUrb4itZCsSbn191jpJzU00Gmc6S680X3DPZeF5EV4zAEMAg==}
+    engines: {bun: '>=0.7.0', deno: '>=1.0.0', node: '>=18.0.0'}
 
   ag-charts-types@14.3.0:
     resolution: {integrity: sha512-6VtzUYBKN5mFY24/Eye3RUn1AAq7s+/B4hEu83ZOK/Pjqx26tHq2MoxiXlBE8F7oQO0VpjV5rZZaw6wxSpMNJg==}
@@ -3826,6 +3836,8 @@ snapshots:
       '@xterm/xterm': 5.5.0
 
   '@xterm/xterm@5.5.0': {}
+
+  '@zip.js/zip.js@2.25.0': {}
 
   ag-charts-types@14.3.0: {}
 
