@@ -29,7 +29,7 @@ import {
     getRLibPaths,
     getRpath,
     promptToInstallRPackage,
-    spawn,
+    spawnDisposable,
     substituteVariables,
 } from './util';
 import { extensionContext } from './extension';
@@ -89,7 +89,7 @@ export class LanguageService implements Disposable {
         args: readonly string[],
         options: CommonOptions & { cwd: string },
     ): DisposableProcess {
-        const childProcess = spawn(rPath, args, options);
+        const childProcess = spawnDisposable(rPath, args, options);
         const pid = childProcess.pid || -1;
         client.outputChannel.appendLine(`R Language Server (${pid}) started`);
         childProcess.stderr.on('data', (chunk: Buffer) => {
@@ -343,18 +343,17 @@ export class LanguageService implements Disposable {
             );
         }
 
-        extensionContext.subscriptions.push(client, fileWatcher);
         this.startingClients.add(client);
         try {
             await client.start();
             if (this.disposed) {
-                await client.stop();
                 throw new Error('The R language service is shutting down.');
             }
+            extensionContext.subscriptions.push(client, fileWatcher);
             return client;
         } catch (error) {
-            client.cancelStartup();
             fileWatcher.dispose();
+            await client.dispose();
             throw error;
         } finally {
             this.startingClients.delete(client);

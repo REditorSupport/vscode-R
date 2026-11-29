@@ -527,28 +527,20 @@ export class UriIcon {
     }
 }
 
-/**
- * As Disposable.
- *
- * Create a dispose method for any given object, and push it to the
- * extension subscriptions array
- *
- * @param {T} toDispose - the object to add dispose to
- * @param {Function} disposeFunction - the method called when the object is disposed
- * @returns returned object is considered types T and vscode.Disposable
- */
-export function asDisposable<T>(
-    toDispose: T,
-    disposeFunction: (...args: unknown[]) => unknown,
-): T & vscode.Disposable {
-    type disposeType = T & vscode.Disposable;
-    (toDispose as disposeType).dispose = () => disposeFunction();
-    extensionContext.subscriptions.push(toDispose as disposeType);
-    return toDispose as disposeType;
-}
-
 export type DisposableProcess = cp.ChildProcessWithoutNullStreams & vscode.Disposable;
 export function spawn(
+    command: string,
+    args?: ReadonlyArray<string>,
+    options?: cp.CommonOptions,
+    onDisposed?: () => unknown,
+): DisposableProcess {
+    const child = spawnDisposable(command, args, options, onDisposed);
+    extensionContext.subscriptions.push(child);
+    return child;
+}
+
+/** Spawn a child whose caller owns its disposal. */
+export function spawnDisposable(
     command: string,
     args?: ReadonlyArray<string>,
     options?: cp.CommonOptions,
@@ -563,7 +555,7 @@ export function spawn(
     };
     proc.on('exit', exitHandler);
     proc.on('error', exitHandler);
-    const disposable = asDisposable(proc, () => {
+    const dispose = () => {
         if (running) {
             console.log(`Process ${proc.pid || ''} terminating`);
             if (process.platform === 'win32') {
@@ -577,8 +569,8 @@ export function spawn(
         if (onDisposed) {
             onDisposed();
         }
-    });
-    return disposable;
+    };
+    return Object.assign(proc, { dispose });
 }
 
 export async function spawnAsync(
