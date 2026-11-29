@@ -56,4 +56,37 @@ suite('webR package context document replay', () => {
         expected.params.textDocument.version = 3;
         assert.deepEqual(sent, [init, ready, config, expected]);
     });
+    test('restores the current workspace folders after a package worker replacement', async () => {
+        const state = new LanguageDocuments();
+        const a = { name: 'old', uri: 'file:///old' };
+        const b = { name: 'new', uri: 'file:///new' };
+        state.record({
+            jsonrpc: '2.0',
+            id: 3,
+            method: 'initialize',
+            params: { rootUri: a.uri, capabilities: {} },
+        } as Message);
+        const change = (added: (typeof a)[], removed: (typeof a)[]) =>
+            state.record({
+                jsonrpc: '2.0',
+                method: 'workspace/didChangeWorkspaceFolders',
+                params: { event: { added, removed } },
+            } as Message);
+        const read = async () => {
+            const sent: Message[] = [];
+            await state.replay((message) => {
+                sent.push(message);
+                return Promise.resolve([]);
+            });
+            return (
+                sent[0] as Message & {
+                    params: { rootUri: string | null; workspaceFolders: (typeof a)[] };
+                }
+            ).params;
+        };
+        change([b], [a]);
+        assert.deepEqual(await read(), { rootUri: b.uri, workspaceFolders: [b], capabilities: {} });
+        change([], [b]);
+        assert.deepEqual(await read(), { rootUri: null, workspaceFolders: [], capabilities: {} });
+    });
 });
