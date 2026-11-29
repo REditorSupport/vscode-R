@@ -6,11 +6,14 @@ import {
     validateProjectPath,
 } from './projectArchive';
 import { WebRFileRevisions } from './fileRevisions';
+import { registerWebRProjectTerminal, type WebRProjectTerminalTarget } from './projectTerminal';
+import { sessionFileUri } from './sessionFiles';
 
 export const WEBR_PROJECT_SCHEME = 'vscode-r-project';
 const editorId = 'r.webRProject';
 const extension = '.webrproj';
 const sourceKey = 'r.webR.projectSource.v1.';
+const digestPattern = /^[0-9a-f]{64}$/;
 const filters = { 'webR projects': ['webrproj'] };
 
 export type ProjectWriteOptions = { create: boolean; overwrite: boolean; expected?: string };
@@ -38,6 +41,7 @@ export interface WebRProjectHost {
     /** Explorer can resolve files before any execution session has started. */
     open(source: vscode.Uri, root: vscode.Uri): Promise<WebRProjectVolume>;
     start(source: vscode.Uri, root: vscode.Uri, volume: WebRProjectVolume): Promise<void>;
+    terminalSession(root: vscode.Uri): { id: string; generation: string } | undefined;
 }
 
 /** Publish a complete new bundle without overwriting an existing project. */
@@ -64,42 +68,136 @@ export async function webRProjectRoot(source: vscode.Uri, scope?: string): Promi
     const filename = source.path.slice(source.path.lastIndexOf('/') + 1);
     const stem = filename.slice(0, -extension.length);
     const name = !stem || stem === '.' || stem === '..' ? 'webR project' : stem;
+    const id = await projectDigest(
+        new TextEncoder().encode(
+            scope ? JSON.stringify([scope, source.toString()]) : source.toString(),
+        ),
+    );
+    // VS Code uses the authority verbatim as the native virtual-workspace indicator.
+    // A colon starts an unescaped URI port, so escape it in POSIX bundle names.
+    // Escape literal codicon tokens so they render as filename text in the status bar.
+    const label = filename
+        // oxlint-disable-next-line no-control-regex
+        .replace(/[:\u0000-\u001f\u007f]/g, encodeURIComponent)
+        .replace(/\$\([a-z0-9-]+(?:~[a-z]+)?\)/gi, (token) => '\\' + token);
     return vscode.Uri.from({
         scheme: WEBR_PROJECT_SCHEME,
-        authority: await projectDigest(
-            new TextEncoder().encode(
-                scope ? JSON.stringify([scope, source.toString()]) : source.toString(),
-            ),
-        ),
-        path: '/' + name,
+        authority: label,
+        path: '/' + id + '/' + name,
     });
 }
 
-function split(uri: vscode.Uri): { root: vscode.Uri; path: string } {
+/** Read both filename-labelled roots and the original SHA-authority URI format. */
+export function webRProjectAddress(
+    uri: vscode.Uri,
+): { id: string; root: vscode.Uri; path: string } | undefined {
     if (
         uri.scheme !== WEBR_PROJECT_SCHEME ||
-        !/^[0-9a-f]{64}$/.test(uri.authority) ||
-        !uri.path.startsWith('/') ||
         uri.query ||
-        uri.fragment
+        uri.fragment ||
+        !uri.path.startsWith('/')
     ) {
+        return;
+    }
+    const parts = uri.path.slice(1).split('/');
+    const legacy = digestPattern.test(uri.authority);
+    const id = legacy ? uri.authority : parts.shift();
+    const name = parts.shift();
+    if (
+        !id ||
+        !digestPattern.test(id) ||
+        !name ||
+        (!legacy && !uri.authority.toLowerCase().endsWith(extension))
+    ) {
+        return;
+    }
+    const root = uri.with({ path: legacy ? '/' + name : '/' + id + '/' + name });
+    return { id, root, path: parts.join('/') };
+}
+
+export function webRProjectKey(uri: vscode.Uri): string {
+    return webRProjectAddress(uri)?.root.toString() ?? '';
+}
+
+function legacyWebRProjectRoot(named: vscode.Uri): vscode.Uri {
+    const [, id, name] = named.path.split('/');
+    return named.with({ authority: id, path: '/' + name });
+}
+
+/** Keep a user's saved multi-root workspace intact when they relocate a legacy bundle. */
+export function existingWebRProjectRoot(named: vscode.Uri): vscode.Uri | undefined {
+    const folders = vscode.workspace.workspaceFolders;
+    const current = folders?.find((folder) => folder.uri.toString() === named.toString());
+    if (current || !vscode.workspace.workspaceFile) {
+        return current?.uri;
+    }
+    const legacy = legacyWebRProjectRoot(named).toString();
+    return folders?.find((folder) => folder.uri.toString() === legacy)?.uri;
+}
+
+function split(uri: vscode.Uri) {
+    const address = webRProjectAddress(uri);
+    if (!address) {
         throw vscode.FileSystemError.FileNotFound(uri);
     }
-    const [, name, ...parts] = uri.path.split('/');
-    const path = parts.join('/');
-    if (!name) {
-        throw vscode.FileSystemError.FileNotFound(uri);
+    if (address.path) {
+        validateProjectPath(address.path);
     }
-    if (path) {
-        validateProjectPath(path);
-    }
-    return { root: uri.with({ path: '/' + name }), path };
+    return address;
 }
 
 interface OpenVolume {
     volume: WebRProjectVolume;
     source: vscode.Uri;
     listener?: vscode.Disposable;
+}
+
+/** VS Code selects contributed default profiles from workspace settings. Keep
+ * these local to the window, including when the source bundle is read-only. */
+async function projectWorkspaceFile(storage: vscode.Uri, root: vscode.Uri): Promise<vscode.Uri> {
+    const { id } = split(root);
+    const folder = vscode.Uri.joinPath(storage, 'project-workspaces', id);
+    // The backing provider may run on a different OS from the source. Use a
+    // bounded, portable basename for the private workbench descriptor.
+    const stem = root.path.split('/').at(-1)!;
+    // oxlint-disable-next-line no-control-regex
+    const title = Array.from(stem.replace(/[<>:"/\\|?*\u0000-\u001f\u007f]/g, '_'))
+        .slice(0, 48)
+        .join('');
+    const file = vscode.Uri.joinPath(folder, 'webR - ' + title + '.code-workspace');
+    try {
+        await vscode.workspace.fs.stat(file);
+        return file; // Preserve any workspace preferences edited since the first open.
+    } catch (error) {
+        if (!(error instanceof vscode.FileSystemError && error.code === 'FileNotFound')) {
+            throw error;
+        }
+    }
+    // Uri.toString() folds hostnames to lowercase. Store the original filename
+    // explicitly so opening or restoring this workspace preserves its label.
+    const folderUri =
+        root.scheme +
+        '://' +
+        encodeURIComponent(root.authority) +
+        root.path.split('/').map(encodeURIComponent).join('/');
+    const settings: Record<string, unknown> = {};
+    for (const platform of ['linux', 'osx', 'windows']) {
+        settings['terminal.integrated.defaultProfile.' + platform] = 'webR Project Terminal';
+        if (vscode.env.uiKind === vscode.UIKind.Web && !vscode.env.remoteName) {
+            // The extension's native R terminal is available only on a process host.
+            settings['terminal.integrated.profiles.' + platform] = { 'R Terminal': null };
+        }
+    }
+    const json = JSON.stringify({ folders: [{ uri: folderUri }], settings }, null, 2) + '\n';
+    await vscode.workspace.fs.createDirectory(folder);
+    try {
+        await createProjectFile(file, new TextEncoder().encode(json));
+    } catch (error) {
+        if (!(error instanceof vscode.FileSystemError && error.code === 'FileExists')) {
+            throw error;
+        }
+    }
+    return file;
 }
 
 /** Maps each stable workspace URI back to the bundle the user actually opened. */
@@ -122,6 +220,7 @@ class ProjectWorkspace implements vscode.FileSystemProvider, vscode.Disposable {
             (uri) => uri.scheme === WEBR_PROJECT_SCHEME,
         );
         this.subscriptions.push(
+            registerWebRProjectTerminal(() => this.terminal()),
             vscode.workspace.registerFileSystemProvider(WEBR_PROJECT_SCHEME, this, {
                 isCaseSensitive: true,
             }),
@@ -204,8 +303,8 @@ class ProjectWorkspace implements vscode.FileSystemProvider, vscode.Disposable {
         const folder = vscode.workspace.workspaceFolders?.find(
             (f) => f.uri.scheme === WEBR_PROJECT_SCHEME,
         );
-        const stored =
-            folder && this.context.globalState.get<string>(sourceKey + folder.uri.authority);
+        const id = folder && webRProjectAddress(folder.uri)?.id;
+        const stored = id && this.context.globalState.get<string>(sourceKey + id);
         return stored ? vscode.Uri.joinPath(vscode.Uri.parse(stored, true), '..') : undefined;
     }
 
@@ -238,8 +337,8 @@ class ProjectWorkspace implements vscode.FileSystemProvider, vscode.Disposable {
         await decodeProject(await vscode.workspace.fs.readFile(source));
         // VS Code can implicitly trust virtual filesystems. Establish trust in
         // the original file before exposing its workspace settings to extensions.
-        const known =
-            this.context.globalState.get<string>(sourceKey + root.authority) === source.toString();
+        const key = sourceKey + split(root).id;
+        const known = this.context.globalState.get<string>(key) === source.toString();
         const insideTrustedFolder =
             vscode.workspace.isTrusted && !!vscode.workspace.getWorkspaceFolder(source);
         if (
@@ -262,23 +361,84 @@ class ProjectWorkspace implements vscode.FileSystemProvider, vscode.Disposable {
                 return;
             }
         }
-        await this.context.globalState.update(sourceKey + root.authority, source.toString());
+        await this.context.globalState.update(key, source.toString());
         // Closing the launcher prevents restoring its old tab from navigating again.
         panel?.dispose();
-        if (
-            vscode.workspace.workspaceFolders?.some(
-                (folder) => folder.uri.toString() === root.toString(),
-            )
-        ) {
-            await this.start(root);
+        const existing = existingWebRProjectRoot(root);
+        if (existing) {
+            await this.start(existing);
             return;
         }
-        await vscode.commands.executeCommand('vscode.openFolder', root, { forceReuseWindow: true });
+        const file = await projectWorkspaceFile(this.context.globalStorageUri, root);
+        await vscode.commands.executeCommand('vscode.openFolder', file, { forceReuseWindow: true });
+    }
+
+    private async terminal(): Promise<WebRProjectTerminalTarget | undefined> {
+        const projects = vscode.workspace.workspaceFolders?.filter(
+            (f) => f.uri.scheme === WEBR_PROJECT_SCHEME,
+        );
+        if (!projects?.length) {
+            return;
+        }
+        const active = vscode.window.activeTextEditor?.document.uri;
+        const current = active && vscode.workspace.getWorkspaceFolder(active);
+        const folder =
+            projects.find((f) => f.uri.toString() === current?.uri.toString()) ??
+            (projects.length === 1
+                ? projects[0]
+                : (
+                      await vscode.window.showQuickPick(
+                          projects.map((f) => {
+                              const source = this.context.globalState.get<string>(
+                                  sourceKey + split(f.uri).id,
+                              );
+                              return {
+                                  label: f.name,
+                                  detail: source
+                                      ? vscode.Uri.parse(source)
+                                            .with({ query: '', fragment: '' })
+                                            .toString(true)
+                                      : f.uri.toString(true),
+                                  folder: f,
+                              };
+                          }),
+                          { title: 'Select a webR Project for the Terminal' },
+                      )
+                  )?.folder);
+        if (!folder) {
+            throw new vscode.CancellationError();
+        }
+        const { root } = split(folder.uri);
+        let owner = this.host.terminalSession(root);
+        if (!owner) {
+            await this.start(root);
+            owner = this.host.terminalSession(root);
+        }
+        if (!owner) {
+            throw new Error('Reconnect to the webR project session to open its terminal.');
+        }
+        const { id, generation } = owner;
+        const { source } = await this.volume(root);
+        return {
+            name: source.path.slice(source.path.lastIndexOf('/') + 1),
+            resource: (path) =>
+                path === '/project'
+                    ? root
+                    : path.startsWith('/project/')
+                      ? vscode.Uri.joinPath(root, path.slice('/project/'.length))
+                      : sessionFileUri(id, generation, path),
+        };
     }
 
     private startRoots(
         folders: readonly vscode.WorkspaceFolder[] = vscode.workspace.workspaceFolders ?? [],
     ): void {
+        void vscode.commands.executeCommand(
+            'setContext',
+            'r.hasWebRProject',
+            vscode.workspace.workspaceFolders?.some((f) => f.uri.scheme === WEBR_PROJECT_SCHEME) ??
+                false,
+        );
         for (const { uri } of folders) {
             if (uri.scheme === WEBR_PROJECT_SCHEME && vscode.workspace.isTrusted) {
                 void this.start(uri).catch((error) => {
@@ -296,8 +456,12 @@ class ProjectWorkspace implements vscode.FileSystemProvider, vscode.Disposable {
         if (!vscode.workspace.isTrusted) {
             return Promise.reject(new Error('Trust this workspace before starting R Interactive.'));
         }
-        const { root } = split(uri);
-        let pending = this.starting.get(root.authority);
+        const root = webRProjectAddress(uri)?.root;
+        if (!root) {
+            return Promise.reject(vscode.FileSystemError.FileNotFound(uri));
+        }
+        const key = root.toString();
+        let pending = this.starting.get(key);
         if (!pending) {
             pending = this.volume(root)
                 .then(({ source, volume }) => {
@@ -305,8 +469,8 @@ class ProjectWorkspace implements vscode.FileSystemProvider, vscode.Disposable {
                         return this.host.start(source, root, volume);
                     }
                 })
-                .finally(() => this.starting.delete(root.authority));
-            this.starting.set(root.authority, pending);
+                .finally(() => this.starting.delete(key));
+            this.starting.set(key, pending);
         }
         return pending;
     }
@@ -325,7 +489,8 @@ class ProjectWorkspace implements vscode.FileSystemProvider, vscode.Disposable {
     }
 
     private async load(root: vscode.Uri): Promise<OpenVolume> {
-        const stored = this.context.globalState.get<string>(sourceKey + root.authority);
+        const { id } = split(root);
+        const stored = this.context.globalState.get<string>(sourceKey + id);
         if (!stored) {
             throw vscode.FileSystemError.Unavailable(
                 'Reopen the original .webrproj file to locate this project.',
@@ -333,10 +498,9 @@ class ProjectWorkspace implements vscode.FileSystemProvider, vscode.Disposable {
         }
         const source = vscode.Uri.parse(stored, true);
         this.checkSource(source);
-        if (
-            (await webRProjectRoot(source, await this.host.scope?.())).toString() !==
-            root.toString()
-        ) {
+        const named = await webRProjectRoot(source, await this.host.scope?.());
+        const expected = digestPattern.test(root.authority) ? legacyWebRProjectRoot(named) : named;
+        if (expected.toString() !== root.toString()) {
             throw vscode.FileSystemError.FileNotFound(root);
         }
         const volume = await this.host.open(source, root);

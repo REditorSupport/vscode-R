@@ -42,7 +42,7 @@ import { CancellableLanguageClient } from './languageServerClient';
 import { withRpcCancellation } from './nativeRpc';
 import { prepareNodeWebR } from './webr/nodeRuntime';
 import { resolveExecutable } from './interactive/executable';
-import { WEBR_PROJECT_SCHEME } from './webr/projectWorkspace';
+import { WEBR_PROJECT_SCHEME, webRProjectKey } from './webr/projectWorkspace';
 import { WEBR_FILE_SCHEME, sessionFileOwner } from './webr/sessionFiles';
 import { Message } from 'vscode-jsonrpc';
 import { cachedWebRAssets } from './webr/assetCache';
@@ -503,8 +503,8 @@ export class LanguageService implements Disposable {
                                         const owner = sessionFileOwner(documentUri);
                                         const matches =
                                             documentUri.scheme === WEBR_PROJECT_SCHEME
-                                                ? documentUri.authority ===
-                                                  workspaceFolder?.uri.authority
+                                                ? webRProjectKey(documentUri) ===
+                                                  workspaceFolder?.uri.toString()
                                                 : owner &&
                                                   `${owner.id}:${owner.generation}` ===
                                                       target.sessionId;
@@ -643,7 +643,7 @@ export class LanguageService implements Disposable {
             case 'untitled':
                 return uri.scheme;
             case WEBR_PROJECT_SCHEME:
-                return `${WEBR_PROJECT_SCHEME}://${uri.authority}`;
+                return webRProjectKey(uri) || uri.toString();
             case WEBR_FILE_SCHEME: {
                 const owner = sessionFileOwner(uri);
                 return owner

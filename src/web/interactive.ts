@@ -5,7 +5,7 @@ import type { WebRPackageSource } from '../webr/packageContext';
 import { exportFile, importFiles } from './files';
 import { BrowserProject } from './project';
 import { projectDirectory } from './projectMirror';
-import { WEBR_PROJECT_SCHEME } from '../webr/projectWorkspace';
+import { WEBR_PROJECT_SCHEME, webRProjectAddress, webRProjectKey } from '../webr/projectWorkspace';
 import { WEBR_FILE_SCHEME, WebRSessionFiles, sessionFileOwner } from '../webr/sessionFiles';
 
 const notebookType = 'r-interactive';
@@ -162,7 +162,7 @@ export class BrowserInteractive implements vscode.Disposable {
 
     private notebookLabel(doc: vscode.NotebookDocument): string {
         return (
-            this.projectRoot(doc)?.path.slice(1) ||
+            this.projectRoot(doc)?.path.split('/').pop() ||
             doc.uri.path.split('/').pop() ||
             doc.uri.toString()
         );
@@ -238,7 +238,7 @@ export class BrowserInteractive implements vscode.Disposable {
         if (uri.scheme !== WEBR_PROJECT_SCHEME) {
             return;
         }
-        const project = this.projects.get(uri.authority);
+        const project = this.projects.get(webRProjectKey(uri));
         if (
             project &&
             (uri.path === project.root.path || uri.path.startsWith(project.root.path + '/'))
@@ -266,6 +266,11 @@ export class BrowserInteractive implements vscode.Disposable {
                 }
             }
         }
+    }
+
+    projectTerminalSession(root: vscode.Uri): { id: string; generation: string } | undefined {
+        const doc = this.fileNotebook(root);
+        return doc && this.registrationsByNotebook.get(doc);
     }
 
     fileSelector(doc: vscode.NotebookDocument): string | undefined {
@@ -335,12 +340,12 @@ export class BrowserInteractive implements vscode.Disposable {
     }
 
     async startProject(project: BrowserProject): Promise<void> {
-        this.projects.set(project.root.authority, project);
+        this.projects.set(project.root.toString(), project);
         project.onRelease = () => {
-            if (this.projects.get(project.root.authority) !== project) {
+            if (this.projects.get(project.root.toString()) !== project) {
                 return;
             }
-            this.projects.delete(project.root.authority);
+            this.projects.delete(project.root.toString());
             for (const [doc, owner] of this.notebookProjects) {
                 if (owner === project) {
                     this.forget(doc);
@@ -362,7 +367,7 @@ export class BrowserInteractive implements vscode.Disposable {
         const open = (async () => {
             let doc = this.fileNotebook(project.root);
             if (!doc) {
-                const key = 'r.webR.projectNotebook.' + project.root.authority;
+                const key = 'r.webR.projectNotebook.' + webRProjectAddress(project.root)!.id;
                 const saved = this.context.workspaceState.get<string>(key);
                 if (saved && openTabFor(saved)) {
                     const restored = await vscode.workspace
@@ -383,7 +388,7 @@ export class BrowserInteractive implements vscode.Disposable {
                     data.metadata = { rWebRProject: project.root.toString() };
                     doc = await vscode.workspace.openNotebookDocument(notebookType, data);
                 }
-                if (this.projects.get(project.root.authority) !== project) {
+                if (this.projects.get(project.root.toString()) !== project) {
                     throw new Error('The webR project was closed.');
                 }
                 this.notebookProjects.set(doc, project);

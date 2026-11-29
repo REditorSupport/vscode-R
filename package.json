@@ -55,6 +55,11 @@
         {
           "title": "R Terminal",
           "id": "r.terminal-profile"
+        },
+        {
+          "title": "webR Project Terminal",
+          "id": "r.webr-project-terminal",
+          "icon": "terminal"
         }
       ]
     },
@@ -922,6 +927,12 @@
         "category": "R"
       },
       {
+        "command": "r.webR.projectTerminal",
+        "title": "Open webR Project Terminal",
+        "category": "R",
+        "enablement": "r.hasWebRProject"
+      },
+      {
         "command": "r.interactive.open",
         "title": "Open Interactive Session",
         "category": "R"
@@ -1100,6 +1111,11 @@
       }
     ],
     "keybindings": [
+      {
+        "command": "r.webR.projectTerminal",
+        "key": "ctrl+shift+`",
+        "when": "isWeb && !terminalProcessSupported && virtualWorkspace == vscode-r-project && workspaceFolderCount == 1"
+      },
       {
         "command": "r.runSelection",
         "key": "Ctrl+enter",

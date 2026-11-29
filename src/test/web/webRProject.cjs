@@ -46,9 +46,10 @@ async function addRoot(root, name) {
 // root this way by selecting its original .webrproj through the command.
 async function addProject(source) {
     const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(source.toString())));
-    const authority = Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('');
-    const stem = source.path.split('/').at(-1).slice(0, -'.webrproj'.length);
-    const root = vscode.Uri.from({scheme: 'vscode-r-project', authority, path: '/' + stem});
+    const id = Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('');
+    const filename = source.path.split('/').at(-1);
+    const stem = filename.slice(0, -'.webrproj'.length);
+    const root = vscode.Uri.from({scheme: 'vscode-r-project', authority: filename, path: '/' + id + '/' + stem});
     await addRoot(root, stem);
     await command('r.webR.openProject', source);
     const notebook = vscode.window.activeNotebookEditor?.notebook;
@@ -87,8 +88,13 @@ exports.run = async () => {
     await fs.createDirectory(folder);
     const index = vscode.workspace.workspaceFolders?.length ?? 0;
     await addRoot(folder, 'project-bundles');
-    const first = vscode.Uri.joinPath(folder,'first-' + id + '.webrproj');
-    const second = vscode.Uri.joinPath(folder,'second-' + id + '.webrproj');
+    const copy = vscode.Uri.joinPath(folder, 'copy');
+    await fs.createDirectory(copy);
+    // The status indicator shows the same filename for both roots; every file
+    // operation, execution request and language service must still use its own project.
+    const filename = 'Analysis #1.webrproj';
+    const first = vscode.Uri.joinPath(folder, filename);
+    const second = vscode.Uri.joinPath(copy, filename);
     const recovery = first.with({path: first.path + '.txt'});
     const original = Uint8Array.from(atob(fixture), char => char.charCodeAt(0));
     const settings = vscode.workspace.getConfiguration('r');

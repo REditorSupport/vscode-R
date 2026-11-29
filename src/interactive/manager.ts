@@ -1,5 +1,5 @@
 import { DesktopProjectStorage, withProjectLock } from './projectStorage';
-import { WEBR_PROJECT_SCHEME } from '../webr/projectWorkspace';
+import { WEBR_PROJECT_SCHEME, webRProjectKey } from '../webr/projectWorkspace';
 import { DesktopWebRPackageSource } from './webRPackageStore';
 import { AgentWebRFileAccess } from './webRFiles';
 import { WEBR_FILE_SCHEME, sessionFileOwner, WebRSessionFiles } from '../webr/sessionFiles';
@@ -1283,7 +1283,8 @@ export class InteractiveManager
     }
 
     private projectView(uri: vscode.Uri): InteractiveView | undefined {
-        const project = uri.scheme === WEBR_PROJECT_SCHEME && this.projects.get(uri.authority);
+        const project =
+            uri.scheme === WEBR_PROJECT_SCHEME && this.projects.get(webRProjectKey(uri));
         return project
             ? [...this.views.values()].find(
                   (view) =>
@@ -1294,8 +1295,16 @@ export class InteractiveManager
             : undefined;
     }
 
+    projectTerminalSession(root: vscode.Uri): { id: string; generation: string } | undefined {
+        const view = this.projectView(root);
+        if (view?.client.connected) {
+            const { id, generation } = view.client.manifest;
+            return { id, generation };
+        }
+    }
+
     async openProject(storage: DesktopProjectStorage, root: vscode.Uri): Promise<void> {
-        this.projects.set(root.authority, { root, storage });
+        this.projects.set(root.toString(), { root, storage });
         await withProjectLock(storage.bundle, 'open', async () => {
             this.refresh();
             const [existing] = await runningSessions(
@@ -1326,7 +1335,7 @@ export class InteractiveManager
         const adopt = adoptable?.session;
         const folder = this.sessionFolder(resource);
         if (!adopt && !project && folder?.scheme === WEBR_PROJECT_SCHEME) {
-            const owner = this.projects.get(folder.authority);
+            const owner = this.projects.get(webRProjectKey(folder));
             if (!owner) {
                 throw new Error('The webR project is opening. Retry when it is ready.');
             }
@@ -1579,7 +1588,7 @@ export class InteractiveManager
         const folder = this.sessionFolder(resource);
         const directory = defaultSessionDirectory(
             folder?.scheme === WEBR_PROJECT_SCHEME
-                ? this.projects.get(folder.authority)?.storage.directory
+                ? this.projects.get(webRProjectKey(folder))?.storage.directory
                 : folder?.fsPath,
         );
         const arfCommand = this.arfCommand(folder ?? resource);
@@ -2048,7 +2057,7 @@ export class InteractiveManager
                 (owner?.id === id && owner.generation === generation) ||
                 (bundleRoot &&
                     doc.uri.scheme === WEBR_PROJECT_SCHEME &&
-                    doc.uri.authority === bundleRoot.authority)
+                    webRProjectKey(doc.uri) === bundleRoot.toString())
             ) {
                 session.bindSessionDocument(doc.uri, view.target);
             }

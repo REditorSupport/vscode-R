@@ -36,6 +36,9 @@ is trusted. With Workspace Trust enabled, opening a bundle from outside a truste
 workspace asks whether you trust its authors before its workspace settings take
 effect. Reopening on the same R host can reconnect to the existing session.
 If VS Code first displays a binary editor, choose **Reopen Editor With… → webR Project**.
+The virtual-workspace indicator shows the bundle filename, for example
+`Sales Report.webrproj`. Hover over a shortened label to see its full name.
+In a Remote SSH window, VS Code uses that indicator for the SSH connection.
 
 Create `fit.R` in Explorer, save it, then run `source("fit.R")` in Interactive.
 The R working directory is `/project`. For example,
@@ -43,6 +46,21 @@ The R working directory is `/project`. For example,
 project. Editor saves and R file changes from completed cells go back into the
 bundle. On desktop the session agent can finish a cell and save its files after
 VS Code closes. In the browser, wait for the cell to finish before closing the tab.
+
+**Terminal → New Terminal** uses the **webR Project Terminal** profile, starting
+in `/project`. Browser-only VS Code opens a profile picker from this menu;
+select **webR Project Terminal** or use **R: Open webR Project Terminal** directly.
+Use `ls` to see the same files as Explorer. For example, after
+`writeLines("ready", "/tmp/status.txt")` in R Interactive, `cat /tmp/status.txt`
+prints `ready` in the terminal. `cp /tmp/status.txt /project/status.txt` saves a
+copy in the bundle. Type `help` for the available filesystem commands. Use
+R Interactive for R expressions and select a host shell from the terminal
+profile dropdown for programs such as Git or Bash.
+
+vscode-R keeps the terminal default in its local VS Code workspace file. If
+you already had the project open with an older build, reopen the `.webrproj`
+file to use the new label and terminal default. In a custom multi-root
+workspace, choose **R: Open webR Project Terminal** for a particular project.
 
 To move a project, copy the saved `.webrproj` file. Its version-one ZIP format
 has a `manifest.json` containing `{"format":1}` and a `files/` directory with
