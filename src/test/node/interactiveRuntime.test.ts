@@ -1627,45 +1627,53 @@ huge`);
         },
     );
 
-    test('data.table reference assignments stay quiet while explicit results and display remain visible', async function () {
-        if (
-            !(
-                await run('Rscript', ['-e', 'cat(requireNamespace("data.table", quietly=TRUE))'])
-            ).stdout.includes('TRUE')
-        ) {
-            this.skip();
-        }
-        const setup = await submit('dt <- data.table::data.table(x=1:3)');
-        await finished(setup);
-        for (const code of ['dt[, x := 99]', 'data.table::set(dt, j="x", value=1:3)']) {
-            const id = await submit(code);
-            assert.strictEqual((await finished(id)).state, 'success');
+    // With jdv, an explicit View() opens the Data Viewer instead of an inline table.
+    legacyViewerTest(
+        'data.table reference assignments stay quiet while explicit results and display remain visible',
+        async function () {
+            if (
+                !(
+                    await run('Rscript', [
+                        '-e',
+                        'cat(requireNamespace("data.table", quietly=TRUE))',
+                    ])
+                ).stdout.includes('TRUE')
+            ) {
+                this.skip();
+            }
+            const setup = await submit('dt <- data.table::data.table(x=1:3)');
+            await finished(setup);
+            for (const code of ['dt[, x := 99]', 'data.table::set(dt, j="x", value=1:3)']) {
+                const id = await submit(code);
+                assert.strictEqual((await finished(id)).state, 'success');
+                assert.ok(
+                    !events.some((event) => event.executionId === id && event.type === 'display'),
+                );
+                assert.strictEqual(text(id), '');
+            }
+            for (const code of [
+                'dt',
+                'dt[, x := 4:6][]',
+                'sess::display(dt[, x := 7:9])',
+                'View(dt)',
+            ]) {
+                const id = await submit(code);
+                assert.strictEqual((await finished(id)).state, 'success');
+                assert.strictEqual(
+                    events.filter(
+                        (event) => event.executionId === id && event.data.kind === 'table',
+                    ).length,
+                    1,
+                );
+            }
+            const explicit = await submit('print(dt[, x := 10:12])');
+            await finished(explicit);
+            assert.match(text(explicit), /10/);
             assert.ok(
-                !events.some((event) => event.executionId === id && event.type === 'display'),
+                !events.some((event) => event.executionId === explicit && event.type === 'display'),
             );
-            assert.strictEqual(text(id), '');
-        }
-        for (const code of [
-            'dt',
-            'dt[, x := 4:6][]',
-            'sess::display(dt[, x := 7:9])',
-            'View(dt)',
-        ]) {
-            const id = await submit(code);
-            assert.strictEqual((await finished(id)).state, 'success');
-            assert.strictEqual(
-                events.filter((event) => event.executionId === id && event.data.kind === 'table')
-                    .length,
-                1,
-            );
-        }
-        const explicit = await submit('print(dt[, x := 10:12])');
-        await finished(explicit);
-        assert.match(text(explicit), /10/);
-        assert.ok(
-            !events.some((event) => event.executionId === explicit && event.type === 'display'),
-        );
-    });
+        },
+    );
 
     test('respects warning suppression and warnings-as-errors during model fitting', async () => {
         for (const warn of [-1, 0, 1, 2]) {
