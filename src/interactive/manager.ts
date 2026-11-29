@@ -1167,7 +1167,7 @@ export class InteractiveManager
         let arfPath = listing ? listing.command : resolveArfExecutable(arfCommand, directory);
         const webR = {
             label: 'webR',
-            detail: 'Run R in WebAssembly using the project directory and a separate package library.',
+            detail: 'Experimental backend. Run R in WebAssembly using the project directory and a separate package library.',
             value: 'webr' as const,
         };
         const provider = adopt
