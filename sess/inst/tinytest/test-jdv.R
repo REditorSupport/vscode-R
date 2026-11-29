@@ -12,30 +12,41 @@ local({
   original_request_client <- ns$request_client
   pipe <- processx::conn_create_pipepair()
   host <- NULL
-  on.exit({
-    sess:::runtime_stop()
-    jdv::jdv_disconnect()
-    unlockBinding("request_client", ns)
-    assign("request_client", original_request_client, envir = ns)
-    lockBinding("request_client", ns)
-    runtime$con <- previous_con
-    runtime$latest_plot_path <- previous_plot_path
-    runtime$interactive_connected <- previous_interactive_connected
-    if (!is.null(host)) host$kill()
-    lapply(pipe, close)
-  }, add = TRUE)
+  on.exit(
+    {
+      sess:::runtime_stop()
+      jdv::jdv_disconnect()
+      unlockBinding("request_client", ns)
+      assign("request_client", original_request_client, envir = ns)
+      lockBinding("request_client", ns)
+      runtime$con <- previous_con
+      runtime$latest_plot_path <- previous_plot_path
+      runtime$interactive_connected <- previous_interactive_connected
+      if (!is.null(host)) {
+        host$kill()
+      }
+      lapply(pipe, close)
+    },
+    add = TRUE
+  )
   runtime$con <- pipe[[2L]]
   # The standard plot backend needs the path that connect() normally sets.
-  if (is.null(runtime$latest_plot_path)) runtime$latest_plot_path <- tempfile(fileext = ".png")
+  if (is.null(runtime$latest_plot_path)) {
+    runtime$latest_plot_path <- tempfile(fileext = ".png")
+  }
   options(sess.dataviewer = NULL)
   sess:::runtime_start(use_rstudioapi = FALSE, plot_backend = "standard")
 
   # VS Code answers `jdv/address` with the address of its per-session listener.
   stub_address <- function(address) {
     unlockBinding("request_client", ns)
-    assign("request_client", function(action, args = list()) {
-      if (is.null(address)) stop("no jdv transport") else list(address = address)
-    }, envir = ns)
+    assign(
+      "request_client",
+      function(action, args = list()) {
+        if (is.null(address)) stop("no jdv transport") else list(address = address)
+      },
+      envir = ns
+    )
     lockBinding("request_client", ns)
   }
   read_messages <- function() {
@@ -43,8 +54,11 @@ local({
     lapply(messages[nzchar(messages)], jsonlite::fromJSON, simplifyVector = FALSE)
   }
   used_sess_viewer <- function() {
-    any(vapply(read_messages(), function(message) identical(message$method, "dataview"),
-               logical(1L)))
+    any(vapply(
+      read_messages(),
+      function(message) identical(message$method, "dataview"),
+      logical(1L)
+    ))
   }
 
   sample <- data.frame(x = c(2, 1, NA), y = c("b", "a", "c"))
@@ -57,13 +71,16 @@ local({
   had_method <- exists(method_name, envir = .GlobalEnv, inherits = FALSE)
   old_method <- if (had_method) get(method_name, envir = .GlobalEnv) else NULL
   assign(method_name, function(x) x$height, envir = .GlobalEnv)
-  on.exit({
-    if (had_method) {
-      assign(method_name, old_method, envir = .GlobalEnv)
-    } else if (exists(method_name, envir = .GlobalEnv, inherits = FALSE)) {
-      rm(list = method_name, envir = .GlobalEnv)
-    }
-  }, add = TRUE)
+  on.exit(
+    {
+      if (had_method) {
+        assign(method_name, old_method, envir = .GlobalEnv)
+      } else if (exists(method_name, envir = .GlobalEnv, inherits = FALSE)) {
+        rm(list = method_name, envir = .GlobalEnv)
+      }
+    },
+    add = TRUE
+  )
   expect_identical(sess:::.jdv_arrow_nrow(table), 3)
   expect_identical(sess:::.jdv_arrow_nrow(batch), 3)
   polars <- structure(list(height = 4), class = "polars_data_frame")
@@ -115,7 +132,12 @@ local({
   received <- tempfile(fileext = ".jsonl")
   port <- NULL
   for (candidate in sample(20000:60000, 20L)) {
-    host <- processx::process$new(file.path(R.home("bin"), "Rscript"), c("--vanilla", "-e", "
+    host <- processx::process$new(
+      file.path(R.home("bin"), "Rscript"),
+      c(
+        "--vanilla",
+        "-e",
+        "
       args <- commandArgs(TRUE)
       server <- serverSocket(as.integer(args[1L]))
       connection <- socketAccept(server, blocking = TRUE, open = 'r+')
@@ -124,21 +146,30 @@ local({
         if (!length(line)) break
         cat(line, '\\n', file = args[2L], append = TRUE, sep = '')
       }
-    ", candidate, received), stderr = "|")
+    ",
+        candidate,
+        received
+      ),
+      stderr = "|"
+    )
     Sys.sleep(1)
     if (host$is_alive()) {
       port <- candidate
       break
     }
   }
-  if (is.null(port)) exit_file("no free TCP port for the viewer host")
+  if (is.null(port)) {
+    exit_file("no free TCP port for the viewer host")
+  }
   address <- sprintf("tcp://127.0.0.1:%d", port)
   stub_address(address)
   host_messages <- function(n, timeout = 10) {
     deadline <- Sys.time() + timeout
     repeat {
       lines <- if (file.exists(received)) readLines(received, warn = FALSE) else character()
-      if (length(lines) >= n || Sys.time() > deadline) break
+      if (length(lines) >= n || Sys.time() > deadline) {
+        break
+      }
       Sys.sleep(0.05)
     }
     lapply(lines, jsonlite::fromJSON, simplifyVector = FALSE)
@@ -159,12 +190,16 @@ local({
   expect_identical(connection$address, address)
 
   # A successful registration publishes its row count to the session client.
-  expect_true(sess:::.jdv_show_registered(function() {
-    list(id = "row-count-view", generation = 7L)
-  }, address, 3))
+  expect_true(sess:::.jdv_show_registered(
+    function() list(id = "row-count-view", generation = 7L),
+    address,
+    3
+  ))
   row_count_messages <- read_messages()
-  row_count_message <- Filter(function(message) identical(message$method, "jdv/rowCount"),
-                              row_count_messages)
+  row_count_message <- Filter(
+    function(message) identical(message$method, "jdv/rowCount"),
+    row_count_messages
+  )
   expect_length(row_count_message, 1L)
   expect_identical(row_count_message[[1L]]$params$view, "row-count-view")
   expect_equal(row_count_message[[1L]]$params$generation, 7)
@@ -176,9 +211,11 @@ local({
   unlockBinding("notify_client", ns)
   assign("notify_client", function(...) stop("client is unavailable"), envir = ns)
   lockBinding("notify_client", ns)
-  expect_true(sess:::.jdv_show_registered(function() {
-    list(id = "row-count-view", generation = 7L)
-  }, address, 3))
+  expect_true(sess:::.jdv_show_registered(
+    function() list(id = "row-count-view", generation = 7L),
+    address,
+    3
+  ))
   unlockBinding("notify_client", ns)
   assign("notify_client", original_notify_client, envir = ns)
   lockBinding("notify_client", ns)
@@ -216,29 +253,38 @@ local({
     expect_identical(stream$access, "sequential")
     expect_identical(stream$title, "stream")
     stream_notifications <- read_messages()
-    expect_false(any(vapply(stream_notifications, function(message) {
-      identical(message$method, "jdv/rowCount")
-    }, logical(1L))))
+    expect_false(any(vapply(
+      stream_notifications,
+      function(message) identical(message$method, "jdv/rowCount"),
+      logical(1L)
+    )))
   }
 
   # View(<symbol>) follows the variable on R 4.6.0 or later, and never on older R.
   generations <- function(title) {
-    vapply(Filter(function(open) identical(open$title, title), lapply(opens(), `[[`, "params")),
-           function(open) open$generation, integer(1L))
+    vapply(
+      Filter(function(open) identical(open$title, title), lapply(opens(), `[[`, "params")),
+      function(open) open$generation,
+      integer(1L)
+    )
   }
   wait_generations <- function(title, n, timeout = 5) {
     deadline <- Sys.time() + timeout
     repeat {
       jdv::jdv_rpc(NULL)
       found <- generations(title)
-      if (length(found) >= n || Sys.time() > deadline) break
+      if (length(found) >= n || Sys.time() > deadline) {
+        break
+      }
       Sys.sleep(0.05)
     }
     found
   }
   tracking <- data.frame(a = 1:3)
-  expect_identical(sess:::.jdv_track_binding(quote(tracking), environment()),
-                   if (getRversion() >= "4.6.0") list(name = "tracking", env = environment()))
+  expect_identical(
+    sess:::.jdv_track_binding(quote(tracking), environment()),
+    if (getRversion() >= "4.6.0") list(name = "tracking", env = environment())
+  )
   expect_null(sess:::.jdv_track_binding(quote(head(tracking)), environment()))
   expect_null(sess:::.jdv_track_binding(quote(no_such_variable_for_sess), environment()))
   options(sess.dataviewer.track = FALSE)
@@ -251,12 +297,16 @@ local({
   sess_env$track_variables <- FALSE
   expect_null(sess:::.jdv_track_binding(quote(tracking), environment()))
   options(sess.dataviewer.track = TRUE)
-  expect_identical(sess:::.jdv_track_binding(quote(tracking), environment()),
-                   if (getRversion() >= "4.6.0") list(name = "tracking", env = environment()))
+  expect_identical(
+    sess:::.jdv_track_binding(quote(tracking), environment()),
+    if (getRversion() >= "4.6.0") list(name = "tracking", env = environment())
+  )
   options(sess.dataviewer.track = NULL)
   sess_env$track_variables <- TRUE
-  expect_identical(sess:::.jdv_track_binding(quote(tracking), environment()),
-                   if (getRversion() >= "4.6.0") list(name = "tracking", env = environment()))
+  expect_identical(
+    sess:::.jdv_track_binding(quote(tracking), environment()),
+    if (getRversion() >= "4.6.0") list(name = "tracking", env = environment())
+  )
   sess_env$track_variables <- setting
 
   utils::View(tracking)
@@ -298,8 +348,10 @@ local({
   utils::View(sample, "interactive explicit")
   runtime$interactive_connected <- FALSE
   host_messages(1L)
-  expect_identical(tail(vapply(opens(), function(message) message$params$title, ""), 1L),
-                   "interactive explicit")
+  expect_identical(
+    tail(vapply(opens(), function(message) message$params$title, ""), 1L),
+    "interactive explicit"
+  )
 
   # Releasing the runtime closes the connection that sess opened.
   sess:::.jdv_release()

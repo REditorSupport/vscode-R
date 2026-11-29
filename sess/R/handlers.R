@@ -1456,8 +1456,12 @@ handle_dataview_dispose <- function(params) {
 # session; sess only registers the views. Set `options(sess.dataviewer = "sess")`
 # to keep using the sess data viewer.
 
-.jdv_arrow_classes <- c("ArrowTabular", "RecordBatchReader", "nanoarrow_array_stream",
-                        "polars_data_frame")
+.jdv_arrow_classes <- c(
+  "ArrowTabular",
+  "RecordBatchReader",
+  "nanoarrow_array_stream",
+  "polars_data_frame"
+)
 
 .jdv_is_arrow <- function(x) {
   inherits(x, .jdv_arrow_classes)
@@ -1467,8 +1471,14 @@ handle_dataview_dispose <- function(params) {
 # its data. Forward-only readers and streams return NULL from nrow().
 .jdv_arrow_nrow <- function(x) {
   count <- tryCatch(nrow(x), error = function(e) NULL)
-  if (is.numeric(count) && !is.complex(count) && length(count) == 1L &&
-        is.finite(count) && count >= 0 && count == floor(count)) {
+  if (
+    is.numeric(count) &&
+      !is.complex(count) &&
+      length(count) == 1L &&
+      is.finite(count) &&
+      count >= 0 &&
+      count == floor(count)
+  ) {
     unname(as.numeric(count))
   }
 }
@@ -1481,33 +1491,39 @@ handle_dataview_dispose <- function(params) {
 # or the transport request itself failing, means the same fallback, so errors
 # are not told apart.
 .jdv_connect <- function(address = NULL) {
-  if (identical(getOption("sess.dataviewer", "auto"), "sess") ||
-        !requireNamespace("jdv", quietly = TRUE)) {
+  if (
+    identical(getOption("sess.dataviewer", "auto"), "sess") ||
+      !requireNamespace("jdv", quietly = TRUE)
+  ) {
     return(FALSE)
   }
-  tryCatch({
-    connection <- jdv::jdv_connection()
-    if (identical(connection$state, "connected")) {
-      return(is.character(.sess_env$jdv_address) &&
-               identical(connection$address, .sess_env$jdv_address))
-    }
-    if (!identical(connection$state, "disconnected")) {
-      return(FALSE)
-    }
-    # Callers that cannot wait for a reply (an inspection being answered) pass it in.
-    if (is.null(address)) {
-      address <- request_client("jdv/address")$address
-    }
-    if (!is.character(address) || length(address) != 1L || is.na(address) ||
-          !nzchar(address)) {
-      return(FALSE)
-    }
-    # An explicit address leaves discovery.json and the `jdv.address` option of
-    # other jdv hosts the user may run alone.
-    jdv::jdv_connect(address)
-    .sess_env$jdv_address <- address
-    TRUE
-  }, error = function(e) FALSE)
+  tryCatch(
+    {
+      connection <- jdv::jdv_connection()
+      if (identical(connection$state, "connected")) {
+        return(
+          is.character(.sess_env$jdv_address) &&
+            identical(connection$address, .sess_env$jdv_address)
+        )
+      }
+      if (!identical(connection$state, "disconnected")) {
+        return(FALSE)
+      }
+      # Callers that cannot wait for a reply (an inspection being answered) pass it in.
+      if (is.null(address)) {
+        address <- request_client("jdv/address")$address
+      }
+      if (!is.character(address) || length(address) != 1L || is.na(address) || !nzchar(address)) {
+        return(FALSE)
+      }
+      # An explicit address leaves discovery.json and the `jdv.address` option of
+      # other jdv hosts the user may run alone.
+      jdv::jdv_connect(address)
+      .sess_env$jdv_address <- address
+      TRUE
+    },
+    error = function(e) FALSE
+  )
 }
 
 # Close the connection that .jdv_connect() opened, with all of its views.
@@ -1518,11 +1534,14 @@ handle_dataview_dispose <- function(params) {
   address <- .sess_env$jdv_address
   .sess_env$jdv_address <- NULL
   if (isNamespaceLoaded("jdv")) {
-    try({
-      if (identical(jdv::jdv_connection()$address, address)) {
-        jdv::jdv_disconnect()
-      }
-    }, silent = TRUE)
+    try(
+      {
+        if (identical(jdv::jdv_connection()$address, address)) {
+          jdv::jdv_disconnect()
+        }
+      },
+      silent = TRUE
+    )
   }
   invisible(NULL)
 }
@@ -1537,8 +1556,12 @@ handle_dataview_dispose <- function(params) {
 # `options(sess.dataviewer.track = TRUE/FALSE)` overrides in both directions.
 .jdv_track_binding <- function(expression, env) {
   track <- getOption("sess.dataviewer.track", .sess_env$track_variables %||% TRUE)
-  if (!is.symbol(expression) || !nzchar(as.character(expression)) || !isTRUE(track) ||
-        !requireNamespace("jdv", quietly = TRUE)) {
+  if (
+    !is.symbol(expression) ||
+      !nzchar(as.character(expression)) ||
+      !isTRUE(track) ||
+      !requireNamespace("jdv", quietly = TRUE)
+  ) {
     return(NULL)
   }
   tryCatch(jdv::jdv_binding(expression, env), error = function(e) NULL)
@@ -1568,34 +1591,52 @@ handle_dataview_dispose <- function(params) {
   title <- if (nzchar(title_key)) title_key else NULL
   # Only jdv errors about the binding are retried without it; anything else
   # ends in FALSE so that View() falls back to the sess data viewer.
-  .jdv_show_registered(function() {
-    if (!is.null(binding) && !.jdv_is_arrow(x)) {
-      registered <- tryCatch({
-        jdv::jdv_register(x, title = title, mode = "paged", binding = binding)
-      }, jdv_error = function(e) FALSE)
-      if (!identical(registered, FALSE)) {
-        return(registered)
+  .jdv_show_registered(
+    function() {
+      if (!is.null(binding) && !.jdv_is_arrow(x)) {
+        registered <- tryCatch(
+          {
+            jdv::jdv_register(x, title = title, mode = "paged", binding = binding)
+          },
+          jdv_error = function(e) FALSE
+        )
+        if (!identical(registered, FALSE)) {
+          return(registered)
+        }
       }
-    }
-    jdv::jdv_register(x, title = title, mode = "paged")
-  }, address, row_count)
+      jdv::jdv_register(x, title = title, mode = "paged")
+    },
+    address,
+    row_count
+  )
 }
 
 # Connect and register a view, sharing the same failure contract for values and
 # Interactive handles. A row-count notification is best-effort display metadata.
 .jdv_show_registered <- function(register, address = NULL, row_count = NULL) {
-  if (!.jdv_connect(address)) return(FALSE)
-  tryCatch({
-    registration <- register()
-    if (!is.null(row_count)) {
-      # A notification is only a hint; it must not make a successful View fail.
-      try(notify_client("jdv/rowCount", list(
-        view = registration$id,
-        generation = registration$generation,
-        nrow = row_count,
-        address = .sess_env$jdv_address
-      )), silent = TRUE)
-    }
-    TRUE
-  }, error = function(e) FALSE)
+  if (!.jdv_connect(address)) {
+    return(FALSE)
+  }
+  tryCatch(
+    {
+      registration <- register()
+      if (!is.null(row_count)) {
+        # A notification is only a hint; it must not make a successful View fail.
+        try(
+          notify_client(
+            "jdv/rowCount",
+            list(
+              view = registration$id,
+              generation = registration$generation,
+              nrow = row_count,
+              address = .sess_env$jdv_address
+            )
+          ),
+          silent = TRUE
+        )
+      }
+      TRUE
+    },
+    error = function(e) FALSE
+  )
 }

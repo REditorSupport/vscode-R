@@ -3,7 +3,10 @@
   id <- .sess_env$interactive_id
   as.character(jsonlite::toJSON(
     c(list(type = type, executionId = if (is.null(id)) "" else id), data),
-    auto_unbox = TRUE, null = "null", na = "null", digits = NA
+    auto_unbox = TRUE,
+    null = "null",
+    na = "null",
+    digits = NA
   ))
 }
 
@@ -17,7 +20,9 @@
   # Agent-side display limits run only after parsing and cannot protect it from
   # oversized HTML, wide tables, or strings enlarged by JSON escaping.
   if (nchar(json, type = "bytes") > 2 * 1024 * 1024) {
-    if (!is.null(data$handleId)) .interactive_handle_close(data$handleId)
+    if (!is.null(data$handleId)) {
+      .interactive_handle_close(data$handleId)
+    }
     json <- as.character(jsonlite::toJSON(
       list(
         type = "truncated",
@@ -537,7 +542,9 @@ interactive_execute <- function(id, code, source = NULL) {
 }
 
 .interactive_handle_close_all <- function() {
-  for (id in .sess_env$interactive_handle_order) .interactive_handle_close(id)
+  for (id in .sess_env$interactive_handle_order) {
+    .interactive_handle_close(id)
+  }
   invisible(NULL)
 }
 
@@ -553,56 +560,68 @@ interactive_execute <- function(id, code, source = NULL) {
 # handle behind, when jdv cannot represent the value; the caller then uses the
 # dataview registry.
 .interactive_handle_preview <- function(value, kind, data = list()) {
-  if (!.interactive_jdv_usable()) return(NULL)
+  if (!.interactive_jdv_usable()) {
+    return(NULL)
+  }
   handle <- NULL
-  tryCatch({
-    handle <- jdv::jdv_handle(value, mode = "paged")
-    descriptor <- jdv::jdv_handle_descriptor(handle, max_bytes = .interactive_page_bytes)
-    .interactive_handle_store()
-    id <- paste0("h", .sess_env$interactive_handle_seq + 1L)
-    page <- if (kind == "table") {
-      fits <- function(pages) {
-        event <- c(list(kind = kind, handleId = id, descriptor = descriptor, page = pages), data)
-        bytes <- nchar(.interactive_event_json("display", event), type = "bytes")
-        bytes <= .interactive_preview_bytes
-      }
-      # Preserve the table and viewer control when the printed fallback is too large.
-      if (!fits(character())) data$printedText <- NULL
-      pages <- character()
-      offset <- 0L
-      repeat {
-        next_page <- jdv::jdv_handle_request(
-          handle, "grid/rows", list(offset = offset, limit = 20L - offset),
+  tryCatch(
+    {
+      handle <- jdv::jdv_handle(value, mode = "paged")
+      descriptor <- jdv::jdv_handle_descriptor(handle, max_bytes = .interactive_page_bytes)
+      .interactive_handle_store()
+      id <- paste0("h", .sess_env$interactive_handle_seq + 1L)
+      page <- if (kind == "table") {
+        fits <- function(pages) {
+          event <- c(list(kind = kind, handleId = id, descriptor = descriptor, page = pages), data)
+          bytes <- nchar(.interactive_event_json("display", event), type = "bytes")
+          bytes <= .interactive_preview_bytes
+        }
+        # Preserve the table and viewer control when the printed fallback is too large.
+        if (!fits(character())) {
+          data$printedText <- NULL
+        }
+        pages <- character()
+        offset <- 0L
+        repeat {
+          next_page <- jdv::jdv_handle_request(
+            handle,
+            "grid/rows",
+            list(offset = offset, limit = 20L - offset),
+            max_bytes = .interactive_page_bytes
+          )
+          if (!fits(c(pages, next_page))) {
+            break
+          }
+          pages <- c(pages, next_page)
+          parsed <- jsonlite::fromJSON(next_page, simplifyVector = FALSE)
+          returned <- length(parsed$data$source_row)
+          offset <- offset + returned
+          if (returned == 0L || offset >= parsed$total || offset >= 20L) break
+        }
+        pages
+      } else {
+        jdv::jdv_handle_request(
+          handle,
+          "object/children",
+          list(path = list(), offset = 0L, limit = 200L, attributes = FALSE),
           max_bytes = .interactive_page_bytes
         )
-        if (!fits(c(pages, next_page))) break
-        pages <- c(pages, next_page)
-        parsed <- jsonlite::fromJSON(next_page, simplifyVector = FALSE)
-        returned <- length(parsed$data$source_row)
-        offset <- offset + returned
-        if (returned == 0L || offset >= parsed$total || offset >= 20L) break
       }
-      pages
-    } else {
-      jdv::jdv_handle_request(
-        handle, "object/children",
-        list(path = list(), offset = 0L, limit = 200L, attributes = FALSE),
-        max_bytes = .interactive_page_bytes
-      )
+      store <- .interactive_handle_store()
+      .sess_env$interactive_handle_seq <- .sess_env$interactive_handle_seq + 1L
+      id <- paste0("h", .sess_env$interactive_handle_seq)
+      assign(id, list(handle = handle), envir = store)
+      .sess_env$interactive_handle_order <- c(.sess_env$interactive_handle_order, id)
+      while (length(.sess_env$interactive_handle_order) > .interactive_handle_limit) {
+        .interactive_handle_close(.sess_env$interactive_handle_order[[1L]])
+      }
+      c(list(handleId = id, descriptor = descriptor, page = page), data)
+    },
+    error = function(e) {
+      if (!is.null(handle)) try(jdv::jdv_handle_close(handle), silent = TRUE)
+      NULL
     }
-    store <- .interactive_handle_store()
-    .sess_env$interactive_handle_seq <- .sess_env$interactive_handle_seq + 1L
-    id <- paste0("h", .sess_env$interactive_handle_seq)
-    assign(id, list(handle = handle), envir = store)
-    .sess_env$interactive_handle_order <- c(.sess_env$interactive_handle_order, id)
-    while (length(.sess_env$interactive_handle_order) > .interactive_handle_limit) {
-      .interactive_handle_close(.sess_env$interactive_handle_order[[1L]])
-    }
-    c(list(handleId = id, descriptor = descriptor, page = page), data)
-  }, error = function(e) {
-    if (!is.null(handle)) try(jdv::jdv_handle_close(handle), silent = TRUE)
-    NULL
-  })
+  )
 }
 
 handle_jdv_request <- function(params) {
@@ -612,9 +631,17 @@ handle_jdv_request <- function(params) {
     stop("Unsupported jdv handle method")
   }
   max_bytes <- suppressWarnings(as.integer(params$max_bytes %||% .interactive_page_bytes))
-  if (is.na(max_bytes) || max_bytes < 1L) max_bytes <- .interactive_page_bytes
-  list(json = jdv::jdv_handle_request(entry$handle, method, params$params %||% list(),
-                                      max_bytes = max_bytes))
+  if (is.na(max_bytes) || max_bytes < 1L) {
+    max_bytes <- .interactive_page_bytes
+  }
+  list(
+    json = jdv::jdv_handle_request(
+      entry$handle,
+      method,
+      params$params %||% list(),
+      max_bytes = max_bytes
+    )
+  )
 }
 
 handle_jdv_handle_close <- function(params) {
@@ -626,16 +653,19 @@ handle_jdv_handle_close <- function(params) {
 # bindings. A temporary child is released even when registration fails; the view
 # itself has an independent lifetime.
 .jdv_show_handle <- function(handle, path, title_key, address = NULL) {
-  .jdv_show_registered(function() {
-    if (length(path)) {
-      handle <- jdv::jdv_handle_open(handle, path, mode = "paged")
-      on.exit(jdv::jdv_handle_close(handle), add = TRUE)
-    }
-    # NULL would reuse the handle's title, hence refresh an unrelated view. The
-    # handle API requires an explicit unique title for an untitled independent view.
-    title <- if (nzchar(title_key)) title_key else basename(tempfile("Interactive output "))
-    jdv::jdv_handle_register(handle, title = title, mode = "paged")
-  }, address)
+  .jdv_show_registered(
+    function() {
+      if (length(path)) {
+        handle <- jdv::jdv_handle_open(handle, path, mode = "paged")
+        on.exit(jdv::jdv_handle_close(handle), add = TRUE)
+      }
+      # NULL would reuse the handle's title, hence refresh an unrelated view. The
+      # handle API requires an explicit unique title for an untitled independent view.
+      title <- if (nzchar(title_key)) title_key else basename(tempfile("Interactive output "))
+      jdv::jdv_handle_register(handle, title = title, mode = "paged")
+    },
+    address
+  )
 }
 
 # Show the output's value, or the element at `path`, in the Data Viewer panel by
@@ -645,9 +675,12 @@ handle_jdv_open_viewer <- function(params) {
   entry <- .interactive_handle_entry(params$handle_id)
   title <- params$title
   address <- params$address
-  .jdv_show_handle(entry$handle, params$path %||% list(),
-                   if (is.character(title) && length(title) == 1L && !is.na(title)) title else "",
-                   address = if (is.character(address) && length(address) == 1L) address)
+  .jdv_show_handle(
+    entry$handle,
+    params$path %||% list(),
+    if (is.character(title) && length(title) == 1L && !is.na(title)) title else "",
+    address = if (is.character(address) && length(address) == 1L) address
+  )
 }
 
 .interactive_rich_value <- function(value) {
@@ -663,8 +696,11 @@ handle_jdv_open_viewer <- function(params) {
       printed$printedText <- paste0(printed$printedText, note)
     }
     preview <- if (is.data.frame(value) || is.matrix(value)) {
-      .interactive_handle_preview(value, "table",
-                                  c(list(sourceRows = snapshot$source_rows), printed))
+      .interactive_handle_preview(
+        value,
+        "table",
+        c(list(sourceRows = snapshot$source_rows), printed)
+      )
     }
     if (!is.null(preview)) {
       .interactive_event("display", c(list(kind = "table"), preview))
@@ -707,9 +743,18 @@ handle_jdv_open_viewer <- function(params) {
   if (is.list(value) && !is.object(value)) {
     preview <- .interactive_handle_preview(value, "list")
     if (!is.null(preview)) {
-      .interactive_event("display", c(list(kind = "list", handleId = preview$handleId,
-                                           descriptor = preview$descriptor, page = preview$page),
-                                      .interactive_table_text(value)))
+      .interactive_event(
+        "display",
+        c(
+          list(
+            kind = "list",
+            handleId = preview$handleId,
+            descriptor = preview$descriptor,
+            page = preview$page
+          ),
+          .interactive_table_text(value)
+        )
+      )
       return(TRUE)
     }
     view_id <- dataview_new_id()
