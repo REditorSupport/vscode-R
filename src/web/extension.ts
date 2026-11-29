@@ -14,7 +14,7 @@ import { BrowserLanguageService } from './languageService';
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
     await vscode.commands.executeCommand('setContext', 'r.webExtension', true);
     const interactive = new BrowserInteractive(context);
-    context.subscriptions.push(interactive, new BrowserLanguageService(context.globalStorageUri));
+    context.subscriptions.push(interactive, new BrowserLanguageService(context));
 
     const runSource = async () => {
         const editor = vscode.window.activeTextEditor;

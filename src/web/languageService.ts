@@ -34,7 +34,7 @@ export class BrowserLanguageService implements vscode.Disposable {
     private stopping = Promise.resolve();
     private nativePreferenceReported = false;
 
-    constructor(private readonly storage: vscode.Uri) {
+    constructor(private readonly context: vscode.ExtensionContext) {
         this.listeners = [
             vscode.workspace.onDidOpenTextDocument((doc) => {
                 if (doc.languageId === 'r' || doc.languageId === 'rmd') {
@@ -89,7 +89,7 @@ export class BrowserLanguageService implements vscode.Disposable {
                 const session = await createWebRLanguageSession({
                     baseUrl: WEBR_BASE_URL,
                     signal: abort.signal,
-                    loadAsset: cachedWebRAssets(this.storage),
+                    loadAsset: cachedWebRAssets(this.context),
                 });
                 if (abort.signal.aborted || this.current?.client !== client) {
                     session.close();
