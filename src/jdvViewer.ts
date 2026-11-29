@@ -20,6 +20,7 @@ import {
     parseDescriptor,
     parseTracking,
     revealsPanel,
+    viewTitle,
 } from './jdvAdapter';
 import { fetchGridPage } from './jdvGrid';
 import { SequentialStream } from './jdvArrow';
@@ -282,7 +283,11 @@ async function openJdvView(
         descriptor.parent === undefined
             ? undefined
             : panels.get(panelKey(sessionId, descriptor.parent));
-    const title = descriptor.title ?? parent?.childTitle ?? existing?.title ?? 'View';
+    const title =
+        (typeof descriptor.title === 'string' ? viewTitle(descriptor.title) : undefined) ??
+        parent?.childTitle ??
+        existing?.title ??
+        'View';
     if (
         descriptor.kind === 'grid' &&
         descriptor.access !== 'random' &&

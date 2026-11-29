@@ -13,6 +13,7 @@ import {
     parseTracking,
     tableRowsParams,
     toJdvFilter,
+    viewTitle,
 } from '../../jdvAdapter';
 
 const capabilities = {
@@ -93,6 +94,14 @@ const grid: JdvDescriptor = parseDescriptor({
 });
 
 suite('jdv adapter', () => {
+    test('shows the lines of a title joined with commas, as the sess viewer does', () => {
+        assert.equal(
+            viewTitle('subset(df, a > 1 & \n    b < 2)'),
+            'subset(df, a > 1 & ,    b < 2)',
+        );
+        assert.equal(viewTitle('first\r\nsecond'), 'first,second');
+        assert.equal(viewTitle('df'), 'df');
+    });
     test('validates descriptors', () => {
         assert.equal(grid.view, 'v-1');
         assert.equal(grid.generation, 2);

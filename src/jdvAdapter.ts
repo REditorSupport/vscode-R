@@ -407,6 +407,15 @@ function sequentialColumnDefs(descriptor: JdvDescriptor): GridColumnDef[] {
     return columns;
 }
 
+/**
+ * The tab title of a view. sess passes the lines of a multi-line deparse() as
+ * one title joined with line breaks, which jdv keeps as the view's identity; the
+ * tab shows them joined with commas, as the sess viewer does.
+ */
+export function viewTitle(title: string): string {
+    return title.split(/\r?\n/).join(',');
+}
+
 export function gridColumnDefs(descriptor: JdvDescriptor): GridColumnDef[] {
     if (descriptor.access === 'sequential') {
         return sequentialColumnDefs(descriptor);
