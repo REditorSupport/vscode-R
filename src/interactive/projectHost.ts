@@ -302,7 +302,7 @@ export function acceptsDesktopProjectSource(
 
 export function createDesktopProjectHost(
     context: vscode.ExtensionContext,
-    manager: Pick<InteractiveManager, 'root' | 'openProject'>,
+    manager: Pick<InteractiveManager, 'root' | 'openProject' | 'projectTerminalSession'>,
 ): WebRProjectHost {
     const remote = vscode.env.remoteName;
     return {
@@ -322,5 +322,6 @@ export function createDesktopProjectHost(
         async start(_source, root, volume) {
             await manager.openProject((volume as DesktopProjectVolume).storage, root);
         },
+        terminalSession: (root) => manager.projectTerminalSession(root),
     };
 }

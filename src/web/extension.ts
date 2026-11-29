@@ -32,6 +32,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             create: createBrowserProject,
             open: (source, root) => BrowserProject.open(source, root),
             start: (_source, _root, volume) => interactive.startProject(volume as BrowserProject),
+            terminalSession: (root) => interactive.projectTerminalSession(root),
         }),
     );
 
