@@ -70,6 +70,13 @@ export const packageImageBootstrap = String.raw`(() => {
         const rootNode = fs.lookupPath(root, {follow: true}).node;
         const base = fs.getPath(rootNode);
         const entries = [];
+        // WORKERFS constructs children before Emscripten assigns the mount to
+        // its root. A child's own .mount can be absent. Walk resolved inode
+        // parents: foreign submounts end at their own self-parented root.
+        function belongsToPackage(node) {
+            while (node !== rootNode && node.parent !== node) node = node.parent;
+            return node === rootNode;
+        }
         // Duplicate an internal linked file under its visible relative name. A link
         // outside this package would copy data the user did not install as part of it.
         const directories = [{absolute: base, prefix: '', parents: new Set([base])}];
@@ -80,7 +87,7 @@ export const packageImageBootstrap = String.raw`(() => {
                 const relative = prefix + name;
                 const node = fs.lookupPath(absolute + '/' + name, {follow: true}).node;
                 const path = fs.getPath(node);
-                if (node.mount !== rootNode.mount || !path.startsWith(base + '/')) {
+                if (!belongsToPackage(node)) {
                     throw Error('Cannot share a link or mount outside the installed R package: ' + relative);
                 }
                 if (fs.isDir(node.mode)) {
