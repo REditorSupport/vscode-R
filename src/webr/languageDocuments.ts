@@ -28,6 +28,35 @@ export class LanguageDocuments {
             this.initialized = message;
             return;
         }
+        if (message.method === 'workspace/didChangeWorkspaceFolders' && this.initialize) {
+            type Folder = { uri: string; name: string };
+            const params = this.initialize.params as {
+                workspaceFolders?: Folder[] | null;
+                rootUri?: string | null;
+            };
+            const { event } = message.params as { event: { added: Folder[]; removed: Folder[] } };
+            const initial =
+                params.workspaceFolders ??
+                (params.rootUri ? [{ uri: params.rootUri, name: params.rootUri }] : []);
+            const folders = new Map(initial.map((folder) => [folder.uri, folder]));
+            for (const folder of event.removed) {
+                folders.delete(folder.uri);
+            }
+            for (const folder of event.added) {
+                folders.set(folder.uri, folder);
+            }
+            // Reinitialize with the current roots, including an explicitly empty
+            // workspace. Replaying an old root can mix symbols from unrelated folders.
+            this.initialize = {
+                ...this.initialize,
+                params: {
+                    ...params,
+                    workspaceFolders: [...folders.values()],
+                    rootUri: folders.keys().next().value ?? null,
+                },
+            };
+            return;
+        }
         if (message.method === 'workspace/didChangeConfiguration') {
             this.configuration = message;
             return;
