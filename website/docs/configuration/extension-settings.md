@@ -78,6 +78,10 @@ longer forces the standard viewer: if that was your 2.x configuration, set
 
 - `r.session.data.pageSize`: the number of rows requested per page in the data
   viewer. `0` disables pagination.
+- `r.session.viewers.trackVariables`: with [jdv](../features/interactive-viewers.md#jdv)
+  and R >= 4.6, update the data viewer when the variable passed to `View()` is
+  reassigned. Applies to R terminals started or attached after the setting is
+  changed.
 
 ## R Markdown Settings
 
