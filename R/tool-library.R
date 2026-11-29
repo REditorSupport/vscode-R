@@ -217,7 +217,8 @@ tool_library_plan <- function(package, minimum_version, root, repos = getOption(
   if (!is.character(repos)) {
     stop(
       "No R package repository is configured for the managed tool library. ",
-      'Set options(repos = c(CRAN = "https://cloud.r-project.org")), then restart the R terminal.'
+      'Add options(repos = c(CRAN = "https://cloud.r-project.org")) to the .Rprofile your project loads, ',
+      "then restart the R terminal. Entering it at the console does not last past the restart."
     )
   }
   repositories <- repos[!is.na(repos) & nzchar(repos) & repos != "@CRAN@"]
@@ -225,7 +226,8 @@ tool_library_plan <- function(package, minimum_version, root, repos = getOption(
     stop(
       'getOption("repos") is empty or still contains only the "@CRAN@" placeholder. ',
       "Without a downloadable repository, the installation prompt is not shown. ",
-      'Set options(repos = c(CRAN = "https://cloud.r-project.org")), then restart the R terminal.'
+      'Add options(repos = c(CRAN = "https://cloud.r-project.org")) to the .Rprofile your project loads, ',
+      "then restart the R terminal. Entering it at the console does not last past the restart."
     )
   }
   package_type <- getOption("pkgType")
