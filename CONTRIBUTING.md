@@ -92,6 +92,13 @@ documents, then edits a declaration and checks the new symbol.
 
 ### Releasing the webR language service
 
+The VSIX includes the R-universe `wasm32-unknown-emscripten` languageserver
+archive because R-universe removes older builds when it publishes a replacement.
+To update it, select the matching webR ABI from the upstream package's
+[`_binaries` metadata](https://reditorsupport.r-universe.dev/api/packages/languageserver),
+replace `src/webr/resources/languageserver.tgz` with that archive, and update
+its upstream URL and SHA-256 in `src/webr/packages.json`.
+
 The pinned Wasm build of languageserver 0.3.22 predates the exported
 `run_embedded()` entry point. Development builds use checksummed upstream R
 modules with that binary. Before releasing this feature, pin a published Wasm
