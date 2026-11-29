@@ -50,6 +50,9 @@ VS Code closes. In the browser, wait for the cell to finish before closing the t
 **Terminal → New Terminal** uses the **webR Project Terminal** profile, starting
 in `/project`. Browser-only VS Code opens a profile picker from this menu;
 select **webR Project Terminal** or use **R: Open webR Project Terminal** directly.
+On VS Code 1.101, the first terminal in a fresh profile can open the host shell
+while VS Code discovers contributed profiles. **R: Open webR Project Terminal**
+opens the filesystem terminal directly in that case.
 Use `ls` to see the same files as Explorer. For example, after
 `writeLines("ready", "/tmp/status.txt")` in R Interactive, `cat /tmp/status.txt`
 prints `ready` in the terminal. `cp /tmp/status.txt /project/status.txt` saves a
