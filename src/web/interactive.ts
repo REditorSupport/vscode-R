@@ -29,7 +29,7 @@ export class BrowserInteractive implements vscode.Disposable {
     constructor(private readonly context: vscode.ExtensionContext) {
         this.controller.supportedLanguages = ['r'];
         this.controller.supportsExecutionOrder = true;
-        this.controller.description = 'R in this browser';
+        this.controller.description = 'webR (experimental) · R in this browser';
         this.controller.executeHandler = async (cells, doc) => {
             const session = this.session(doc);
             await session.run(async () => {

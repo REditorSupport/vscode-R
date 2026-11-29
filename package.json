@@ -2848,7 +2848,7 @@
     },
     "virtualWorkspaces": {
       "supported": "limited",
-      "description": "webR supports editing open R documents and running code in a browser session. Native R tools require a workspace extension host."
+      "description": "The experimental webR integration supports editing open R documents and running code in a browser session. Native R tools require a workspace extension host."
     }
   }
 }
