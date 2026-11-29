@@ -70,9 +70,11 @@ export function normalizeJdvDisplay(data: Record<string, unknown>): Record<strin
             parseJson(page, 'page'),
         );
         const rows: Record<string, unknown>[] = [];
+        const formattedColumns: Record<string, string[]> = {};
         let totalRows = descriptor.nrow ?? 0;
         for (const raw of pages) {
             const next = gridPageFromRows(raw, rows.length, TABLE_PAGE_SIZE - rows.length);
+            keepRawNumbers(raw, rows.length, next.rows, formattedColumns);
             rows.push(...next.rows);
             totalRows = next.totalRows;
             if (rows.length >= TABLE_PAGE_SIZE) {
@@ -82,6 +84,7 @@ export function normalizeJdvDisplay(data: Record<string, unknown>): Record<strin
         return {
             ...rest,
             descriptor,
+            ...(Object.keys(formattedColumns).length ? { formattedColumns } : {}),
             // AG Grid supplies boolean filters itself; inline tables need explicit operators.
             columns: gridColumnDefs(descriptor).map((column) =>
                 column.type === 'booleanColumn' && column.filter !== false
@@ -103,6 +106,48 @@ export function normalizeJdvDisplay(data: Record<string, unknown>): Record<strin
         };
     }
     throw new Error('The jdv descriptor does not match the output kind');
+}
+
+/**
+ * Store the numbers of the saved preview as values and R's labels separately, as
+ * the dataview registry does, so that saved notebooks retain full precision.
+ * `start` is the position of the page's first row in the preview.
+ */
+function keepRawNumbers(
+    raw: unknown,
+    start: number,
+    rows: Record<string, unknown>[],
+    formattedColumns: Record<string, string[]>,
+): void {
+    const data = (raw as { data?: { columns?: unknown } } | undefined)?.data;
+    const columns = Array.isArray(data?.columns) ? data.columns : [];
+    for (const column of columns as {
+        schema?: { position?: unknown; type?: unknown };
+        data?: { values?: unknown; na_rows?: unknown };
+    }[]) {
+        const type = column.schema?.type;
+        const position = column.schema?.position;
+        const values = column.data?.values;
+        if ((type !== 'integer' && type !== 'number') || typeof position !== 'number') {
+            continue;
+        }
+        if (!Array.isArray(values)) {
+            continue;
+        }
+        const numbers = values as unknown[];
+        const naRows: unknown = column.data?.na_rows;
+        const missing = new Set<unknown>(Array.isArray(naRows) ? (naRows as unknown[]) : []);
+        const field = String(position + 1);
+        const labels = (formattedColumns[field] ??= []);
+        rows.forEach((row, index) => {
+            const value = numbers[index];
+            const label = row[field];
+            labels[start + index] = typeof label === 'string' ? label : 'NA';
+            if (!missing.has(index) && typeof value === 'number' && Number.isFinite(value)) {
+                row[field] = value;
+            }
+        });
+    }
 }
 
 // ---------------------------------------------------------------------------

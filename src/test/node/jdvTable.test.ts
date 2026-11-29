@@ -84,10 +84,12 @@ suite('Interactive jdv tables', () => {
             (data.columns as TableColumn[]).map((column) => column.field),
             ['0', '1', '2', '3'],
         );
+        // Numbers keep their values for saved notebooks; R's labels are kept apart.
         assert.deepEqual(data.rows, [
-            { '0': '1', __sourceRow: 0, '1': '1' },
-            { '0': '2', __sourceRow: 1, '1': '2' },
+            { '0': '1', __sourceRow: 0, '1': 1 },
+            { '0': '2', __sourceRow: 1, '1': 2 },
         ]);
+        assert.deepEqual(data.formattedColumns, { '1': ['1', '2'] });
         assert.equal((data.descriptor as { view: string }).view, 'h-1');
         // Output that is not from a handle is left alone.
         const legacy = { kind: 'table', viewId: 'v' };
@@ -111,8 +113,11 @@ suite('Interactive jdv tables', () => {
             rows.map((row) => row.__sourceRow),
             [0, 1, 2, 3],
         );
-        assert.equal(rows[0]['1'], '3.141592653589793');
-        assert.equal(rows[3]['1'], '4');
+        assert.equal(rows[0]['1'], 1);
+        assert.equal(rows[3]['1'], 4);
+        const labels = (data.formattedColumns as Record<string, string[]>)['1'];
+        assert.equal(labels[0], '3.141592653589793');
+        assert.equal(labels[3], '4');
     });
 
     test('marks short and empty previews for completion from page zero', async () => {
