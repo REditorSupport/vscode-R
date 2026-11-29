@@ -15,19 +15,33 @@ import {
     sessionLabel,
 } from './protocol';
 import { AssetStore, AssetStorageStats, exportedAssetName, readAsset } from './assets';
-import { updateNotebookOutputs } from './notebookOutput';
+import {
+    NotebookOutputState,
+    prepareNotebookStream,
+    updateNotebookOutputs,
+} from './notebookOutput';
+import { ExecutionCellIndex } from './cellIndex';
+import type { StreamSnapshot, StreamText } from './streamText';
 import { OutputQueue } from './outputQueue';
 import {
+    defaultSessionDirectory,
     defaultStorage,
     discoverSessions,
     hasSessionEndpoint,
     launchAgent,
     newIdentity,
     prepareNodeRuntime,
+    readSessionManifest,
 } from './launcher';
 import { NodeRuntime, resolveNodeRuntime } from './nodeExecutable';
 import { backendDescriptor, prepareBackendRuntime } from './backendRegistry';
-import { discoverArf, probeArfSession, ArfSession } from './arf';
+import {
+    ArfListing,
+    discoverArf,
+    probeArfSession,
+    ProbedArfSession,
+    registryEnvironmentOf,
+} from './arf';
 import { resolveArfExecutable } from './arfExecutable';
 import { prepareSupervisor } from './supervisor';
 import { Transcript, TranscriptCell } from './transcript';
@@ -48,9 +62,14 @@ import { ensureWorkspaceViewer } from '../extension';
 import { queryTablePage } from './tableQuery';
 import { tableColumnAlignment, tableDisplayValue, tableSnapshotSummary } from './tableFormatting';
 import { HistoryPage, searchHistory } from './history';
-import { readExecutionRecords, readPreviousJournal } from './journal';
+import { readExecutionRecordsAsync, readPreviousJournalAsync } from './journal';
 import { sessionAge, sessionPresentation } from './sessionPresentation';
-import { runningSessions, stopSession } from './sessionLifecycle';
+import {
+    STOP_REQUEST_TIMEOUT_MS,
+    runningSessions,
+    stopSession,
+    stopUnavailable,
+} from './sessionLifecycle';
 import { InteractiveInputFeatures } from './inputFeatures';
 import { createListAdapter, isJdvOutput, listRequest, queryJdvTablePage } from './jdvTable';
 import type { TreeAdapter } from '../jdvAdapter';
@@ -71,6 +90,8 @@ interface InteractiveView {
     >;
     chain: Promise<void>;
     outputQueue: OutputQueue;
+    outputState?: NotebookOutputState;
+    cellIndex?: ExecutionCellIndex<vscode.NotebookCell>;
     reconnectTimer?: NodeJS.Timeout;
     disposed: boolean;
     prompts: Set<number>;
@@ -81,9 +102,15 @@ interface InteractiveView {
 
 interface SessionChoice extends vscode.QuickPickItem {
     manifest?: SessionManifest;
-    arf?: ArfSession;
+    arf?: AdoptableArf;
     create?: boolean;
     terminal?: boolean;
+    configureArf?: boolean;
+}
+/** A running arf session, and how it was listed so that it is found again. */
+interface AdoptableArf {
+    session: ProbedArfSession;
+    listing: ArfListing;
 }
 interface SavedConnection {
     id: string;
@@ -364,6 +391,37 @@ export class InteractiveManager
                 const view = [...this.views.values()].find((item) => item.notebook === document);
                 if (view) {
                     this.disposeView(view);
+                }
+            }),
+            vscode.workspace.onDidChangeNotebookDocument((event) => {
+                if (
+                    event.contentChanges.length ||
+                    event.cellChanges.some((change) => change.metadata !== undefined)
+                ) {
+                    for (const view of this.views.values()) {
+                        if (view.notebook === event.notebook) {
+                            view.cellIndex?.invalidate();
+                            for (const change of event.contentChanges) {
+                                for (const cell of change.removedCells) {
+                                    const id = cell.metadata.rExecutionId as string | undefined;
+                                    const generation = cell.metadata.rGeneration as
+                                        | string
+                                        | undefined;
+                                    const model = generation
+                                        ? [view.model, ...view.history].find(
+                                              (model) => model.generation === generation,
+                                          )
+                                        : view.model;
+                                    for (const output of (id && model?.cells.get(id)?.outputs) ||
+                                        []) {
+                                        if (output.stream) {
+                                            view.outputState?.forget(output.stream);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }),
             vscode.workspace.onDidChangeConfiguration((event) => {
@@ -735,9 +793,7 @@ export class InteractiveManager
                 const edits: vscode.NotebookEdit[] = [];
                 for (const cell of view.notebook.getCells().slice().reverse()) {
                     const id = cell.metadata.rExecutionId as string | undefined;
-                    const transcript = id
-                        ? this.transcriptCells(view).find((cell) => cell.record.id === id)
-                        : undefined;
+                    const transcript = id ? this.transcriptCell(view, id) : undefined;
                     const record = transcript?.record;
                     if (
                         record &&
@@ -859,18 +915,22 @@ export class InteractiveManager
                 const before = more ? picker.items.at(-1)?.record.order : undefined;
                 // Orders restart at one for each R process. Use a transcript-wide order for
                 // history pagination after restart, including admission records outside replay.
-                const records = (): ExecutionRecord[] =>
+                const records = async (): Promise<ExecutionRecord[]> =>
                     view.history.length
-                        ? [...view.history, view.model]
-                              .flatMap((model) =>
-                                  readExecutionRecords(
-                                      path.join(
-                                          this.root,
-                                          view.client.manifest.id,
-                                          model.generation,
+                        ? (
+                              await Promise.all(
+                                  [...view.history, view.model].map((model) =>
+                                      readExecutionRecordsAsync(
+                                          path.join(
+                                              this.root,
+                                              view.client.manifest.id,
+                                              model.generation,
+                                          ),
                                       ),
                                   ),
                               )
+                          )
+                              .flat()
                               .map((record, index) => ({ ...record, order: index + 1 }))
                         : this.transcriptCells(view).map((cell) => cell.record);
                 const page =
@@ -881,7 +941,7 @@ export class InteractiveManager
                               query: picker.value,
                               before,
                           })
-                        : searchHistory(records(), picker.value, before);
+                        : searchHistory(await records(), picker.value, before);
                 if (closed || request !== version) {
                     return;
                 }
@@ -1029,7 +1089,9 @@ export class InteractiveManager
 
     refresh(): void {
         try {
-            this.manifests = discoverSessions(this.root).filter(hasSessionEndpoint);
+            this.manifests = discoverSessions(this.root).filter((manifest) =>
+                hasSessionEndpoint(manifest),
+            );
         } catch (error) {
             this.manifests = [];
             this.report(error);
@@ -1086,25 +1148,25 @@ export class InteractiveManager
     }
 
     private async create(
-        adopt?: ArfSession,
+        adoptable?: AdoptableArf,
         resource = vscode.window.activeTextEditor?.document.uri,
     ): Promise<InteractiveView | undefined> {
         if (!vscode.workspace.isTrusted) {
             throw new Error('Trust this workspace before starting or controlling R');
         }
-        const directory =
-            adopt?.cwd ??
-            vscode.workspace.getWorkspaceFolder(resource ?? vscode.Uri.file(this.root))?.uri
-                .fsPath ??
-            vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ??
-            process.env.HOME ??
-            process.cwd();
+        const adopt = adoptable?.session;
+        const folder = this.sessionFolder(resource);
+        const directory = adopt?.cwd ?? defaultSessionDirectory(folder?.fsPath);
         const rPath = await util.getRpath(false, resource);
         if (!rPath) {
             throw new Error('Configure an R executable before starting Interactive');
         }
-        const arfCommand = this.arfCommand(resource);
-        let arfPath = adopt ? undefined : resolveArfExecutable(arfCommand, directory);
+        const arfCommand = this.arfCommand(folder ?? resource);
+        // An adopted session keeps the listing that found it, which finds the
+        // session again if its IPC restarts at another socket path, even if
+        // another folder has become active since.
+        const listing = adoptable?.listing;
+        let arfPath = listing ? listing.command : resolveArfExecutable(arfCommand, directory);
         const provider = adopt
             ? 'arf-existing'
             : await vscode.window.showQuickPick(
@@ -1167,6 +1229,10 @@ export class InteractiveManager
                     provider: kind,
                     arfPath,
                     arfEndpoint: adopt?.socket_path,
+                    arfSessionId: adopt?.session_id,
+                    arfPid: adopt?.pid,
+                    arfDiscoveryDirectory: listing?.directory,
+                    arfRegistryEnvironment: listing?.registry,
                     supervision,
                     plotBackend: util
                         .config()
@@ -1209,6 +1275,27 @@ export class InteractiveManager
                 settings.get<number>('interactive.maxJournalSizeMiB', 128) * mib,
             ),
         };
+    }
+
+    /**
+     * The resource that a picker lists and creates sessions for: `resource`,
+     * or else the folder that {@link sessionFolder} falls back to, resolved
+     * when the picker opens rather than once a choice is made.
+     */
+    private pickerResource(resource?: vscode.Uri): vscode.Uri | undefined {
+        return resource ?? this.sessionFolder();
+    }
+
+    /**
+     * The workspace folder that a session is created or listed for: the
+     * resource's, or else the first folder. Its arf setting applies, as its
+     * directory does.
+     */
+    private sessionFolder(resource?: vscode.Uri): vscode.Uri | undefined {
+        return (
+            (resource && vscode.workspace.getWorkspaceFolder(resource)) ??
+            vscode.workspace.workspaceFolders?.[0]
+        )?.uri;
     }
 
     private arfCommand(resource?: vscode.Uri): string {
@@ -1267,20 +1354,59 @@ export class InteractiveManager
             .catch((error) => this.report(error));
     }
 
-    private async sessionChoices(): Promise<SessionChoice[]> {
+    /**
+     * `resource` selects the workspace folder whose arf setting and directory
+     * list the sessions, as when a session is then created for it.
+     */
+    private async sessionChoices(
+        resource = vscode.window.activeTextEditor?.document.uri,
+    ): Promise<SessionChoice[]> {
         this.refresh();
-        const live = await runningSessions(this.manifests.filter(hasSessionEndpoint));
-        const terminals: ArfSession[] = [];
-        const arfCandidates = discoverArf().filter(
-            (arf) => fs.existsSync(arf.socket_path) && !live.some((item) => item.rPid === arf.pid),
+        const live = await runningSessions(
+            this.manifests.filter((manifest) => hasSessionEndpoint(manifest)),
         );
+        const terminals: AdoptableArf[] = [];
+        // Where `arf ipc list` runs and the configured arf path is resolved.
+        const folder = this.sessionFolder(resource);
+        const directory = defaultSessionDirectory(folder?.fsPath);
+        const arfCommand = this.arfCommand(folder ?? resource);
+        // The registry that this listing reads, recorded for an adopted session.
+        const registry = registryEnvironmentOf(process.env);
+        // Listing runs the configured arf CLI, which an untrusted workspace
+        // must not start; adopting a session needs trust as well.
+        const discovery: Awaited<ReturnType<typeof discoverArf>> = vscode.workspace.isTrusted
+            ? await discoverArf(arfCommand, directory)
+            : { available: true, command: arfCommand, sessions: [] };
+        if (!discovery.available) {
+            this.output.appendLine(
+                [
+                    `Could not list running arf sessions: ${discovery.reason}.`,
+                    `arf CLI: ${discovery.command ?? arfCommand}`,
+                    `Working directory: ${directory}`,
+                    `ARF_IPC_SESSIONS_DIR: ${process.env.ARF_IPC_SESSIONS_DIR ?? '(not set)'}`,
+                ].join('\n'),
+            );
+        }
+        // An adopted session is listed again as it was listed here.
+        const listing: ArfListing | undefined = discovery.available
+            ? {
+                  command: discovery.command,
+                  directory,
+                  registry,
+              }
+            : undefined;
+        // Listing does not prove that an endpoint still belongs to the listed
+        // process; the probe checks that before a session is offered.
+        const arfCandidates = discovery.available
+            ? discovery.sessions.filter((arf) => !live.some((item) => item.rPid === arf.pid))
+            : [];
         for (let i = 0; i < arfCandidates.length; i += 8) {
             const batch = await Promise.all(
                 arfCandidates.slice(i, i + 8).map((arf) => probeArfSession(arf)),
             );
             for (const arf of batch) {
-                if (arf) {
-                    terminals.push(arf);
+                if (arf && listing) {
+                    terminals.push({ session: arf, listing });
                 }
             }
         }
@@ -1292,18 +1418,29 @@ export class InteractiveManager
                 manifest,
             })),
             ...terminals.map((arf) => ({
-                label: `arf ${arf.pid}`,
-                description: `${arf.r_version ?? ''} · ${arf.cwd ?? ''}`,
+                label: `arf ${arf.session.pid}`,
+                description: `${arf.session.r_version ?? ''} · ${arf.session.cwd ?? ''}`,
                 arf,
             })),
+            ...(discovery.available
+                ? []
+                : [
+                      {
+                          label: '$(warning) Running arf sessions could not be listed',
+                          description: 'Configure arf…',
+                          detail: `${discovery.reason}. Connecting to an arf session needs the arf CLI on this host. See the R Interactive output for details.`,
+                          configureArf: true,
+                      },
+                  ]),
             { label: '$(add) New persistent R session', create: true },
         ];
     }
 
     private async chooseExecutionTarget(
-        resource?: vscode.Uri,
+        code?: vscode.Uri,
     ): Promise<InteractiveView | 'createTerminal' | undefined> {
-        const choices = this.sessionChoices().then(
+        const resource = this.pickerResource(code);
+        const choices = this.sessionChoices(resource).then(
             (items) =>
                 [
                     {
@@ -1333,6 +1470,10 @@ export class InteractiveManager
         if (selected?.terminal) {
             return 'createTerminal';
         }
+        if (selected?.configureArf) {
+            await this.configureArf();
+            return;
+        }
         if (selected?.create || selected?.arf) {
             return this.create(selected.arf, resource);
         }
@@ -1348,19 +1489,24 @@ export class InteractiveManager
     }
 
     private async pick(): Promise<void> {
+        // Listing and creating use the same folder even if the editor changes
+        // meanwhile, including the first folder when no editor is active.
+        const resource = this.pickerResource(vscode.window.activeTextEditor?.document.uri);
         // Passing a promise keeps the picker responsive while local agents are checked.
-        const selected = await vscode.window.showQuickPick(this.sessionChoices(), {
+        const selected = await vscode.window.showQuickPick(this.sessionChoices(resource), {
             title: 'Connect to a persistent R session',
             placeHolder: 'Select a running session or create a new one',
             matchOnDescription: true,
             matchOnDetail: true,
         });
-        if (selected?.manifest) {
+        if (selected?.configureArf) {
+            await this.configureArf();
+        } else if (selected?.manifest) {
             await this.open(selected.manifest);
         } else if (selected?.arf) {
-            await this.create(selected.arf);
+            await this.create(selected.arf, resource);
         } else if (selected?.create) {
-            await this.create();
+            await this.create(undefined, resource);
         }
     }
 
@@ -1525,6 +1671,10 @@ export class InteractiveManager
             if (this.closed) {
                 throw new Error('Interactive manager was closed during connection');
             }
+            const history = await this.readHistory(manifest);
+            if (this.closed || notebook.isClosed) {
+                throw new Error('Interactive window closed while reading its history');
+            }
             const target = this.registerTarget(client);
             session.bindSessionDocument(
                 vscode.Uri.from({ scheme: 'vscode-notebook-cell', path: notebook.uri.path }),
@@ -1534,7 +1684,7 @@ export class InteractiveManager
                 client,
                 target,
                 model: new Transcript(manifest.generation),
-                history: this.readHistory(manifest),
+                history,
                 notebook,
                 controller,
                 controllers: [native, fallback],
@@ -1617,6 +1767,14 @@ export class InteractiveManager
                     item.dispose();
                 });
             }
+            const failure = readSessionManifest(
+                path.join(this.root, manifest.id),
+                manifest.id,
+                manifest.generation,
+            )?.startupError;
+            if (failure) {
+                throw new Error(failure, { cause: error });
+            }
             throw error;
         }
     }
@@ -1685,23 +1843,29 @@ export class InteractiveManager
         });
     }
 
-    private readHistory(manifest: SessionManifest): Transcript[] {
+    private async readHistory(manifest: SessionManifest): Promise<Transcript[]> {
         const storage = path.join(this.root, manifest.id);
         const file = path.join(storage, 'config.json');
         if (!fs.existsSync(file)) {
             return [];
         }
-        const config = JSON.parse(fs.readFileSync(file, 'utf8')) as AgentConfig;
-        return (config.previousGenerations ?? [])
-            .filter((generation) => generation !== manifest.generation)
-            .map((generation) => {
-                const model = new Transcript(generation);
-                model.restore({
-                    manifest: { ...manifest, generation },
-                    ...readPreviousJournal(storage, generation, config.historyLimit),
-                });
-                return model;
-            });
+        const config = JSON.parse(await fs.promises.readFile(file, 'utf8')) as AgentConfig;
+        return Promise.all(
+            (config.previousGenerations ?? [])
+                .filter((generation) => generation !== manifest.generation)
+                .map(async (generation) => {
+                    const model = new Transcript(generation);
+                    model.restore({
+                        manifest: { ...manifest, generation },
+                        ...(await readPreviousJournalAsync(
+                            storage,
+                            generation,
+                            config.historyLimit,
+                        )),
+                    });
+                    return model;
+                }),
+        );
     }
 
     private transcriptCells(view: InteractiveView): TranscriptCell[] {
@@ -1733,6 +1897,8 @@ export class InteractiveManager
             task.end(undefined);
         }
         view.executions.clear();
+        view.outputState?.reset();
+        view.cellIndex?.invalidate();
         for (const cell of view.notebook.getCells()) {
             session.unbindSessionDocument(cell.document.uri);
         }
@@ -1868,7 +2034,15 @@ export class InteractiveManager
     }
 
     private cell(view: InteractiveView, id: string): vscode.NotebookCell | undefined {
-        return view.notebook.getCells().find((cell) => cell.metadata.rExecutionId === id);
+        view.cellIndex ??= new ExecutionCellIndex();
+        return view.cellIndex.get(id, () => view.notebook.getCells());
+    }
+
+    private transcriptCell(view: InteractiveView, id: string): TranscriptCell | undefined {
+        return (
+            view.model.cells.get(id) ??
+            view.history.map((model) => model.cells.get(id)).find((cell) => cell !== undefined)
+        );
     }
 
     private async submit(
@@ -1928,10 +2102,7 @@ export class InteractiveManager
             }
             // Re-running creates a new execution identity, even if the same cell is selected.
             const previousId = cell.metadata.rExecutionId as string | undefined;
-            if (
-                previousId &&
-                this.transcriptCells(view).some((cell) => cell.record.id === previousId)
-            ) {
+            if (previousId && this.transcriptCell(view, previousId)) {
                 await this.submit(view, code, cell.metadata.rSource as SourceLocation | undefined);
                 continue;
             }
@@ -2022,6 +2193,8 @@ export class InteractiveManager
                 view.target,
                 event.data as unknown as session.WorkspaceData,
             );
+        } else if (event.type === 'workspaceInvalidated') {
+            session.invalidateWorkspaceChildren(view.target);
         } else if (event.type === 'input' && view.client.control) {
             void this.prompt(view, event.data);
         } else if (event.type === 'clientRequest' && view.client.control) {
@@ -2173,6 +2346,7 @@ export class InteractiveManager
         view: InteractiveView,
         cell: TranscriptCell,
         portable = false,
+        streamSnapshots?: ReadonlyMap<StreamText, StreamSnapshot>,
     ): Promise<vscode.NotebookCellOutput[]> {
         const outputs: vscode.NotebookCellOutput[] = [];
         const plots: { output: vscode.NotebookCellOutput; data: Record<string, unknown> }[] = [];
@@ -2183,8 +2357,9 @@ export class InteractiveManager
             view.client.connected,
             !['exited', 'stopping'].includes(view.client.manifest.status),
         ]);
-        for (const output of cell.outputs) {
+        for (const [index, output] of cell.outputs.entries()) {
             const data = output.data;
+            const stream = output.stream && streamSnapshots?.get(output.stream);
             const cachedPlot = !portable && this.renderedPlots.get(data);
             if (cachedPlot && cachedPlot.context === plotContext) {
                 plots.push(cachedPlot);
@@ -2195,8 +2370,8 @@ export class InteractiveManager
             if (output.type === 'stream') {
                 items = [
                     data.channel === 'stderr'
-                        ? vscode.NotebookCellOutputItem.stderr(String(data.text))
-                        : vscode.NotebookCellOutputItem.stdout(String(data.text)),
+                        ? vscode.NotebookCellOutputItem.stderr(stream ? '' : String(data.text))
+                        : vscode.NotebookCellOutputItem.stdout(stream ? '' : String(data.text)),
                 ];
             } else if (output.type === 'condition') {
                 if (data.kind === 'error') {
@@ -2318,7 +2493,16 @@ export class InteractiveManager
                     continue;
                 }
             }
-            outputs.push(new vscode.NotebookCellOutput(items, { rDisplayId: data.displayId }));
+            const notebookOutput = new vscode.NotebookCellOutput(items, {
+                rDisplayId: data.displayId,
+                ...(output.type === 'stream'
+                    ? { rStreamId: `${cell.generation}:${cell.record.id}:${index}` }
+                    : {}),
+            });
+            if (stream) {
+                prepareNotebookStream(notebookOutput, stream);
+            }
+            outputs.push(notebookOutput);
         }
         if (plots.length > 1) {
             const first = plots[0];
@@ -2398,7 +2582,7 @@ export class InteractiveManager
         if (view.disposed || view.notebook.isClosed) {
             return;
         }
-        const data = this.transcriptCells(view).find((cell) => cell.record.id === id);
+        const data = this.transcriptCell(view, id);
         if (!data || !this.cell(view, id)) {
             return;
         }
@@ -2412,14 +2596,29 @@ export class InteractiveManager
         }
         // Rendering may await asset reads while the transcript receives newer
         // events. Snapshot mutable streams and defer obsolete output writes.
+        const streamSnapshots = new Map(
+            data.outputs.flatMap((output) =>
+                output.stream ? [[output.stream, output.stream.snapshot()] as const] : [],
+            ),
+        );
         const snapshot = {
             ...data,
-            outputs: data.outputs.map((output) => ({
-                ...output,
-                data: output.type === 'stream' ? { ...output.data } : output.data,
-            })),
+            outputs: data.outputs.map((output) => {
+                const stream = output.stream && streamSnapshots.get(output.stream);
+                return {
+                    ...output,
+                    data: stream
+                        ? {
+                              channel: output.data.channel,
+                              get text() {
+                                  return stream.text();
+                              },
+                          }
+                        : output.data,
+                };
+            }),
         };
-        const outputs = await this.outputs(view, snapshot);
+        const outputs = await this.outputs(view, snapshot, false, streamSnapshots);
         // Asset reads can outlive detach or reconnection. Re-read the live handle.
         if (view.disposed || view.notebook.isClosed || view.outputQueue.has(id)) {
             return;
@@ -2429,6 +2628,7 @@ export class InteractiveManager
             return;
         }
         const execution = view.executions.get(id);
+        view.outputState ??= new NotebookOutputState();
         if (execution) {
             // A dispatch failure may have diagnostics but no R start event.
             if (!execution.started) {
@@ -2436,7 +2636,13 @@ export class InteractiveManager
                 execution.task.start(execution.startTime);
                 execution.started = true;
             }
-            await updateNotebookOutputs(execution.task, cell.outputs, outputs);
+            await updateNotebookOutputs(
+                execution.task,
+                cell.outputs,
+                outputs,
+                view.outputState,
+                () => cell.outputs,
+            );
         } else {
             // Updating a late plot must preserve the cell URI, edited code, selection, and diagnostics.
             const summary = cell.executionSummary;
@@ -2444,7 +2650,13 @@ export class InteractiveManager
             update.executionOrder = summary?.executionOrder;
             update.start(summary?.timing?.startTime);
             try {
-                await updateNotebookOutputs(update, cell.outputs, outputs);
+                await updateNotebookOutputs(
+                    update,
+                    cell.outputs,
+                    outputs,
+                    view.outputState,
+                    () => cell.outputs,
+                );
             } finally {
                 update.end(summary?.success, summary?.timing?.endTime);
             }
@@ -2920,6 +3132,10 @@ export class InteractiveManager
                     }
                     if (latest) {
                         view.client.manifest = latest;
+                        if (latest.startupError) {
+                            this.report(new Error(latest.startupError));
+                            return;
+                        }
                     }
                     await view.client.connect();
                     if (view.client.manifest.assetBase) {
@@ -2954,13 +3170,17 @@ export class InteractiveManager
     }
 
     private async stop(view: InteractiveView): Promise<void> {
+        const unavailable = stopUnavailable(view.client.manifest);
+        if (unavailable) {
+            throw new Error(unavailable);
+        }
         const answer = await vscode.window.showWarningMessage(
             `Stop R session “${view.client.manifest.label}”? Its in-memory objects will be lost.`,
             { modal: true },
             'Stop Session',
         );
         if (answer === 'Stop Session') {
-            await view.client.request('stop');
+            await view.client.request('stop', {}, STOP_REQUEST_TIMEOUT_MS);
         }
     }
 
@@ -3027,7 +3247,9 @@ export class InteractiveManager
                     manifest.ownership === 'adopted' ||
                     (!manifest.ownership && manifest.provider === 'arf-existing'),
             )
-                ? ['Stopping an attached arf session also ends its R process.']
+                ? [
+                      'An attached arf session is asked to end its R process. One that runs in a terminal refuses; end R in that terminal instead.',
+                  ]
                 : []),
             'Sessions controlled by another VS Code window will be skipped. Take Control of those sessions before retrying.',
         ].join('\n\n');
@@ -3271,7 +3493,7 @@ export class InteractiveManager
             announced = true;
             await this.queueNotice(view, 'restarting');
             if (view.client.connected) {
-                await view.client.request('stop');
+                await view.client.request('stop', {}, STOP_REQUEST_TIMEOUT_MS);
                 // Wait for the old runtime to publish its final state before its successor.
                 for (let i = 0; i < 100; i++) {
                     const state = await view.client.request<{ status: string }>('heartbeat');

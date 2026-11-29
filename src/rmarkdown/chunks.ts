@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { config } from '../util';
-import { runChunksInTerm } from '../rTerminal';
+import { runChunksInTerm, runSource } from '../rTerminal';
 
 export function isRDocument(document: vscode.TextDocument) {
     return document.languageId === 'r';
@@ -18,12 +18,17 @@ function isChunkStartLine(text: string, isRDoc: boolean) {
     }
 }
 
-function isChunkEndLine(text: string, isRDoc: boolean) {
+function fenceLength(text: string) {
+    return text.match(/^\s*(`{3,})/)?.[1].length ?? 0;
+}
+
+function isChunkEndLine(text: string, isRDoc: boolean, minBackticks = 3) {
     if (isRDoc) {
         const isSectionHeader = text.match(/^#+\s*.*[-#+=*]{4,}/g);
         return isRChunkLine(text) || isSectionHeader;
     } else {
-        return !!text.match(/^\s*```+\s*$/g);
+        const match = text.match(/^\s*(`{3,})\s*$/);
+        return !!match && match[1].length >= minBackticks;
     }
 }
 
@@ -80,14 +85,24 @@ export interface RMarkdownChunk {
     codeRange: vscode.Range;
 }
 
+const chunkCache = new WeakMap<
+    vscode.TextDocument,
+    { version: number; languageId: string; chunks: RMarkdownChunk[] }
+>();
+
 // Scan document and return chunk info (e.g. ID, chunk range) from all chunks
 export function getChunks(document: vscode.TextDocument): RMarkdownChunk[] {
+    const cached = chunkCache.get(document);
+    if (cached?.version === document.version && cached.languageId === document.languageId) {
+        return cached.chunks;
+    }
     const lines = document.getText().split(/\r?\n/);
     const chunks: RMarkdownChunk[] = [];
 
     let line = 0;
     let chunkId = 0; // One-based index
     let chunkStartLine: number | undefined = undefined;
+    let chunkFenceLength = 0;
     let chunkLanguage: string | undefined = undefined;
     let chunkOptions: string | undefined = undefined;
     let chunkEval: boolean | undefined = undefined;
@@ -121,12 +136,13 @@ export function getChunks(document: vscode.TextDocument): RMarkdownChunk[] {
             if (isChunkStartLine(lines[line], isRDoc)) {
                 chunkId++;
                 chunkStartLine = line;
+                chunkFenceLength = isRDoc ? 0 : fenceLength(lines[line]);
                 chunkLanguage = getChunkLanguage(lines[line], isRDoc);
                 chunkOptions = getChunkOptions(lines[line], isRDoc);
                 chunkEval = getChunkEval(chunkOptions);
             }
         } else {
-            if (isChunkEndLine(lines[line], isRDoc)) {
+            if (isChunkEndLine(lines[line], isRDoc, chunkFenceLength)) {
                 finishChunk(isRDoc ? line - 1 : line, line - 1);
                 // An R marker ends the previous chunk and starts the next one,
                 // including when the marker is the document's final line.
@@ -140,6 +156,11 @@ export function getChunks(document: vscode.TextDocument): RMarkdownChunk[] {
     if (isRDoc && chunkStartLine !== undefined) {
         finishChunk(lines.length - 1, lines.length - 1);
     }
+    chunkCache.set(document, {
+        version: document.version,
+        languageId: document.languageId,
+        chunks,
+    });
     return chunks;
 }
 
@@ -147,11 +168,6 @@ export function getCurrentChunk(
     chunks: RMarkdownChunk[],
     line: number,
 ): RMarkdownChunk | undefined {
-    const textEditor = vscode.window.activeTextEditor;
-    if (!textEditor) {
-        return;
-    }
-
     // Case: If `chunks` is empty, return undefined
     if (chunks.length === 0) {
         return undefined;
@@ -232,6 +248,18 @@ export async function runCurrentChunk(
     if (currentChunk) {
         await runChunksInTerm([currentChunk.codeRange]);
     }
+}
+
+export function runSourceWithEcho(options?: { runChunkAtCursor?: boolean }): Promise<void> {
+    const editor = vscode.window.activeTextEditor;
+    if (options?.runChunkAtCursor === true && editor && isRDocument(editor.document)) {
+        const line = editor.selection.active.line;
+        const chunk = getCurrentChunk(getChunks(editor.document), line);
+        if (chunk && isWithinChunk(chunk, line)) {
+            return runChunksInTerm([chunk.codeRange]);
+        }
+    }
+    return runSource(true);
 }
 
 export async function runCurrentChunkAndMove(
@@ -427,11 +455,7 @@ export function getCodeLenses(
 
     // Iterate through all code chunks for getting chunk information for both CodeLens and chunk background color (set by `editor.setDecorations`)
     let codeLenses: vscode.CodeLens[] = [];
-    for (let i = 1; i <= chunks.length; i++) {
-        const chunk = chunks.find((e) => e.id === i);
-        if (!chunk) {
-            continue;
-        }
+    for (const chunk of chunks) {
         const chunkRange = chunk.chunkRange;
         const line = chunk.startLine;
 

@@ -2,7 +2,6 @@
 
 import * as os from 'os';
 import { basename, dirname } from 'path';
-import * as net from 'net';
 import { URL } from 'url';
 import * as fs from 'fs';
 import {
@@ -38,6 +37,9 @@ import { CommonOptions } from 'child_process';
 import { boundSessionForDocument, onDidBindSessionDocument, Session } from './session';
 import { SessionSignatureHelpProvider } from './signatureHelp';
 import { completionMiddleware } from './completionMiddleware';
+import { connectTcpLanguageServer } from './languageServerTransport';
+import { CancellableLanguageClient } from './languageServerClient';
+import { withRpcCancellation } from './nativeRpc';
 
 export class LanguageService implements Disposable {
     private readonly clients: Map<string, LanguageClient> = new Map();
@@ -47,20 +49,38 @@ export class LanguageService implements Disposable {
     private readonly sessionSignatures = new SessionSignatureHelpProvider();
     private readonly clientUpdates = new Map<string, Promise<void>>();
     private readonly listeners: Disposable[] = [];
+    private readonly startup: Promise<void>;
+    private readonly startupCancellation = new AbortController();
+    private readonly startingClients = new Set<CancellableLanguageClient>();
+    private readonly stoppingClients = new Set<Promise<void>>();
     private disposed = false;
 
     constructor() {
         this.outputChannel = window.createOutputChannel('R Language Server', { log: true });
         this.config = workspace.getConfiguration('r');
-        void this.startLanguageService();
+        this.startup = this.startLanguageService().catch((error: unknown) => {
+            this.outputChannel.appendLine(`Failed to start language server: ${String(error)}`);
+        });
     }
 
     dispose(): Thenable<void> {
         this.disposed = true;
+        this.startupCancellation.abort();
+        this.startingClients.forEach((client) => client.cancelStartup());
         this.listeners.forEach((listener) => {
             listener.dispose();
         });
         return this.stopLanguageService();
+    }
+
+    /** Stops a client removed from the service; disposal still waits for it. */
+    private stopClient(client: LanguageClient): Promise<void> {
+        const stopping = client.stop().catch((error: unknown) => {
+            this.outputChannel.appendLine(`Failed to stop language server: ${String(error)}`);
+        });
+        this.stoppingClients.add(stopping);
+        void stopping.finally(() => this.stoppingClients.delete(stopping));
+        return stopping;
     }
 
     private spawnServer(
@@ -80,6 +100,9 @@ export class LanguageService implements Disposable {
                 `R Language Server (${pid}) exited ` +
                     (signal ? `from signal ${signal}` : `with exit code ${code || 'null'}`),
             );
+            if (this.disposed) {
+                return;
+            }
             if (code !== 0) {
                 if (code === 10) {
                     // languageserver is not installed.
@@ -94,8 +117,12 @@ export class LanguageService implements Disposable {
                     client.outputChannel.show();
                 }
             }
-            if (client.needsStop()) {
-                void client.stop();
+            if (client.isRunning()) {
+                void client.stop().catch((error: unknown) => {
+                    client.outputChannel.appendLine(
+                        `Failed to stop language server: ${String(error)}`,
+                    );
+                });
             }
         });
         return childProcess;
@@ -109,7 +136,7 @@ export class LanguageService implements Disposable {
         resource?: Uri,
         target?: Session,
     ): Promise<LanguageClient> {
-        let client: LanguageClient;
+        let client: CancellableLanguageClient;
         const virtualOnly = selector.every(
             (filter) =>
                 'scheme' in filter &&
@@ -134,7 +161,16 @@ export class LanguageService implements Disposable {
         const resourceConfig = config(resource);
         const debug = this.config.get<boolean>('lsp.debug');
         const useRenvLibPath = this.config.get<boolean>('useRenvLibPath') ?? false;
-        const rPath = target?.rPath || (await getRpath(false, resource)) || ''; // TODO: Abort gracefully
+        const rPath =
+            target?.rPath ||
+            (await withRpcCancellation(
+                () => getRpath(false, resource),
+                this.startupCancellation.signal,
+            )) ||
+            ''; // TODO: Abort gracefully
+        if (this.disposed) {
+            throw new Error('The R language service is shutting down.');
+        }
         if (debug) {
             console.log(`R path: ${rPath}`);
         }
@@ -174,29 +210,16 @@ export class LanguageService implements Disposable {
             rScriptPath,
         );
 
-        const tcpServerOptions = () =>
-            new Promise<DisposableProcess | StreamInfo>((resolve, reject) => {
-                // Use a TCP socket because of problems with blocking STDIO
-                const server = net.createServer((socket) => {
-                    // 'connection' listener
-                    console.log('R process connected');
-                    socket.on('end', () => {
-                        console.log('R process disconnected');
-                    });
-                    socket.on('error', (e: Error) => {
-                        console.log(`R process error: ${e.message}`);
-                        reject(e);
-                    });
-                    server.close();
-                    resolve({ reader: socket, writer: socket });
-                });
-                // Listen on random port
-                server.listen(0, '127.0.0.1', () => {
-                    const port = (server.address() as net.AddressInfo).port;
-                    env.VSCR_LSP_PORT = String(port);
-                    return this.spawnServer(client, rPath, args, options);
-                });
-            });
+        const tcpServerOptions = async (): Promise<StreamInfo> => {
+            const transport = await connectTcpLanguageServer((port) => {
+                env.VSCR_LSP_PORT = String(port);
+                return client.ownProcess(this.spawnServer(client, rPath, args, options));
+            }, client.startupSignal);
+            client.ownSocket(transport.reader);
+            return transport;
+        };
+
+        const fileWatcher = workspace.createFileSystemWatcher('**/*.{R,r}');
 
         // Options to control the language client
         const clientOptions: LanguageClientOptions = {
@@ -229,7 +252,7 @@ export class LanguageService implements Disposable {
             synchronize: {
                 // Synchronize the setting section 'r' to the server
                 configurationSection: 'r.lsp',
-                fileEvents: workspace.createFileSystemWatcher('**/*.{R,r}'),
+                fileEvents: fileWatcher,
             },
             middleware: {
                 ...completionMiddleware,
@@ -299,19 +322,39 @@ export class LanguageService implements Disposable {
 
         // Create the language client and start the client.
         if (use_stdio && process.platform !== 'win32') {
-            client = new LanguageClient(
+            client = new CancellableLanguageClient(
                 'r',
                 'R Language Server',
                 { command: rPath, args: args, options: options },
                 clientOptions,
+                this.startupCancellation.signal,
             );
         } else {
-            client = new LanguageClient('r', 'R Language Server', tcpServerOptions, clientOptions);
+            client = new CancellableLanguageClient(
+                'r',
+                'R Language Server',
+                tcpServerOptions,
+                clientOptions,
+                this.startupCancellation.signal,
+            );
         }
 
-        extensionContext.subscriptions.push(client);
-        await client.start();
-        return client;
+        extensionContext.subscriptions.push(client, fileWatcher);
+        this.startingClients.add(client);
+        try {
+            await client.start();
+            if (this.disposed) {
+                await client.stop();
+                throw new Error('The R language service is shutting down.');
+            }
+            return client;
+        } catch (error) {
+            client.cancelStartup();
+            fileWatcher.dispose();
+            throw error;
+        } finally {
+            this.startingClients.delete(client);
+        }
     }
 
     private checkClient(name: string): boolean {
@@ -364,7 +407,8 @@ export class LanguageService implements Disposable {
             );
 
             if (document.uri.scheme === 'vscode-interactive-input') {
-                const key = document.uri.toString();
+                // The same key as the queue and close use, which skip encoding.
+                const key = this.getKey(document.uri);
                 if (!this.checkClient(key)) {
                     const selector = [
                         {
@@ -479,36 +523,60 @@ export class LanguageService implements Disposable {
             }
         };
 
+        // Starting, restarting, and stopping a key's server run in order, so a
+        // document closed while its server starts stops that server once it is
+        // registered.
+        const enqueue = (key: string, task: () => void | Promise<void>): void => {
+            const update = (this.clientUpdates.get(key) ?? Promise.resolve())
+                .then(task)
+                // A failed task must not stop the tasks queued after it.
+                .catch((error: unknown) => {
+                    this.outputChannel.appendLine(
+                        `Failed to update language server: ${String(error)}`,
+                    );
+                });
+            this.clientUpdates.set(key, update);
+            void update.then(() => {
+                if (this.clientUpdates.get(key) === update) {
+                    this.clientUpdates.delete(key);
+                }
+            });
+        };
+
         const didCloseTextDocument = (document: TextDocument): void => {
-            if (document.uri.scheme === 'untitled') {
-                const result = workspace.textDocuments.find((doc) => doc.uri.scheme === 'untitled');
-                if (result) {
-                    // Stop the language server when all untitled documents are closed.
-                    return;
-                }
-            }
-
-            if (document.uri.scheme === 'vscode-notebook-cell') {
-                const result = workspace.textDocuments.find(
-                    (doc) =>
-                        doc.uri.scheme === document.uri.scheme &&
-                        doc.uri.fsPath === document.uri.fsPath,
-                );
-                if (result) {
-                    // Stop the language server when all cell documents are closed (notebook closed).
-                    return;
-                }
-            }
-
-            // Stop the language server when single file outside workspace is closed, or the above cases.
             const key = this.getKey(document.uri);
-            clientTargets.delete(key);
-            const client = this.clients.get(key);
-            if (client) {
+            enqueue(key, () => {
+                const client = this.clients.get(key);
+                if (!client) {
+                    // Most closes, such as of a file in a workspace folder,
+                    // have no server of their own.
+                    clientTargets.delete(key);
+                    return;
+                }
+                // Keep the server while another document uses it: a cell of the
+                // same notebook, another untitled document, or the same input
+                // or file opened again since it was closed, unless it reopened
+                // in a language without a server, such as after a change of
+                // language mode.
+                const inUse = workspace.textDocuments.some(
+                    (doc) =>
+                        this.getKey(doc.uri) === key &&
+                        (doc.uri.scheme === 'vscode-notebook-cell' ||
+                            doc.uri.scheme === 'untitled' ||
+                            doc.languageId === 'r' ||
+                            doc.languageId === 'rmd'),
+                );
+                if (inUse) {
+                    return;
+                }
+                // Otherwise stop it: the last cell of a notebook, the last
+                // untitled document, an input, or a file outside the workspace
+                // was closed. A workspace folder's server has another key.
+                clientTargets.delete(key);
                 this.clients.delete(key);
                 this.initSet.delete(key);
-                void client.stop();
-            }
+                void this.stopClient(client);
+            });
         };
 
         const updateDocument = (document: TextDocument, restart = false): void => {
@@ -516,8 +584,8 @@ export class LanguageService implements Disposable {
             // A native input may already be R when interactive.open returns,
             // before its owner is bound. Serialize startup and rebinding so its
             // server uses the owner's R, library paths, and working directory.
-            const update = (this.clientUpdates.get(key) ?? Promise.resolve())
-                .then(async () => {
+            enqueue(key, async () => {
+                try {
                     if (this.disposed || document.isClosed) {
                         return;
                     }
@@ -528,23 +596,19 @@ export class LanguageService implements Disposable {
                         const client = this.clients.get(key);
                         this.clients.delete(key);
                         this.initSet.delete(key);
-                        await client?.stop();
+                        if (client) {
+                            await this.stopClient(client);
+                        }
                     }
                     await didOpenTextDocument(document);
                     if (this.clients.has(key)) {
                         clientTargets.set(key, target);
                     }
-                })
-                .catch((error: unknown) => {
+                } catch (error) {
                     this.initSet.delete(key);
                     this.outputChannel.appendLine(
                         `Failed to start language server: ${String(error)}`,
                     );
-                });
-            this.clientUpdates.set(key, update);
-            void update.then(() => {
-                if (this.clientUpdates.get(key) === update) {
-                    this.clientUpdates.delete(key);
                 }
             });
         };
@@ -574,7 +638,7 @@ export class LanguageService implements Disposable {
                     if (client) {
                         this.clients.delete(key);
                         this.initSet.delete(key);
-                        void client.stop();
+                        void this.stopClient(client);
                     }
                 }
             }),
@@ -608,14 +672,19 @@ export class LanguageService implements Disposable {
                 this.outputChannel,
                 workspaceFolder?.uri,
             );
+            if (this.disposed) {
+                await client.stop();
+                return;
+            }
             this.clients.set('global', client);
             this.startMultiLanguageService(true);
         }
     }
 
     private async stopLanguageService(): Promise<void> {
+        await this.startup;
         await Promise.all(this.clientUpdates.values());
-        const promises: Thenable<void>[] = [];
+        const promises: Thenable<void>[] = [...this.stoppingClients];
         for (const client of this.clients.values()) {
             promises.push(client.stop());
         }

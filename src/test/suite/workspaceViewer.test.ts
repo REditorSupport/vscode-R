@@ -128,6 +128,36 @@ suite('Workspace Viewer', () => {
         sinon.assert.calledOnce(secondRequest);
     });
 
+    test('a same-owner invalidation during a child request discards the reply and asks the tree to refetch', async () => {
+        session.updateSessionWorkspace(first, data('mutable'));
+        const replies: ((value: unknown) => void)[] = [];
+        first.requester = () =>
+            new Promise((resolve) => {
+                replies.push(resolve);
+            });
+        const child = (value: number) => ({
+            children: [
+                { str: `int ${value}`, class: 'integer', type: 'integer', has_children: false },
+            ],
+        });
+        const node = (await envNodes())[0];
+        const changed = sandbox.spy();
+        const listener = provider.onDidChangeTreeData(changed);
+        try {
+            const pending = provider.getChildren(node);
+            session.invalidateWorkspaceChildren(first);
+            sinon.assert.calledOnce(changed);
+            replies[0](child(1));
+            assert.deepStrictEqual(await pending, []);
+            const refetched = provider.getChildren(node);
+            replies[1](child(2));
+            assert.strictEqual((await refetched)[0].description, 'int 2');
+            assert.strictEqual(replies.length, 2);
+        } finally {
+            listener.dispose();
+        }
+    });
+
     test('background workspace replies update their owner without selecting it', async () => {
         let reply!: (value: unknown) => void;
         first.requester = () =>
@@ -148,6 +178,34 @@ suite('Workspace Viewer', () => {
             (await envNodes()).map((node) => node.label),
             ['first_late'],
         );
+    });
+
+    test('unchanged metadata refresh reloads child values without replacing the workspace', async () => {
+        session.updateSessionWorkspace(first, { ...data('mutable'), revision: 1 });
+        const metadata = first.workspaceData;
+        let value = 1;
+        let childQueries = 0;
+        first.requester = (request) => {
+            if (request.method === 'workspace') {
+                return Promise.resolve({ revision: 1, unchanged: true });
+            }
+            childQueries++;
+            return Promise.resolve({
+                children: [
+                    { str: `int ${value}`, class: 'integer', type: 'integer', has_children: false },
+                ],
+            });
+        };
+        const node = (await envNodes())[0];
+        assert.strictEqual((await provider.getChildren(node))[0].description, 'int 1');
+        value = 2;
+        session.invalidateWorkspaceChildren(second);
+        assert.strictEqual((await provider.getChildren(node))[0].description, 'int 1');
+        assert.strictEqual(childQueries, 1);
+        await session.updateWorkspace();
+        assert.strictEqual(first.workspaceData, metadata);
+        assert.strictEqual((await provider.getChildren(node))[0].description, 'int 2');
+        assert.strictEqual(childQueries, 2);
     });
 
     test('readiness updates reenable workspace actions without another focus event', async () => {

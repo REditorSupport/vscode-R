@@ -3,21 +3,28 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as net from 'net';
+import { createServer } from 'http';
 import * as vscode from 'vscode';
 import * as sinon from 'sinon';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { createRequire } from 'module';
 import { randomUUID } from 'crypto';
+import { TestResources } from '../common/testResources';
+import { FailureDiagnostics } from '../common/failureDiagnostics';
+import { startProcessMonitor } from '../common/processMonitor';
+import { StallSampler } from '../common/stallSampler';
 import { SessionAgent } from '../../interactive/agentMain';
 import { AgentClient } from '../../interactive/client';
 import { InteractiveSerializer, DISPLAY_MIME } from '../../interactive/notebook';
 import { AgentConfig, SessionManifest } from '../../interactive/protocol';
 import type { SessionEvent } from '../../interactive/protocol';
 import type { Transcript, TranscriptCell } from '../../interactive/transcript';
+import type { NotebookOutputState } from '../../interactive/notebookOutput';
 import { AssetStorageStats, exportedAssetName, readAsset } from '../../interactive/assets';
 import { resolveExecutable } from '../../interactive/executable';
 import { shellQuote } from '../../interactive/launcher';
+import { listenLocal, localEndpoint } from '../../interactive/transport';
 import type { InteractiveManager } from '../../interactive/manager';
 import type { GlobalEnvItem, WorkspaceDataProvider } from '../../workspaceViewer';
 import type { WorkspaceData } from '../../session';
@@ -27,16 +34,39 @@ import {
     StreamMessageReader,
     StreamMessageWriter,
     createMessageConnection,
+    DocumentOnTypeFormattingRequest,
+    ErrorCodes,
+    ResponseError,
 } from 'vscode-languageclient/node';
 
 function treeTooltip(item: vscode.TreeItem): string {
     return typeof item.tooltip === 'string' ? item.tooltip : (item.tooltip?.value ?? '');
 }
 
-(process.platform === 'win32' ? suite.skip : suite)('Interactive VS Code integration', function () {
+function documentEol(document: vscode.TextDocument): string {
+    return document.eol === vscode.EndOfLine.CRLF ? '\r\n' : '\n';
+}
+
+suite('Interactive VS Code integration', function () {
     this.timeout(60000);
+    // The Windows extension host can start in the VS Code installation directory.
+    const extensionRoot = path.resolve(__dirname, '../../..');
     let root: string;
     const sourceDirectories: string[] = [];
+    const resources = new TestResources([
+        'environment',
+        'detach',
+        'settings',
+        'connections',
+        'agents',
+        'updates',
+        'clients',
+        'tabs',
+        'final-updates',
+        'final-clients',
+        'settle',
+        'directories',
+    ] as const);
     let previousRProfile: string | undefined;
     let previousTmpdir: string | undefined;
     let previousStorage: string | undefined;
@@ -44,18 +74,56 @@ function treeTooltip(item: vscode.TreeItem): string {
     let agents: SessionAgent[];
     let manifests: SessionManifest[];
     let controller: vscode.NotebookController;
-    let originalTabs: Set<vscode.Tab>;
+    let originalTabs: TabSnapshot;
     let originalLanguageClients: Set<LanguageClient>;
     suiteSetup(async () => {
-        originalTabs = new Set(vscode.window.tabGroups.all.flatMap((group) => group.tabs));
+        originalTabs = snapshotTabs();
+        // Close the suite's tabs in one call rather than with concurrent tab-group edits.
+        resources.add('tabs', 'suite tabs', () =>
+            vscode.window.tabGroups.close(tabsOpenedSince(originalTabs), true),
+        );
+        resources.add('agents', 'suite agents', () => {
+            agents?.forEach((agent, index) =>
+                resources.add('agents', `agent ${index}`, () => agent.close()),
+            );
+        });
+        resources.add(
+            'settle',
+            'existing post-shutdown grace',
+            () => new Promise((resolve) => setTimeout(resolve, 200)),
+        );
+        resources.add('directories', 'source directories', () => {
+            for (const directory of sourceDirectories) {
+                resources.add('directories', directory, () =>
+                    fs.rmSync(directory, { recursive: true, force: true }),
+                );
+            }
+        });
         // Match R's cwd and temporary root on macOS as well as Linux. Symlinked
         // /var or /tmp paths otherwise hide languageserver's temp-file filter.
         previousTmpdir = process.env.TMPDIR;
+        resources.add('environment', 'TMPDIR', () => {
+            if (previousTmpdir === undefined) {
+                delete process.env.TMPDIR;
+            } else {
+                process.env.TMPDIR = previousTmpdir;
+            }
+        });
         process.env.TMPDIR = fs.realpathSync(os.tmpdir());
         root = fs.mkdtempSync(path.join(os.tmpdir(), 'r-interactive-editor-'));
+        resources.add('directories', root, () => fs.rmSync(root, { recursive: true, force: true }));
         previousStorage = vscode.workspace
             .getConfiguration('r')
             .inspect<string>('interactive.storagePath')?.globalValue;
+        resources.add('settings', 'interactive.storagePath', () =>
+            vscode.workspace
+                .getConfiguration('r')
+                .update(
+                    'interactive.storagePath',
+                    previousStorage,
+                    vscode.ConfigurationTarget.Global,
+                ),
+        );
         await vscode.workspace
             .getConfiguration('r')
             .update('interactive.storagePath', root, vscode.ConfigurationTarget.Global);
@@ -65,9 +133,16 @@ function treeTooltip(item: vscode.TreeItem): string {
             'options(languageserver.lint_cache = TRUE)\n',
         );
         previousRProfile = process.env.R_PROFILE_USER;
+        resources.add('environment', 'R_PROFILE_USER', () => {
+            if (previousRProfile === undefined) {
+                delete process.env.R_PROFILE_USER;
+            } else {
+                process.env.R_PROFILE_USER = previousRProfile;
+            }
+        });
         process.env.R_PROFILE_USER = path.join(root, '.Rprofile');
         fs.mkdirSync(path.join(root, 'library'));
-        fs.cpSync(path.join(process.cwd(), 'sess'), path.join(root, 'sess'), { recursive: true });
+        fs.cpSync(path.join(extensionRoot, 'sess'), path.join(root, 'sess'), { recursive: true });
         await promisify(execFile)('R', [
             'CMD',
             'INSTALL',
@@ -76,6 +151,45 @@ function treeTooltip(item: vscode.TreeItem): string {
             path.join(root, 'sess'),
         ]);
         await vscode.extensions.getExtension('REditorSupport.r')?.activate();
+        resources.add('detach', 'Interactive views', () =>
+            vscode.commands.executeCommand('r.interactive.detach'),
+        );
+        const service = languageService();
+        originalLanguageClients = new Set(service.clients.values());
+        const clients = new Map<LanguageClient, string>();
+        const waitForUpdates = (phase: 'updates' | 'final-updates') => {
+            for (const [key, pending] of service.clientUpdates) {
+                resources.add(phase, `client update ${key}`, () => pending);
+            }
+            [...service.stoppingClients].forEach((pending, index) =>
+                resources.add(phase, `stopping client ${index}`, () => pending),
+            );
+            [...deferredStops].forEach((pending, index) =>
+                resources.add(phase, `deferred client stop ${index}`, () => pending),
+            );
+        };
+        const stopClients = (phase: 'clients' | 'final-clients', remove: boolean) => {
+            for (const [key, client] of service.clients) {
+                if (!originalLanguageClients.has(client)) {
+                    clients.set(client, key);
+                    if (remove) {
+                        service.clients.delete(key);
+                    }
+                }
+            }
+            for (const [client, key] of clients) {
+                resources.add(phase, `language client ${key}`, () => stopLanguageClient(client));
+            }
+        };
+        resources.add('updates', 'pending language-service work', () => waitForUpdates('updates'));
+        // Stop before tab-close handlers can start an unobserved stop.
+        resources.add('clients', 'suite language clients', () => stopClients('clients', false));
+        resources.add('final-updates', 'tab-close language-service work', () =>
+            waitForUpdates('final-updates'),
+        );
+        resources.add('final-clients', 'remaining language clients', () =>
+            stopClients('final-clients', true),
+        );
         await until(
             () => [...languageService().clients.values()].some((client) => client.isRunning()),
             'Timed out starting the R language server for Interactive language-service integration tests',
@@ -85,6 +199,9 @@ function treeTooltip(item: vscode.TreeItem): string {
         // registry. Recreate only the manager, just as a host reload would do.
         const context = bundleContext();
         previousConnections = context.workspaceState.get('r.interactive.connections');
+        resources.add('connections', 'r.interactive.connections', () =>
+            context.workspaceState.update('r.interactive.connections', previousConnections),
+        );
         await context.workspaceState.update('r.interactive.connections', []);
         recreateManager(context);
         agents = [];
@@ -99,7 +216,7 @@ function treeTooltip(item: vscode.TreeItem): string {
                 storage: path.join(root, id),
                 library: path.join(root, 'library'),
                 rPath: 'R',
-                resources: path.join(process.cwd(), 'R'),
+                resources: path.join(extensionRoot, 'R'),
                 provider: 'arf',
                 arfPath: process.env.ARF_PATH ?? 'arf',
                 supervision: 'detached',
@@ -114,60 +231,274 @@ function treeTooltip(item: vscode.TreeItem): string {
             fs.writeFileSync(path.join(config.storage, 'config.json'), JSON.stringify(config));
         }
     });
+    // Mocha also runs teardown after a failed setup, retaining its original
+    // failure separately from the aggregated cleanup failures.
     suiteTeardown(async () => {
-        if (previousTmpdir === undefined) {
-            delete process.env.TMPDIR;
-        } else {
-            process.env.TMPDIR = previousTmpdir;
-        }
-        if (previousRProfile === undefined) {
-            delete process.env.R_PROFILE_USER;
-        } else {
-            process.env.R_PROFILE_USER = previousRProfile;
-        }
-        await vscode.commands.executeCommand('r.interactive.detach');
-        await vscode.workspace
-            .getConfiguration('r')
-            .update('interactive.storagePath', previousStorage, vscode.ConfigurationTarget.Global);
-        await bundleContext().workspaceState.update(
-            'r.interactive.connections',
-            previousConnections,
+        await resources.dispose();
+    });
+    // Mocha does not await a test that exceeds its timeout, so a wait that
+    // outlives the test would run its cleanup while a later test is using the
+    // shared notebook and input. Every wait therefore ends early enough for
+    // the cleanup to finish before Mocha advances.
+    const cleanupReserveMs = 5000;
+    let runningTest: { test: Mocha.Runnable; started: number } | undefined;
+    // The stage diagnostics of the running test, which teardown reports when
+    // the test fails, including by a Mocha timeout.
+    let testDiagnostics: FailureDiagnostics | undefined;
+    let restoreWorkspaceFocusTracing: (() => void) | undefined;
+    let stopWorkspaceFocusSampling: ((failed: boolean) => Promise<void>) | undefined;
+    let tabsBeforeTest: TabSnapshot | undefined;
+    // Stops of clients that finished starting after a test's cleanup, which
+    // later cleanups wait for before the servers' directories are removed.
+    const deferredStops = new Set<Promise<void>>();
+    let clientsBeforeTest: Set<LanguageClient> | undefined;
+    const allTabs = () => vscode.window.tabGroups.all.flatMap((group) => group.tabs);
+    // Interactive window tabs have no public input class; like notebook and
+    // text tabs, their input has the document's uri, and an Interactive tab
+    // also has its input box's.
+    const tabInput = (tab: vscode.Tab) => {
+        const input = tab.input as { uri?: unknown; inputBoxUri?: unknown } | undefined;
+        return {
+            uri: input?.uri instanceof vscode.Uri ? input.uri : undefined,
+            inputBoxUri: input?.inputBoxUri instanceof vscode.Uri ? input.inputBoxUri : undefined,
+        };
+    };
+    // VS Code creates new Tab objects whenever a group opens or closes, so
+    // also recognize the tabs that existed before a test by their inputs.
+    // Tabs without a document are told apart by their label.
+    type TabSnapshot = Map<vscode.Tab, string>;
+    const tabKey = (tab: vscode.Tab): string => {
+        const input = tab.input as
+            | { uri?: unknown; original?: unknown; modified?: unknown; viewType?: unknown }
+            | undefined;
+        const uris = [input?.uri, input?.original, input?.modified].filter(
+            (uri): uri is vscode.Uri => uri instanceof vscode.Uri,
         );
-        await Promise.all(agents?.map((agent) => agent.close()) ?? []);
+        return uris.length
+            ? uris.map((uri) => uri.toString()).join(' ')
+            : `${input?.constructor?.name ?? 'none'} ${typeof input?.viewType === 'string' ? input.viewType : ''} ${tab.label}`;
+    };
+    const snapshotTabs = (): TabSnapshot => new Map(allTabs().map((tab) => [tab, tabKey(tab)]));
+    /**
+     * Tabs that are neither an earlier tab nor one recreated for it. When an
+     * earlier tab was recreated and another tab with its input was opened,
+     * which one is new is unknown, since group positions change when a group
+     * opens. Keep both rather than close the earlier tab.
+     */
+    const tabsOpenedSince = (before: TabSnapshot, tabs = allTabs()): vscode.Tab[] => {
+        const current = new Set(tabs);
+        const recreatable = new Set(
+            [...before].filter(([tab]) => !current.has(tab)).map(([, key]) => key),
+        );
+        return tabs.filter((tab) => !before.has(tab) && !recreatable.has(tabKey(tab)));
+    };
+    const settleLanguageService = async (deadline: number): Promise<void> => {
         const service = languageService();
-        await Promise.all(service.clientUpdates.values());
-        const clients = new Set(
-            [...service.clients.values()].filter((client) => !originalLanguageClients.has(client)),
-        );
-        // Await shutdown before tab-close handlers can start an unobserved stop.
-        await Promise.all([...clients].map(stopLanguageClient));
-        // Detach retains editors. Close this suite's tabs and await its language
-        // servers before deleting directories that those R processes use as cwd.
-        await vscode.window.tabGroups.close(
-            vscode.window.tabGroups.all
-                .flatMap((group) => group.tabs)
-                .filter((tab) => !originalTabs.has(tab)),
-            true,
-        );
-        await Promise.all(service.clientUpdates.values());
-        for (const [key, client] of service.clients) {
-            if (!originalLanguageClients.has(client)) {
-                clients.add(client);
-                service.clients.delete(key);
+        // An update can start a stop, so look again until nothing is pending.
+        while (Date.now() < deadline) {
+            const pending = [
+                ...service.clientUpdates.values(),
+                ...service.stoppingClients,
+                ...deferredStops,
+            ];
+            if (!pending.length) {
+                return;
+            }
+            let timer: NodeJS.Timeout | undefined;
+            try {
+                await Promise.race([
+                    Promise.allSettled(pending),
+                    new Promise((resolve) => {
+                        timer = setTimeout(resolve, Math.max(0, deadline - Date.now()));
+                    }),
+                ]);
+            } finally {
+                clearTimeout(timer);
             }
         }
-        await Promise.all([...clients].map(stopLanguageClient));
-        await new Promise((resolve) => setTimeout(resolve, 200));
-        fs.rmSync(root, { recursive: true, force: true });
-        sourceDirectories.forEach((directory) =>
-            fs.rmSync(directory, { recursive: true, force: true }),
+    };
+    // Every Interactive notebook, input, and R document can run its own R
+    // language server. Close what a test opened, except the shared sessions'
+    // notebooks, and stop the servers it started, so they do not use the
+    // runner's CPU for the rest of the suite. This never fails the test: each
+    // step runs even if an earlier one failed, and failures are only logged.
+    const releaseTestResources = async (): Promise<void> => {
+        const tabsBefore = tabsBeforeTest;
+        const clientsBefore = clientsBeforeTest;
+        tabsBeforeTest = undefined;
+        clientsBeforeTest = undefined;
+        if (!tabsBefore || !clientsBefore) {
+            return;
+        }
+        const attempt = async (step: string, run: () => Promise<void>): Promise<void> => {
+            try {
+                await run();
+            } catch (error) {
+                console.error(`[test cleanup] Could not ${step}`, error);
+            }
+        };
+        let tabs: vscode.Tab[];
+        let sharedKeys: Set<string>;
+        try {
+            const shared = new Set(manifests?.map((manifest) => manifest.id));
+            const sharedNotebooks = vscode.workspace.notebookDocuments.filter((doc) =>
+                shared.has(doc.metadata.rSessionId as string),
+            );
+            const sharedUris = new Set(sharedNotebooks.map((doc) => doc.uri.toString()));
+            sharedKeys = new Set(sharedNotebooks.map((doc) => `vscode-notebook:${doc.uri.fsPath}`));
+            tabs = allTabs().filter((tab) => {
+                const { uri, inputBoxUri } = tabInput(tab);
+                if (uri && sharedUris.has(uri.toString())) {
+                    if (inputBoxUri) {
+                        sharedKeys.add(inputBoxUri.toString());
+                    }
+                    return false;
+                }
+                return true;
+            });
+            const opened = new Set(tabsOpenedSince(tabsBefore));
+            tabs = tabs.filter((tab) => opened.has(tab));
+        } catch (error) {
+            // Without the shared sessions' resources, nothing can be released safely.
+            console.error('[test cleanup] Could not find the resources the test opened', error);
+            return;
+        }
+        const deadline = Date.now() + 10000;
+        if (tabs.length) {
+            await attempt('close the tabs the test opened', async () => {
+                const closingUris = new Set(tabs.map((tab) => tabInput(tab).uri?.toString()));
+                // Extension tests skip the save confirmation and discard changes.
+                // A stalled renderer can leave closing pending, so stop
+                // waiting at the deadline and still stop the clients.
+                const closing = Promise.resolve(vscode.window.tabGroups.close(tabs, true));
+                closing.catch((error: unknown) =>
+                    console.error('[test cleanup] Could not close the tabs the test opened', error),
+                );
+                let timer: NodeJS.Timeout | undefined;
+                const closed = await Promise.race([
+                    closing.then(
+                        () => true,
+                        () => true,
+                    ),
+                    new Promise<boolean>((resolve) => {
+                        timer = setTimeout(
+                            () => resolve(false),
+                            Math.max(0, deadline - Date.now()),
+                        );
+                    }),
+                ]).finally(() => clearTimeout(timer));
+                if (!closed) {
+                    console.error('[test cleanup] Closing the tabs the test opened did not finish');
+                    return;
+                }
+                while (
+                    Date.now() < deadline &&
+                    vscode.workspace.notebookDocuments.some((doc) =>
+                        closingUris.has(doc.uri.toString()),
+                    )
+                ) {
+                    await new Promise((resolve) => setTimeout(resolve, 50));
+                }
+            });
+        }
+        await attempt('wait for the language service', () => settleLanguageService(deadline));
+        // A server still starting at the deadline is registered only once it
+        // has started. Stop it then, before any later work queued for its key
+        // runs, so a later test that needs that key starts its own server.
+        await attempt('follow the language clients still starting', () => {
+            stopClientsWhenStarted(clientsBefore, sharedKeys);
+            return Promise.resolve();
+        });
+        // Stop servers the test started that closing did not stop, such as one
+        // for a document opened without an editor.
+        await attempt('stop the language clients the test started', () =>
+            stopClientsStartedSince(clientsBefore, sharedKeys),
         );
+    };
+    const stopClientsWhenStarted = (
+        clientsBefore: Set<LanguageClient>,
+        sharedKeys: Set<string>,
+    ): void => {
+        const service = languageService();
+        for (const [key, update] of service.clientUpdates) {
+            if (sharedKeys.has(key)) {
+                continue;
+            }
+            void update.then(() => {
+                const client = service.clients.get(key);
+                if (client && !clientsBefore.has(client)) {
+                    service.clients.delete(key);
+                    const stopping = stopLanguageClient(client)
+                        .catch((error: unknown) =>
+                            console.error(
+                                `[test cleanup] Could not stop language client ${key}`,
+                                error,
+                            ),
+                        )
+                        .finally(() => deferredStops.delete(stopping));
+                    deferredStops.add(stopping);
+                }
+            });
+        }
+    };
+    // Each stop may wait for its server, so stop them together.
+    const stopClientsStartedSince = async (
+        clientsBefore: Set<LanguageClient>,
+        sharedKeys: Set<string>,
+    ): Promise<void> => {
+        const service = languageService();
+        const leftover = [...service.clients].filter(
+            ([key, client]) => !clientsBefore.has(client) && !sharedKeys.has(key),
+        );
+        const results = await Promise.allSettled(
+            leftover.map(([key, client]) => {
+                service.clients.delete(key);
+                return stopLanguageClient(client);
+            }),
+        );
+        results.forEach((result, index) => {
+            if (result.status === 'rejected') {
+                console.error(
+                    `[test cleanup] Could not stop language client ${leftover[index][0]}`,
+                    result.reason,
+                );
+            }
+        });
+    };
+    setup(function () {
+        runningTest = this.currentTest && { test: this.currentTest, started: Date.now() };
+        tabsBeforeTest = snapshotTabs();
+        clientsBeforeTest = new Set(languageService().clients.values());
+    });
+    teardown(async function () {
+        const failed = this.currentTest?.state === 'failed';
+        // Close first, so the report records when the test ended.
+        testDiagnostics?.close();
+        if (failed) {
+            testDiagnostics?.report();
+        }
+        testDiagnostics = undefined;
+        restoreWorkspaceFocusTracing?.();
+        restoreWorkspaceFocusTracing = undefined;
+        const stopSampling = stopWorkspaceFocusSampling;
+        stopWorkspaceFocusSampling = undefined;
+        runningTest = undefined;
+        await stopSampling?.(failed);
+        await releaseTestResources();
     });
     const until = async (
         predicate: () => boolean,
         timeoutMessage: string | (() => string) = 'Timed out waiting for notebook execution',
+        timeoutMs = 20000,
     ): Promise<void> => {
-        const deadline = Date.now() + 20000;
+        // Read the test timeout here because tests may raise it in their body.
+        const testTimeoutMs = runningTest?.test.timeout();
+        const deadline = Math.min(
+            Date.now() + timeoutMs,
+            runningTest && testTimeoutMs
+                ? runningTest.started + testTimeoutMs - cleanupReserveMs
+                : Infinity,
+        );
         while (!predicate()) {
             if (Date.now() > deadline) {
                 throw new Error(
@@ -177,16 +508,41 @@ function treeTooltip(item: vscode.TreeItem): string {
             await new Promise((resolve) => setTimeout(resolve, 50));
         }
     };
+    // languageserver starts and lints after a debounce in a separate R process;
+    // on macOS runners a first lint occasionally takes longer than 20 seconds.
+    // Tests that wait for it raise their timeout to cover every sequential wait.
+    const languageServerWaitMs = 45000;
+    const timeoutWithLanguageServerWaits = (waits: number): number =>
+        60000 + waits * languageServerWaitMs;
+    const untilDiagnostics = (
+        document: vscode.TextDocument,
+        predicate: (diagnostics: readonly vscode.Diagnostic[]) => boolean,
+        description: string,
+    ): Promise<void> =>
+        until(
+            () => predicate(vscode.languages.getDiagnostics(document.uri)),
+            () =>
+                `Timed out waiting for ${description} on ${document.uri.toString()} ` +
+                `(version ${document.version}, text ${JSON.stringify(document.getText())}, ` +
+                `language client running: ${String(
+                    languageService().clients.get(document.uri.toString())?.isRunning(),
+                )}); current diagnostics: ${JSON.stringify(
+                    vscode.languages
+                        .getDiagnostics(document.uri)
+                        .map((item) => `${item.range.start.line}: ${item.message}`),
+                )}`,
+            languageServerWaitMs,
+        );
     function bundleContext(): vscode.ExtensionContext {
         return (
-            createRequire(__filename)(path.join(process.cwd(), 'dist/extension')) as {
+            createRequire(__filename)(path.join(extensionRoot, 'dist/extension')) as {
                 extensionContext: vscode.ExtensionContext;
             }
         ).extensionContext;
     }
     function workspaceProvider(): WorkspaceDataProvider {
         return (
-            createRequire(__filename)(path.join(process.cwd(), 'dist/extension')) as {
+            createRequire(__filename)(path.join(extensionRoot, 'dist/extension')) as {
                 rWorkspace: WorkspaceDataProvider;
             }
         ).rWorkspace;
@@ -194,6 +550,7 @@ function treeTooltip(item: vscode.TreeItem): string {
     function languageService(): {
         clients: Map<string, LanguageClient>;
         clientUpdates: Map<string, Promise<void>>;
+        stoppingClients: Set<Promise<void>>;
     } {
         const service = bundleContext().subscriptions.find(
             (item) => (item as { clients?: unknown }).clients instanceof Map,
@@ -245,6 +602,126 @@ function treeTooltip(item: vscode.TreeItem): string {
             'The configured Node must launch the session',
         );
     }
+    test('test cleanup keeps tabs that existed before the test when a group opens', async () => {
+        const source = await vscode.workspace.openTextDocument({
+            language: 'r',
+            content: 'existing <- 1',
+        });
+        await vscode.window.showTextDocument(source, { viewColumn: vscode.ViewColumn.One });
+        const before = snapshotTabs();
+        const inGroup = (uri: vscode.Uri, column: vscode.ViewColumn) => {
+            const found = allTabs().find(
+                (tab) =>
+                    tab.group.viewColumn === column &&
+                    tabInput(tab).uri?.toString() === uri.toString(),
+            );
+            assert.ok(found, `A tab for ${uri.toString()} is open in column ${column}`);
+            return found;
+        };
+        const sourceBefore = inGroup(source.uri, vscode.ViewColumn.One);
+        const beside = await vscode.workspace.openTextDocument({
+            language: 'r',
+            content: 'beside <- 1',
+        });
+        // Opening a group makes some VS Code versions, such as 1.101,
+        // recreate every Tab object; later versions keep them.
+        await vscode.commands.executeCommand('workbench.action.newGroupRight');
+        const group = vscode.window.tabGroups.activeTabGroup.viewColumn;
+        await vscode.window.showTextDocument(beside, { viewColumn: group });
+        await vscode.window.showTextDocument(source, { viewColumn: group });
+        const sourceAfter = inGroup(source.uri, vscode.ViewColumn.One);
+        const recreated = sourceAfter !== sourceBefore;
+        const opened = tabsOpenedSince(before);
+        assert.ok(!opened.includes(sourceAfter), 'The earlier source tab is kept');
+        assert.ok(opened.includes(inGroup(beside.uri, group)), 'The new tab is closed');
+        // A recreated earlier tab cannot be told from the same document opened
+        // again in the new group, so then both are kept.
+        assert.strictEqual(opened.includes(inGroup(source.uri, group)), !recreated);
+    });
+
+    test('test cleanup tells recreated earlier tabs from new ones', () => {
+        const tab = (path: string) =>
+            ({ input: { uri: vscode.Uri.file(path) }, label: path }) as unknown as vscode.Tab;
+        const earlier = tab('/earlier.R');
+        const before: TabSnapshot = new Map([[earlier, vscode.Uri.file('/earlier.R').toString()]]);
+        const recreated = tab('/earlier.R');
+        const duplicate = tab('/earlier.R');
+        const added = tab('/added.R');
+        // The earlier tab object remains: an extra tab with its input is new.
+        assert.deepStrictEqual(tabsOpenedSince(before, [earlier, duplicate, added]), [
+            duplicate,
+            added,
+        ]);
+        // The earlier tab was recreated, as VS Code 1.101 does when a group opens.
+        assert.deepStrictEqual(tabsOpenedSince(before, [recreated, added]), [added]);
+        // Which of two tabs with the recreated tab's input is new is unknown.
+        assert.deepStrictEqual(tabsOpenedSince(before, [recreated, duplicate, added]), [added]);
+    });
+
+    test('test cleanup stops a language client that finishes starting after its deadline', async () => {
+        const service = languageService();
+        const key = 'test-cleanup-overdue-startup';
+        let finish!: () => void;
+        const update = new Promise<void>((resolve) => {
+            finish = resolve;
+        });
+        const stop = sinon.stub().resolves();
+        const client = { stop, state: State.Running } as unknown as LanguageClient;
+        service.clientUpdates.set(key, update);
+        try {
+            stopClientsWhenStarted(new Set(service.clients.values()), new Set());
+            // The startup registers its client after cleanup has looked.
+            service.clients.set(key, client);
+            service.clientUpdates.delete(key);
+            finish();
+            await until(() => stop.called, 'The late client was not stopped', 5000);
+            assert.ok(!service.clients.has(key));
+        } finally {
+            service.clientUpdates.delete(key);
+            if (service.clients.get(key) === client) {
+                service.clients.delete(key);
+            }
+        }
+    });
+
+    test('test cleanup waits for a late client stop that is still pending', async () => {
+        const service = languageService();
+        const key = 'test-cleanup-pending-late-stop';
+        let finish!: () => void;
+        const update = new Promise<void>((resolve) => {
+            finish = resolve;
+        });
+        let stopped!: () => void;
+        const stop = sinon.stub().returns(
+            new Promise<void>((resolve) => {
+                stopped = resolve;
+            }),
+        );
+        const client = { stop, state: State.Running } as unknown as LanguageClient;
+        service.clientUpdates.set(key, update);
+        try {
+            stopClientsWhenStarted(new Set(service.clients.values()), new Set());
+            service.clients.set(key, client);
+            service.clientUpdates.delete(key);
+            finish();
+            await until(() => stop.called, 'The late client was not stopped', 5000);
+            let settled = false;
+            const settling = settleLanguageService(Date.now() + 5000).then(() => {
+                settled = true;
+            });
+            await new Promise((resolve) => setTimeout(resolve, 100));
+            assert.ok(!settled, 'Cleanup waits for the pending stop');
+            stopped();
+            await settling;
+        } finally {
+            stopped();
+            service.clientUpdates.delete(key);
+            if (service.clients.get(key) === client) {
+                service.clients.delete(key);
+            }
+        }
+    });
+
     test('missing arf offers setup, with no failed session or runtime installation', async () => {
         const config = vscode.workspace.getConfiguration('r');
         const previous = config.inspect<string>('interactive.arfPath')?.globalValue;
@@ -282,7 +759,137 @@ function treeTooltip(item: vscode.TreeItem): string {
             await config.update('interactive.arfPath', previous, vscode.ConfigurationTarget.Global);
         }
     });
-    test('usable custom arf is offered, but removal while naming a session prevents launch', async () => {
+    test('without a folder resource, the first folder’s arf setting applies, as its directory does', async () => {
+        const folders = ['first', 'second'].map((name, index) => {
+            fs.mkdirSync(path.join(root, name), { recursive: true });
+            return { uri: vscode.Uri.file(path.join(root, name)), name, index };
+        });
+        const missing = path.join(root, 'first-folder-arf');
+        const getConfiguration = vscode.workspace.getConfiguration.bind(vscode.workspace);
+        const stubs = [
+            sinon.stub(vscode.workspace, 'workspaceFolders').value(folders),
+            sinon.stub(vscode.workspace, 'getWorkspaceFolder').returns(undefined),
+            // Only the first folder sets arf; other scopes keep their settings.
+            sinon
+                .stub(vscode.workspace, 'getConfiguration')
+                .callsFake((section?: string, scope?: vscode.ConfigurationScope | null) => {
+                    const config = getConfiguration(section, scope);
+                    if (
+                        section !== 'r' ||
+                        !(scope instanceof vscode.Uri) ||
+                        scope.toString() !== folders[0].uri.toString()
+                    ) {
+                        return config;
+                    }
+                    // The configuration object is frozen, so a copy replaces `get`.
+                    return {
+                        ...config,
+                        get: (key: string, fallback?: unknown) =>
+                            key === 'interactive.arfPath' ? missing : config.get(key, fallback),
+                    } as vscode.WorkspaceConfiguration;
+                }),
+        ];
+        const picker = sinon.stub(vscode.window, 'showQuickPick').resolves(undefined);
+        try {
+            // No editor is active, as when Connect runs from an empty window.
+            await vscode.commands.executeCommand('workbench.action.closeAllEditors');
+            await vscode.commands.executeCommand('r.interactive.new');
+            const choices = picker.firstCall.args[0] as (vscode.QuickPickItem & {
+                value: string;
+            })[];
+            assert.deepStrictEqual(
+                choices.map((item) => item.value),
+                ['configure'],
+            );
+            assert.ok(choices[0].detail?.includes(missing), choices[0].detail);
+        } finally {
+            picker.restore();
+            stubs.forEach((stub) => stub.restore());
+        }
+    });
+    test('a session created from Connect uses the folder that the picker listed for', async () => {
+        const folders = ['first', 'second'].map((name, index) => {
+            fs.mkdirSync(path.join(root, name), { recursive: true });
+            return { uri: vscode.Uri.file(path.join(root, name)), name, index };
+        });
+        // Each folder sets an arf that does not exist, so creation offers to configure it.
+        const missing = folders.map((folder) => path.join(root, `${folder.name}-folder-arf`));
+        const getConfiguration = vscode.workspace.getConfiguration.bind(vscode.workspace);
+        let active: vscode.TextEditor | undefined;
+        const sandbox = sinon.createSandbox();
+        try {
+            sandbox.stub(vscode.workspace, 'workspaceFolders').value(folders);
+            sandbox
+                .stub(vscode.workspace, 'getWorkspaceFolder')
+                .callsFake((uri: vscode.Uri) =>
+                    folders.find(
+                        (folder) =>
+                            uri.fsPath === folder.uri.fsPath ||
+                            uri.fsPath.startsWith(folder.uri.fsPath + path.sep),
+                    ),
+                );
+            sandbox
+                .stub(vscode.workspace, 'getConfiguration')
+                .callsFake((section?: string, scope?: vscode.ConfigurationScope | null) => {
+                    const config = getConfiguration(section, scope);
+                    const index =
+                        section === 'r' && scope instanceof vscode.Uri
+                            ? folders.findIndex(
+                                  (folder) => folder.uri.toString() === scope.toString(),
+                              )
+                            : -1;
+                    if (index < 0) {
+                        return config;
+                    }
+                    // The configuration object is frozen, so a copy replaces `get`.
+                    return {
+                        ...config,
+                        get: (key: string, fallback?: unknown) =>
+                            key === 'interactive.arfPath'
+                                ? missing[index]
+                                : config.get(key, fallback),
+                    } as vscode.WorkspaceConfiguration;
+                });
+            // No editor is active when the picker opens.
+            sandbox.stub(vscode.window, 'activeTextEditor').get(() => active);
+            const picker = sandbox.stub(vscode.window, 'showQuickPick');
+            let listing: string | undefined;
+            picker.onFirstCall().callsFake((async (items: unknown) => {
+                const choices = (await items) as (vscode.QuickPickItem & {
+                    create?: boolean;
+                    configureArf?: boolean;
+                })[];
+                // Listing reports the arf it checked, as creation offers it.
+                listing = choices.find((choice) => choice.configureArf)?.detail;
+                // While the picker is open, a file in the second folder becomes active.
+                active = {
+                    document: { uri: vscode.Uri.file(path.join(folders[1].uri.fsPath, 'a.R')) },
+                } as vscode.TextEditor;
+                return choices.find((choice) => choice.create);
+            }) as never);
+            picker.onSecondCall().resolves(undefined);
+            await vscode.commands.executeCommand('r.interactive.connect');
+            sinon.assert.calledTwice(picker);
+            assert.ok(listing?.includes(missing[0]), listing);
+            const providers = picker.secondCall.args[0] as (vscode.QuickPickItem & {
+                value: string;
+            })[];
+            assert.deepStrictEqual(
+                providers.map((item) => item.value),
+                ['configure'],
+            );
+            assert.ok(providers[0].detail?.includes(missing[0]), providers[0].detail);
+        } finally {
+            sandbox.restore();
+            folders.forEach((folder) =>
+                fs.rmSync(folder.uri.fsPath, { recursive: true, force: true }),
+            );
+        }
+    });
+    test('usable custom arf is offered, but removal while naming a session prevents launch', async function () {
+        if (process.platform === 'win32') {
+            this.skip();
+        }
         const config = vscode.workspace.getConfiguration('r');
         const previous = config.inspect<string>('interactive.arfPath')?.globalValue;
         const executable = path.join(root, 'custom arf');
@@ -384,7 +991,10 @@ function treeTooltip(item: vscode.TreeItem): string {
             );
         }
     });
-    test('missing explicit tmux reports a recovery setting before installing or creating a session', async () => {
+    test('missing explicit tmux reports a recovery setting before installing or creating a session', async function () {
+        if (process.platform === 'win32') {
+            this.skip();
+        }
         const config = vscode.workspace.getConfiguration('r');
         const previous = config.inspect<string>('interactive.supervision')?.globalValue;
         const entries = fs.readdirSync(root);
@@ -481,6 +1091,162 @@ function treeTooltip(item: vscode.TreeItem): string {
             picker.restore();
             errors.restore();
             fs.rmSync(storage, { recursive: true, force: true });
+        }
+    });
+    test('an arf session chosen in the picker is adopted with the listing that found it', async function () {
+        if (process.platform === 'win32') {
+            this.skip();
+        }
+        const folders = ['first', 'second'].map((name, index) => ({
+            uri: vscode.Uri.file(path.join(root, name)),
+            name,
+            index,
+        }));
+        const registry = path.join(root, 'listed-registry');
+        const endpoint = path.join(root, 'listed-arf.sock');
+        const cli = path.join(root, 'listing-arf');
+        const fixtures = [...folders.map((folder) => folder.uri.fsPath), cli, endpoint];
+        // The probe reads the session over HTTP. The agent's attach, which is
+        // not HTTP, is then refused, so the agent fails to start.
+        let attached = false;
+        const server = createServer((_request, response) => {
+            response.setHeader('Content-Type', 'application/json');
+            response.end(
+                JSON.stringify({
+                    jsonrpc: '2.0',
+                    id: 1,
+                    result: { pid: process.pid, session_id: 'listed-session' },
+                }),
+            );
+        });
+        server.on('clientError', (_error, socket) => {
+            attached = true;
+            socket.destroy();
+        });
+        const config = vscode.workspace.getConfiguration('r');
+        const previousArf = config.inspect<string>('interactive.arfPath')?.globalValue;
+        const previousSupervision = config.inspect<string>('interactive.supervision')?.globalValue;
+        const previousRegistry = process.env.ARF_IPC_SESSIONS_DIR;
+        const sandbox = sinon.createSandbox();
+        const before = new Set(fs.readdirSync(root));
+        let storage: string | undefined;
+        try {
+            folders.forEach((folder) => fs.mkdirSync(folder.uri.fsPath, { recursive: true }));
+            // The arf CLI lists one session, and only from the registry it was given.
+            const listing = JSON.stringify({
+                sessions: [{ pid: process.pid, socket_path: endpoint }],
+            });
+            fs.writeFileSync(
+                cli,
+                `#!/bin/sh\nif [ "$ARF_IPC_SESSIONS_DIR" = ${shellQuote(registry)} ]; then\n  printf '%s\\n' ${shellQuote(listing)}\nelse\n  printf '{"sessions":[]}\\n'\nfi\n`,
+                { mode: 0o700 },
+            );
+            await listenLocal(server, endpoint);
+            let active: vscode.TextEditor | undefined;
+            sandbox.stub(vscode.workspace, 'workspaceFolders').value(folders);
+            sandbox
+                .stub(vscode.workspace, 'getWorkspaceFolder')
+                .callsFake((uri: vscode.Uri) =>
+                    folders.find((folder) => uri.fsPath.startsWith(folder.uri.fsPath + path.sep)),
+                );
+            // No editor is active when the picker opens.
+            sandbox.stub(vscode.window, 'activeTextEditor').get(() => active);
+            sandbox.stub(vscode.window, 'showInputBox').resolves('Listed arf');
+            sandbox.stub(vscode.window, 'showErrorMessage').resolves(undefined);
+            sandbox.stub(vscode.window, 'showQuickPick').callsFake((async (items: unknown) => {
+                const choices = (await items) as (vscode.QuickPickItem & { arf?: unknown })[];
+                const listed = choices.find((choice) => choice.arf);
+                assert.ok(listed, JSON.stringify(choices.map((choice) => choice.label)));
+                // While the picker is open, the second folder becomes active,
+                // and arf and its registry change.
+                active = {
+                    document: { uri: vscode.Uri.file(path.join(folders[1].uri.fsPath, 'a.R')) },
+                } as vscode.TextEditor;
+                await config.update(
+                    'interactive.arfPath',
+                    path.join(root, 'missing-arf'),
+                    vscode.ConfigurationTarget.Global,
+                );
+                process.env.ARF_IPC_SESSIONS_DIR = path.join(root, 'other-registry');
+                return listed;
+            }) as never);
+            await config.update('interactive.arfPath', cli, vscode.ConfigurationTarget.Global);
+            await config.update(
+                'interactive.supervision',
+                'detached',
+                vscode.ConfigurationTarget.Global,
+            );
+            process.env.ARF_IPC_SESSIONS_DIR = registry;
+            const failure = await Promise.resolve(
+                vscode.commands.executeCommand('r.interactive.connect'),
+            ).then(
+                () => undefined,
+                (error: unknown) => error,
+            );
+            // The agent's storage is the new directory whose config names this session.
+            const created = fs
+                .readdirSync(root)
+                .filter((entry) => !before.has(entry))
+                .map((entry) => path.join(root, entry, 'config.json'))
+                .filter((file) => fs.existsSync(file))
+                .map((file) => ({
+                    storage: path.dirname(file),
+                    saved: JSON.parse(fs.readFileSync(file, 'utf8')) as AgentConfig,
+                }))
+                .filter((item) => item.saved.label === 'Listed arf');
+            storage = created[0]?.storage;
+            assert.strictEqual(created.length, 1, `${String(failure)}`);
+            const saved = created[0].saved;
+            const options = saved.backend?.options ?? {};
+            assert.strictEqual(options.ownership, 'adopted');
+            assert.strictEqual(options.arfSessionId, 'listed-session');
+            assert.strictEqual(options.arfPath, cli);
+            assert.strictEqual(options.arfDiscoveryDirectory, folders[0].uri.fsPath);
+            assert.deepStrictEqual(options.arfRegistryEnvironment, {
+                ...(process.env.XDG_CACHE_HOME
+                    ? { XDG_CACHE_HOME: process.env.XDG_CACHE_HOME }
+                    : {}),
+                ...(process.env.HOME ? { HOME: process.env.HOME } : {}),
+                ARF_IPC_SESSIONS_DIR: registry,
+            });
+            // The agent started, failed at the attach, and has exited.
+            assert.ok(attached, `The agent did not attach: ${String(failure)}`);
+            const manifest = JSON.parse(
+                fs.readFileSync(path.join(storage, 'manifest.json'), 'utf8'),
+            ) as SessionManifest;
+            assert.ok(manifest.startupError, JSON.stringify(manifest));
+            await until(() => {
+                try {
+                    process.kill(manifest.agentPid, 0);
+                    return false;
+                } catch {
+                    return true;
+                }
+            }, 'The agent that failed to start did not exit');
+        } finally {
+            sandbox.restore();
+            if (previousRegistry === undefined) {
+                delete process.env.ARF_IPC_SESSIONS_DIR;
+            } else {
+                process.env.ARF_IPC_SESSIONS_DIR = previousRegistry;
+            }
+            try {
+                await config.update(
+                    'interactive.arfPath',
+                    previousArf,
+                    vscode.ConfigurationTarget.Global,
+                );
+                await config.update(
+                    'interactive.supervision',
+                    previousSupervision,
+                    vscode.ConfigurationTarget.Global,
+                );
+            } finally {
+                await new Promise((resolve) => server.close(resolve));
+                for (const entry of [...fixtures, ...(storage ? [storage] : [])]) {
+                    fs.rmSync(entry, { recursive: true, force: true });
+                }
+            }
         }
     });
     test('opens native Interactive without Jupyter and executes through its R kernel', async () => {
@@ -694,7 +1460,35 @@ function treeTooltip(item: vscode.TreeItem): string {
         }
     });
 
-    test('refreshes a controller opened during startup when R becomes ready', async () => {
+    test('opening the early manifest reports the backend failure after the agent disconnects', async () => {
+        const initial: SessionManifest = {
+            ...manifests[0],
+            id: randomUUID(),
+            generation: randomUUID(),
+            status: 'starting',
+            endpoint: localEndpoint(root, 'failed-start.sock'),
+        };
+        const storage = path.join(root, initial.id);
+        fs.mkdirSync(storage);
+        const failure =
+            'The jgd backend could not load the following R packages: systemfonts. Install them in a library available to this R session.';
+        fs.writeFileSync(
+            path.join(storage, 'manifest.json'),
+            JSON.stringify({ ...initial, startupError: failure }),
+        );
+        const errors = sinon.stub(vscode.window, 'showErrorMessage').resolves(undefined);
+        try {
+            await vscode.commands.executeCommand('r.interactive.open', initial);
+            assert.deepStrictEqual(errors.firstCall.args, [`R Interactive: ${failure}`]);
+        } finally {
+            errors.restore();
+        }
+    });
+
+    test('refreshes a controller opened during startup when R becomes ready', async function () {
+        if (process.platform === 'win32') {
+            this.skip();
+        }
         const id = randomUUID();
         const ready = path.join(root, 'release-startup');
         const arf = resolveExecutable(process.env.ARF_PATH ?? 'arf', root);
@@ -1183,7 +1977,8 @@ function treeTooltip(item: vscode.TreeItem): string {
             errors.restore();
         }
     });
-    test('lints Interactive cells and clears diagnostics after an edit', async () => {
+    test('lints Interactive cells and clears diagnostics after an edit', async function () {
+        this.timeout(timeoutWithLanguageServerWaits(2));
         const notebook = vscode.workspace.notebookDocuments.find(
             (doc) => doc.metadata.rSessionId === manifests[0].id,
         );
@@ -1200,7 +1995,7 @@ function treeTooltip(item: vscode.TreeItem): string {
         ]);
         await vscode.workspace.applyEdit(edit);
         const document = notebook.cellAt(notebook.cellCount - 1).document;
-        await until(() => vscode.languages.getDiagnostics(document.uri).length > 0);
+        await untilDiagnostics(document, (items) => items.length > 0, 'lint diagnostics');
         const diagnostics = vscode.languages.getDiagnostics(document.uri);
         assert.ok(
             !diagnostics.some((item) => item.message.includes('Failed to run diagnostics')),
@@ -1214,9 +2009,10 @@ function treeTooltip(item: vscode.TreeItem): string {
             'diagnostic_value <- 1\n',
         );
         await vscode.workspace.applyEdit(fix);
-        await until(() => vscode.languages.getDiagnostics(document.uri).length === 0);
+        await untilDiagnostics(document, (items) => items.length === 0, 'diagnostics to clear');
     });
-    test('namespace linters work on virtual cells and diagnostics keep their cell identity', async () => {
+    test('namespace linters work on virtual cells and diagnostics keep their cell identity', async function () {
+        this.timeout(timeoutWithLanguageServerWaits(2));
         const notebook = vscode.workspace.notebookDocuments.find(
             (doc) => doc.metadata.rSessionId === manifests[0].id,
         );
@@ -1236,7 +2032,7 @@ function treeTooltip(item: vscode.TreeItem): string {
         await vscode.workspace.applyEdit(edit);
         const bad = notebook.cellAt(index).document,
             good = notebook.cellAt(index + 1).document;
-        await until(() => vscode.languages.getDiagnostics(bad.uri).length > 0);
+        await untilDiagnostics(bad, (items) => items.length > 0, 'lint diagnostics');
         const diagnostics = vscode.languages.getDiagnostics(bad.uri);
         assert.ok(
             !diagnostics.some((item) => item.message.includes('Failed to run diagnostics')),
@@ -1255,49 +2051,56 @@ function treeTooltip(item: vscode.TreeItem): string {
             'base::sum(1:3)\nnamespace_value <- 1\n',
         );
         await vscode.workspace.applyEdit(fix);
-        await until(() => vscode.languages.getDiagnostics(bad.uri).length === 0);
+        await untilDiagnostics(bad, (items) => items.length === 0, 'diagnostics to clear');
     });
 
-    test('lints the Interactive input before execution', async () => {
+    test('lints the Interactive input before execution', async function () {
+        this.timeout(timeoutWithLanguageServerWaits(2));
         const document = vscode.workspace.textDocuments.find(
             (doc) => doc.uri.scheme === 'vscode-interactive-input' && doc.languageId === 'r',
         );
         assert.ok(document);
-        const edit = new vscode.WorkspaceEdit();
-        edit.replace(
-            document.uri,
-            new vscode.Range(0, 0, document.lineCount, 0),
-            'input_value<-1\n',
-        );
-        await vscode.workspace.applyEdit(edit);
-        await until(() =>
-            vscode.languages
-                .getDiagnostics(document.uri)
-                .some(
-                    (item) =>
-                        item.message.includes('spaces around') ||
-                        item.message.includes('Failed to run diagnostics'),
-                ),
-        );
-        const diagnostics = vscode.languages.getDiagnostics(document.uri);
-        assert.ok(
-            !diagnostics.some((item) => item.message.includes('Failed to run diagnostics')),
-            JSON.stringify(diagnostics),
-        );
-        assert.ok(diagnostics.some((item) => item.message.includes('spaces around')));
-        const clear = new vscode.WorkspaceEdit();
-        clear.replace(
-            document.uri,
-            new vscode.Range(0, 0, document.lineCount, 0),
-            'input_value <- 1\n',
-        );
-        await vscode.workspace.applyEdit(clear);
-        await until(() => vscode.languages.getDiagnostics(document.uri).length === 0);
-        const reset = new vscode.WorkspaceEdit();
-        reset.delete(document.uri, new vscode.Range(0, 0, document.lineCount, 0));
-        await vscode.workspace.applyEdit(reset);
+        // Later tests share this input; never leave the lint fixture behind.
+        try {
+            const edit = new vscode.WorkspaceEdit();
+            edit.replace(
+                document.uri,
+                new vscode.Range(0, 0, document.lineCount, 0),
+                'input_value<-1\n',
+            );
+            await vscode.workspace.applyEdit(edit);
+            await untilDiagnostics(
+                document,
+                (items) =>
+                    items.some(
+                        (item) =>
+                            item.message.includes('spaces around') ||
+                            item.message.includes('Failed to run diagnostics'),
+                    ),
+                'lint diagnostics',
+            );
+            const diagnostics = vscode.languages.getDiagnostics(document.uri);
+            assert.ok(
+                !diagnostics.some((item) => item.message.includes('Failed to run diagnostics')),
+                JSON.stringify(diagnostics),
+            );
+            assert.ok(diagnostics.some((item) => item.message.includes('spaces around')));
+            const clear = new vscode.WorkspaceEdit();
+            clear.replace(
+                document.uri,
+                new vscode.Range(0, 0, document.lineCount, 0),
+                'input_value <- 1\n',
+            );
+            await vscode.workspace.applyEdit(clear);
+            await untilDiagnostics(document, (items) => items.length === 0, 'diagnostics to clear');
+        } finally {
+            const reset = new vscode.WorkspaceEdit();
+            reset.delete(document.uri, new vscode.Range(0, 0, document.lineCount, 0));
+            await vscode.workspace.applyEdit(reset);
+        }
     });
-    test('formats typed Interactive input with its language server and preserves the cursor', async () => {
+    test('formats typed Interactive input with its language server and preserves the cursor', async function () {
+        this.timeout(timeoutWithLanguageServerWaits(2));
         const settings = vscode.workspace.getConfiguration('editor', { languageId: 'r' });
         const previous = settings.inspect<boolean>('formatOnType')?.globalLanguageValue;
         await settings.update('formatOnType', true, vscode.ConfigurationTarget.Global, true);
@@ -1329,20 +2132,29 @@ function treeTooltip(item: vscode.TreeItem): string {
             await until(
                 () =>
                     languageService().clients.get(opened.inputUri.toString())?.isRunning() === true,
+                'Timed out waiting for the Interactive input language client to start',
+                languageServerWaitMs,
             );
-            assert.ok(
-                languageService().clients.get(opened.inputUri.toString())?.initializeResult
-                    ?.capabilities.documentOnTypeFormattingProvider,
-                'languageserver must advertise on-type formatting',
+            // Current servers register formatting dynamically after initialize;
+            // the active provider also covers servers with static capabilities.
+            await until(
+                () =>
+                    languageService()
+                        .clients.get(opened.inputUri.toString())
+                        ?.getFeature(DocumentOnTypeFormattingRequest.method)
+                        .getProvider(document) !== undefined,
+                'languageserver must register on-type formatting for the Interactive input',
+                languageServerWaitMs,
             );
             try {
-                for (const [text, ch, expected] of [
+                for (const [text, ch, formatted] of [
                     ['typed_value<-sum(1,2', ')', 'typed_value <- sum(1, 2)'],
                     ['typed_value<-x[1', ']', 'typed_value <- x[1]'],
                     ['if(TRUE){typed_value<-1', '}', 'if (TRUE) {\n  typed_value <- 1\n}'],
                     ['typed_value<-1', '\n', 'typed_value <- 1\n'],
                     ['if(TRUE){', '\n', 'if (TRUE) {\n  '],
                 ]) {
+                    const expected = formatted.replace(/\n/g, documentEol(document));
                     await editor.edit((builder) =>
                         builder.replace(new vscode.Range(0, 0, document.lineCount, 0), text),
                     );
@@ -1491,7 +2303,8 @@ function treeTooltip(item: vscode.TreeItem): string {
             await vscode.workspace.applyEdit(reset);
         }
     });
-    test('keeps blank Interactive prompts free of diagnostics while still linting nonempty input', async () => {
+    test('keeps blank Interactive prompts free of diagnostics while still linting nonempty input', async function () {
+        this.timeout(timeoutWithLanguageServerWaits(4));
         await vscode.commands.executeCommand('r.interactive.open', manifests[0]);
         const notebook = vscode.workspace.notebookDocuments.find(
             (doc) => doc.metadata.rSessionId === manifests[0].id,
@@ -1513,24 +2326,24 @@ function treeTooltip(item: vscode.TreeItem): string {
             // Expression diagnostics also work with lintr versions that filter
             // file-level whitespace lints for synthetic document paths.
             await replace('input_value<-2\n');
-            await until(() =>
-                vscode.languages
-                    .getDiagnostics(document.uri)
-                    .some((item) => item.message.includes('spaces around')),
+            await untilDiagnostics(
+                document,
+                (items) => items.some((item) => item.message.includes('spaces around')),
+                'lint diagnostics',
             );
             await replace(' \n\t\n');
-            await until(() => vscode.languages.getDiagnostics(document.uri).length === 0);
+            await untilDiagnostics(document, (items) => items.length === 0, 'diagnostics to clear');
             // Let the server publish its whitespace diagnostics after the immediate clear.
             await new Promise((resolve) => setTimeout(resolve, 1500));
             assert.deepStrictEqual(vscode.languages.getDiagnostics(document.uri), []);
             await replace('input_value<-1\n');
-            await until(() =>
-                vscode.languages
-                    .getDiagnostics(document.uri)
-                    .some((item) => item.message.includes('spaces around')),
+            await untilDiagnostics(
+                document,
+                (items) => items.some((item) => item.message.includes('spaces around')),
+                'lint diagnostics',
             );
             await replace('');
-            await until(() => vscode.languages.getDiagnostics(document.uri).length === 0);
+            await untilDiagnostics(document, (items) => items.length === 0, 'diagnostics to clear');
         } finally {
             await replace(previous);
         }
@@ -1652,9 +2465,10 @@ function treeTooltip(item: vscode.TreeItem): string {
             await vscode.commands.executeCommand('r.interactive.open', manifests[0]);
         }
     });
-    test('keeps source-file diagnostics working with lint caching enabled', async () => {
+    test('keeps source-file diagnostics working with lint caching enabled', async function () {
+        this.timeout(timeoutWithLanguageServerWaits(2));
         // languageserver deliberately excludes files under the system temporary directory.
-        const directory = fs.mkdtempSync(path.join(process.cwd(), '.r-interactive-source-'));
+        const directory = fs.mkdtempSync(path.join(extensionRoot, '.r-interactive-source-'));
         try {
             const file = path.join(directory, 'diagnostics.R');
             fs.writeFileSync(file, 'file_value<-1\n');
@@ -1662,7 +2476,7 @@ function treeTooltip(item: vscode.TreeItem): string {
                 await vscode.workspace.openTextDocument(file),
                 'r',
             );
-            await until(() => vscode.languages.getDiagnostics(document.uri).length > 0);
+            await untilDiagnostics(document, (items) => items.length > 0, 'lint diagnostics');
             const diagnostics = vscode.languages.getDiagnostics(document.uri);
             assert.ok(
                 !diagnostics.some((item) => item.message.includes('Failed to run diagnostics')),
@@ -1676,7 +2490,7 @@ function treeTooltip(item: vscode.TreeItem): string {
                 'file_value <- 1\n',
             );
             await vscode.workspace.applyEdit(fix);
-            await until(() => vscode.languages.getDiagnostics(document.uri).length === 0);
+            await untilDiagnostics(document, (items) => items.length === 0, 'diagnostics to clear');
             await document.save();
         } finally {
             sourceDirectories.push(directory);
@@ -1700,7 +2514,8 @@ function treeTooltip(item: vscode.TreeItem): string {
                     const client = service.clients.get(result.inputUri.toString());
                     return (
                         client?.isRunning() === true &&
-                        client.clientOptions.workspaceFolder?.uri.fsPath === manifest.directory
+                        client.clientOptions.workspaceFolder?.uri.fsPath ===
+                            vscode.Uri.file(manifest.directory).fsPath
                     );
                 });
             }
@@ -1735,7 +2550,7 @@ function treeTooltip(item: vscode.TreeItem): string {
                 before,
                 'Cell reuse must keep the existing native Interactive tab',
             );
-            assert.ok(input.getText().startsWith('# keep my draft\n'));
+            assert.ok(input.getText().startsWith(`# keep my draft${documentEol(input)}`));
             assert.ok(input.getText().includes('editor_value <- 42'));
             assert.strictEqual((await client.snapshot()).executions.length, count);
         } finally {
@@ -1768,7 +2583,7 @@ function treeTooltip(item: vscode.TreeItem): string {
         assert.ok(initial);
         const uri = cell.document.uri.toString(),
             summary = cell.executionSummary;
-        const code = cell.document.getText() + '\n# unsubmitted edit';
+        const code = cell.document.getText() + documentEol(cell.document) + '# unsubmitted edit';
         const edit = new vscode.WorkspaceEdit();
         edit.replace(cell.document.uri, new vscode.Range(0, 0, cell.document.lineCount, 0), code);
         await vscode.workspace.applyEdit(edit);
@@ -2187,7 +3002,10 @@ cat("\n")`;
         }
     });
 
-    test('New Persistent Interactive Session focuses its own input and preserves the previous session draft', async () => {
+    test('New Persistent Interactive Session focuses its own input and preserves the previous session draft', async function () {
+        if (process.platform === 'win32') {
+            this.skip();
+        }
         const settings = vscode.workspace.getConfiguration('r');
         const previousArf = settings.inspect<string>('interactive.arfPath')?.globalValue;
         const previousNode = settings.inspect<string>('interactive.nodePath')?.globalValue;
@@ -2401,7 +3219,9 @@ cat("\n")`;
                 assert.deepStrictEqual(options?.filters, { [choice.label]: [choice.format] });
                 assert.strictEqual(
                     options?.defaultUri?.fsPath,
-                    path.join(root, `${manifests[0].label}-history.${choice.format}`),
+                    vscode.Uri.file(
+                        path.join(root, `${manifests[0].label}-history.${choice.format}`),
+                    ).fsPath,
                 );
             }
             assert.strictEqual(save.callCount, 4);
@@ -3489,7 +4309,34 @@ par(mfrow=c(1,1))`,
             document: notebook.uri,
         });
         await until(() => manifests[0].status === 'busy');
+        const manager = interactiveManager() as unknown as {
+            views: Map<
+                string,
+                {
+                    client: AgentClient;
+                    model: Transcript;
+                    outputState?: NotebookOutputState;
+                }
+            >;
+        };
+        const view = [...manager.views.values()].find(
+            (view) => view.client.manifest.id === manifests[0].id,
+        );
+        assert.ok(view);
+        const removedStreams = [...view.model.cells.values()]
+            .filter((cell) => !['queued', 'running', 'unknown'].includes(cell.record.state))
+            .flatMap((cell) =>
+                cell.outputs.flatMap((output) => (output.stream ? [output.stream] : [])),
+            );
+        assert.ok(removedStreams.length, 'Exercise clearing completed console output');
         await vscode.commands.executeCommand('r.interactive.clear', notebook.uri);
+        for (const stream of removedStreams) {
+            assert.strictEqual(
+                view.outputState?.get(stream.snapshot()),
+                undefined,
+                'Clearing cells must release their notebook delivery handles and buffers',
+            );
+        }
         assert.ok(
             notebook.getCells().some((cell) => cell.document.getText() === '# unfinished draft'),
         );
@@ -3541,69 +4388,262 @@ par(mfrow=c(1,1))`,
     });
     test('Workspace follows native focus and bound sources, and actions retain their displayed owner', async () => {
         const workspace = workspaceProvider;
+        let inspectedClient: AgentClient | undefined;
+        let agentRequestsTraced = false;
+        // Failure output also goes to files that the CI uploads only when the
+        // job fails, and passing runs delete them.
+        const diagnosticsBase = path.join(
+            extensionRoot,
+            '.vscode-test',
+            'user-data',
+            'interactive-tests',
+            'logs',
+            'test-diagnostics',
+            `workspace-focus-${new Date().toISOString().replace(/[:.]/g, '-')}`,
+        );
+        const reportFile = `${diagnosticsBase}.diagnostics.log`;
+        const processFile = `${diagnosticsBase}.processes.log`;
+        // This test has timed out on macOS while VS Code commands took seconds
+        // to return. Sample this extension host and, on macOS, a minimal
+        // renderer round trip and the processes from outside VS Code, so a
+        // failure shows which side stalled. The probe uses the original
+        // executeCommand and is not traced with the test's own commands.
+        const executeCommand = vscode.commands.executeCommand.bind(vscode.commands);
+        // Diagnostics are best effort: their own errors are reported with a
+        // failure and never fail the test.
+        const diagnosticsErrors: string[] = [];
+        const bestEffort = async <T>(name: string, action: () => T | Promise<T>) => {
+            try {
+                return await action();
+            } catch (error) {
+                diagnosticsErrors.push(`${name}: ${String(error)}`);
+                return undefined;
+            }
+        };
+        const sampler = new StallSampler({
+            probe:
+                process.platform === 'darwin'
+                    ? // The renderer's noop command makes the round trip without
+                      // changing state, such as a context key.
+                      () => executeCommand('noop')
+                    : undefined,
+        });
+        const monitor =
+            process.platform === 'darwin'
+                ? await bestEffort('start process monitor', () => startProcessMonitor(processFile))
+                : undefined;
+        await bestEffort('start sampler', () => sampler.start());
+        stopWorkspaceFocusSampling = async (failed) => {
+            sampler.stop();
+            const stopped = await bestEffort('stop process monitor', async () => {
+                await monitor?.stop();
+                return true;
+            });
+            if (failed) {
+                // The report was written before this cleanup.
+                diagnostics.appendAfterReport('cleanup', {
+                    processMonitor: monitor?.status() ?? null,
+                    diagnosticsErrors,
+                });
+            } else if (stopped) {
+                await bestEffort('remove diagnostics', () => {
+                    fs.rmSync(reportFile, { force: true });
+                    fs.rmSync(processFile, { force: true });
+                });
+            }
+        };
+        const diagnostics = new FailureDiagnostics(
+            'Workspace focus and displayed owner',
+            () => ({
+                agentRequestsTraced,
+                activeEditor: vscode.window.activeTextEditor?.document.uri.toString() ?? null,
+                activeNotebook: vscode.window.activeNotebookEditor?.notebook.uri.toString() ?? null,
+                notebookSession: vscode.window.activeNotebookEditor?.notebook.metadata
+                    .rSessionId as unknown,
+                owner: workspace().owner?.sessionId,
+                markerLength: workspace().data?.globalenv.workspace_marker?.length,
+                sessions: manifests.map(({ id, generation, status, rPid }) => ({
+                    id,
+                    generation,
+                    status,
+                    rPid,
+                })),
+                inspectionClient: inspectedClient
+                    ? {
+                          connected: inspectedClient.connected,
+                          control: inspectedClient.control,
+                          session: inspectedClient.manifest.id,
+                          generation: inspectedClient.manifest.generation,
+                          status: inspectedClient.manifest.status,
+                      }
+                    : null,
+            }),
+            { reportFile },
+        );
+        diagnostics.attach('extension host samples', () => sampler.snapshot());
+        diagnostics.attach('process monitor', () => monitor?.status() ?? null);
+        diagnostics.attach('diagnostics errors', () => diagnosticsErrors);
+        testDiagnostics = diagnostics;
+        const step = <T>(name: string, operation: () => PromiseLike<T>) =>
+            diagnostics.trace(name, operation);
+        // Time the VS Code commands, notebook edits, and agent requests made
+        // during each step, including those the extension makes, so that a slow
+        // step can be broken down. The wrappers only observe the original calls,
+        // and teardown removes them.
+        const restores: (() => void)[] = [];
+        // After a Mocha timeout this body keeps running past teardown, so a
+        // wrapper installed then would never be removed.
+        let tracingRestored = false;
+        restoreWorkspaceFocusTracing = () => {
+            tracingRestored = true;
+            for (const restore of restores.splice(0).reverse()) {
+                restore();
+            }
+        };
+        const traceCalls = <T extends object>(
+            owner: T,
+            key: keyof T & string,
+            name: (args: unknown[]) => string,
+        ): void => {
+            if (tracingRestored) {
+                return;
+            }
+            const target = owner as Record<string, unknown>;
+            const original = target[key] as (...args: unknown[]) => PromiseLike<unknown>;
+            target[key] = function (this: unknown, ...args: unknown[]) {
+                return diagnostics.trace(name(args), () => original.apply(this, args), {
+                    reportOnReject: false,
+                });
+            };
+            restores.push(() => {
+                target[key] = original;
+            });
+        };
+        traceCalls(vscode.commands, 'executeCommand', ([id, key]) =>
+            id === 'setContext' ? `command setContext ${String(key)}` : `command ${String(id)}`,
+        );
+        traceCalls(vscode.workspace, 'applyEdit', () => 'workspace.applyEdit');
+        // The extension is bundled separately from this test, so wrap the
+        // prototype of a client it created once a view exists.
+        const traceAgentRequests = (): void => {
+            if (agentRequestsTraced) {
+                return;
+            }
+            const manager = interactiveManager() as unknown as {
+                views: Map<string, { client: object }>;
+            };
+            const client = [...manager.views.values()][0]?.client;
+            if (!client) {
+                return;
+            }
+            traceCalls(
+                Object.getPrototypeOf(client) as { request: unknown },
+                'request',
+                ([method]) => `agent ${String(method)}`,
+            );
+            agentRequestsTraced = true;
+        };
         const nodes = async (): Promise<GlobalEnvItem[]> => {
             const provider = workspace();
-            const root = (await provider.getChildren()).find((item) => item.id === 'globalenv');
-            return (await provider.getChildren(root)) as GlobalEnvItem[];
+            const root = (await step('workspace roots', () => provider.getChildren())).find(
+                (item) => item.id === 'globalenv',
+            );
+            return (await step('workspace variables', () =>
+                provider.getChildren(root),
+            )) as GlobalEnvItem[];
         };
         const focus = async (index: number): Promise<void> => {
-            await vscode.commands.executeCommand('r.interactive.open', manifests[index]);
+            await step(`focus ${index}: r.interactive.open`, () =>
+                vscode.commands.executeCommand('r.interactive.open', manifests[index]),
+            );
+            traceAgentRequests();
             const notebook = vscode.workspace.notebookDocuments.find(
                 (doc) => doc.metadata.rSessionId === manifests[index].id,
             );
             assert.ok(notebook);
-            await vscode.commands.executeCommand(
-                'interactive.open',
-                { preserveFocus: false },
-                notebook.uri,
+            await step(`focus ${index}: interactive.open`, () =>
+                vscode.commands.executeCommand(
+                    'interactive.open',
+                    { preserveFocus: false },
+                    notebook.uri,
+                ),
             );
-            await vscode.commands.executeCommand('interactive.input.focus');
-            await until(
-                () =>
-                    workspace().owner?.sessionId ===
-                    `${manifests[index].id}:${manifests[index].generation}`,
+            await step(`focus ${index}: interactive.input.focus`, () =>
+                vscode.commands.executeCommand('interactive.input.focus'),
+            );
+            await step(`focus ${index}: owner`, () =>
+                until(
+                    () =>
+                        workspace().owner?.sessionId ===
+                        `${manifests[index].id}:${manifests[index].generation}`,
+                ),
             );
         };
         for (const index of [0, 1]) {
             await focus(index);
-            await vscode.commands.executeCommand(
-                'r.runSelection',
-                `workspace_marker <- rep(${index}, ${index + 1}); workspace_list <- list(owner = ${index})`,
+            await step(`session ${index}: r.runSelection`, () =>
+                vscode.commands.executeCommand(
+                    'r.runSelection',
+                    `workspace_marker <- rep(${index}, ${index + 1}); workspace_list <- list(owner = ${index})`,
+                ),
             );
-            await until(() => workspace().data?.globalenv.workspace_marker?.length === index + 1);
+            await step(`session ${index}: workspace marker`, () =>
+                until(() => workspace().data?.globalenv.workspace_marker?.length === index + 1),
+            );
         }
         await focus(0);
         const oldNode = (await nodes()).find((node) => node.label === 'workspace_marker');
         assert.ok(oldNode);
-        const source = await vscode.workspace.openTextDocument({
-            language: 'r',
-            content: 'workspace_marker',
-        });
-        await vscode.window.showTextDocument(source);
-        await vscode.commands.executeCommand('r.interactive.bindDocument');
+        const source = await step('open source document', () =>
+            vscode.workspace.openTextDocument({
+                language: 'r',
+                content: 'workspace_marker',
+            }),
+        );
+        await step('show source document', () => vscode.window.showTextDocument(source));
+        await step('bind source document', () =>
+            vscode.commands.executeCommand('r.interactive.bindDocument'),
+        );
         await focus(1);
-        await vscode.window.showTextDocument(source);
-        await until(() => workspace().owner === oldNode.owner);
+        await step('show source document', () => vscode.window.showTextDocument(source));
+        await step('bound source owner', () => until(() => workspace().owner === oldNode.owner));
         assert.strictEqual(workspace().data?.globalenv.workspace_marker.length, 1);
-        const list = (await nodes()).find((node) => node.label === 'workspace_list');
-        assert.ok(list);
+        // Focus changes and workspace notifications for the same owner invalidate
+        // child pages; the provider then discards in-flight replies and asks the
+        // tree to refetch. Refetch like the tree does, but only after such an
+        // invalidation, so an empty reply from a stable tree still fails.
         const provider = workspace();
-        const ownerBefore = provider.owner?.sessionId;
-        const generationBefore = (provider as unknown as { childPageGeneration: number })
-            .childPageGeneration;
-        const children = await provider.getChildren(list);
-        const ownerAfter = provider.owner?.sessionId;
-        const generationAfter = (provider as unknown as { childPageGeneration: number })
-            .childPageGeneration;
+        const invalidations: string[] = [];
+        let children: vscode.TreeItem[] = [];
+        for (let attempt = 1; ; attempt++) {
+            const list = (await nodes()).find((node) => node.label === 'workspace_list');
+            assert.ok(list);
+            assert.strictEqual(list.owner, oldNode.owner);
+            let invalidated = false;
+            const listener = provider.onDidChangeTreeData(() => {
+                invalidated = true;
+            });
+            try {
+                children = await step('workspace list children', () => provider.getChildren(list));
+            } finally {
+                listener.dispose();
+            }
+            if (!invalidated) {
+                break;
+            }
+            invalidations.push(`attempt ${attempt}: ${children.length} children`);
+            assert.ok(
+                attempt < 5,
+                `Workspace children were invalidated during every fetch: ${invalidations.join(', ')}`,
+            );
+        }
+        assert.strictEqual(provider.owner, oldNode.owner);
         assert.ok(
             children.some((child) => String(child.description).includes('0')),
             JSON.stringify({
                 expectedOwner: oldNode.owner?.sessionId,
-                itemOwner: list.owner?.sessionId,
-                ownerBefore,
-                ownerAfter,
-                generationBefore,
-                generationAfter,
+                owner: provider.owner?.sessionId,
+                invalidations,
                 displayedList: provider.data?.globalenv.workspace_list,
                 returnedChildren: children.map((child) => ({
                     label: child.label,
@@ -3612,17 +4652,26 @@ par(mfrow=c(1,1))`,
             }),
         );
         await focus(1);
-        await vscode.commands.executeCommand('r.workspaceViewer.remove', oldNode);
+        await step('remove displayed node', () =>
+            vscode.commands.executeCommand('r.workspaceViewer.remove', oldNode),
+        );
         const firstClient = new AgentClient(manifests[0]);
-        await firstClient.connect({ claim: false });
+        inspectedClient = firstClient;
+        await step('inspection client connect', () => firstClient.connect({ claim: false }));
         try {
             let removed = false;
             const deadline = Date.now() + 10000;
             while (!removed && Date.now() < deadline) {
-                removed = !((await firstClient.snapshot()).workspace as WorkspaceData | undefined)
-                    ?.globalenv.workspace_marker;
+                removed = !(
+                    (await step('removal snapshot', () => firstClient.snapshot())).workspace as
+                        | WorkspaceData
+                        | undefined
+                )?.globalenv.workspace_marker;
                 if (!removed) {
-                    await new Promise((resolve) => setTimeout(resolve, 50));
+                    await step(
+                        'removal poll interval',
+                        () => new Promise((resolve) => setTimeout(resolve, 50)),
+                    );
                 }
             }
             assert.ok(removed, 'Remove applies to the displayed node owner');
@@ -3635,10 +4684,14 @@ par(mfrow=c(1,1))`,
             firstClient.close();
         }
         // Closing/detaching an active view must not leave live-looking objects behind.
-        await vscode.commands.executeCommand('r.interactive.detach', manifests[1]);
+        await step('detach second session', () =>
+            vscode.commands.executeCommand('r.interactive.detach', manifests[1]),
+        );
         assert.strictEqual(workspace().owner, undefined);
         assert.deepStrictEqual(await nodes(), []);
-        await vscode.commands.executeCommand('r.interactive.open', manifests[0]);
+        await step('restore first session', () =>
+            vscode.commands.executeCommand('r.interactive.open', manifests[0]),
+        );
     });
     test('native toolbar actions target their notebook while another session is active', async () => {
         await vscode.commands.executeCommand('r.interactive.open', manifests[0]);
@@ -3748,26 +4801,91 @@ par(mfrow=c(1,1))`,
             manifest: manifests[1],
         } as vscode.QuickPickItem);
         const info = sinon.stub(vscode.window, 'showInformationMessage').resolves(undefined);
+        const displaysOf = (outputs: readonly vscode.NotebookCellOutput[]) =>
+            outputs
+                .flatMap((output) => output.items)
+                .filter((item) => item.mime === DISPLAY_MIME)
+                .map(
+                    (item) =>
+                        JSON.parse(Buffer.from(item.data).toString()) as Record<string, unknown>,
+                );
+        // Record when the stop notice and display updates reach the notebook, so
+        // a timeout reports which displays stayed running and what was pending.
+        const stopped = Date.now();
+        const timeline: string[] = [];
+        const changes = vscode.workspace.onDidChangeNotebookDocument((event) => {
+            if (event.notebook !== notebook) {
+                return;
+            }
+            const at = `${Date.now() - stopped}ms`;
+            for (const change of event.contentChanges) {
+                for (const cell of change.addedCells) {
+                    if (cell.metadata.rNoticeKind) {
+                        timeline.push(`${at} notice ${String(cell.metadata.rNoticeKind)}`);
+                    }
+                }
+            }
+            for (const change of event.cellChanges) {
+                const running =
+                    change.outputs && displaysOf(change.outputs).map((data) => data.running);
+                if (running?.length) {
+                    timeline.push(`${at} cell ${change.cell.index} running=${running.join(',')}`);
+                }
+            }
+        });
+        const displayDiagnostics = (): string => {
+            const manager = interactiveManager() as unknown as {
+                views: Map<
+                    string,
+                    {
+                        notebook: vscode.NotebookDocument;
+                        client: AgentClient;
+                        executions: Map<string, unknown>;
+                        outputQueue: {
+                            pending: Set<string>;
+                            running?: Promise<void>;
+                            timer?: NodeJS.Timeout;
+                            paused: number;
+                            disposed: boolean;
+                        };
+                    }
+                >;
+            };
+            const view = [...manager.views.values()].find((item) => item.notebook === notebook);
+            const queue = view?.outputQueue;
+            return [
+                `Timed out waiting for every display to stop running after ${Date.now() - stopped}ms`,
+                `displays: ${JSON.stringify(
+                    notebook.getCells().flatMap((cell) =>
+                        displaysOf(cell.outputs).map((data) => ({
+                            cell: cell.index,
+                            executionId: String(cell.metadata.rExecutionId),
+                            kind: data.kind,
+                            generation: data.generation,
+                            running: data.running,
+                            connected: data.connected,
+                        })),
+                    ),
+                )}`,
+                view
+                    ? `view: status=${view.client.manifest.status} connected=${view.client.connected} executions=${view.executions.size}`
+                    : 'view: none',
+                queue
+                    ? `queue: pending=${JSON.stringify([...queue.pending])} running=${queue.running !== undefined} timer=${queue.timer !== undefined} paused=${queue.paused} disposed=${queue.disposed}`
+                    : 'queue: none',
+                `timeline: ${timeline.join('; ') || 'none'}`,
+            ].join('\n');
+        };
         try {
             await vscode.commands.executeCommand('r.interactive.stop', notebook.uri);
             await until(() =>
                 notebook.getCells().some((cell) => cell.metadata.rNoticeKind === 'stopped'),
             );
             const displays = (): Record<string, unknown>[] =>
-                notebook
-                    .getCells()
-                    .flatMap((cell) => cell.outputs)
-                    .flatMap((output) => output.items)
-                    .filter((item) => item.mime === DISPLAY_MIME)
-                    .map(
-                        (item) =>
-                            JSON.parse(Buffer.from(item.data).toString()) as Record<
-                                string,
-                                unknown
-                            >,
-                    );
+                notebook.getCells().flatMap((cell) => displaysOf(cell.outputs));
             await until(
                 () => displays().length > 0 && displays().every((data) => data.running === false),
+                displayDiagnostics,
             );
             const ended = manifests[0].ended;
             assert.ok(typeof ended === 'number' && ended >= manifests[0].created);
@@ -3825,6 +4943,7 @@ par(mfrow=c(1,1))`,
                 client.close();
             }
         } finally {
+            changes.dispose();
             confirmation.restore();
             picker.restore();
             info.restore();
@@ -3832,9 +4951,55 @@ par(mfrow=c(1,1))`,
     });
 
     test('restart keeps the window, drafts, transcript, bindings and kernel through multiple R processes', async function () {
-        // Cold runtime installation, failed preflights and two R restarts can
-        // together exceed the suite timeout on CI; individual waits stay bounded.
-        this.timeout(120000);
+        if (process.platform === 'win32') {
+            this.skip();
+        }
+        const restartTimeouts = {
+            'cancelled restart': 30000,
+            'missing arf': 30000,
+            'missing host Node': 30000,
+            'missing Node override': 30000,
+            'missing tmux': 30000,
+            // Runtime preparation precedes supervisor launch, so even this
+            // failed restart can be the first to install bundled sess.
+            'failed tmux launch': 90000,
+            'coalesced restart': 90000,
+            'second restart': 60000,
+        };
+        // Keep the original two-minute allowance for transcript, settings,
+        // routing and exports, with separate restart budgets and 30s for cleanup.
+        this.timeout(
+            120000 + Object.values(restartTimeouts).reduce((sum, value) => sum + value, 0) + 30000,
+        );
+        const restartPhase = async (
+            name: keyof typeof restartTimeouts,
+            action: () => Thenable<unknown>,
+        ): Promise<void> => {
+            const started = Date.now();
+            const timeout = restartTimeouts[name];
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            console.log(`[restart test] Starting ${name} (budget ${timeout}ms)`);
+            try {
+                await Promise.race([
+                    Promise.resolve().then(action),
+                    new Promise<never>((_, reject) => {
+                        timer = setTimeout(
+                            () =>
+                                reject(
+                                    new Error(`Restart test phase "${name}" exceeded ${timeout}ms`),
+                                ),
+                            timeout,
+                        );
+                    }),
+                ]);
+                console.log(`[restart test] Completed ${name} in ${Date.now() - started}ms`);
+            } catch (error) {
+                console.error(`[restart test] Failed ${name} after ${Date.now() - started}ms`);
+                throw error;
+            } finally {
+                clearTimeout(timer);
+            }
+        };
         const original = manifests[1];
         await vscode.commands.executeCommand('r.interactive.detach', original);
         const created = sinon.spy(vscode.notebooks, 'createNotebookController');
@@ -3940,7 +5105,9 @@ par(mfrow=c(1,1))`,
         try {
             // A cancelled restart must leave the process and transcript alone.
             confirmation.resolves(undefined);
-            await vscode.commands.executeCommand('r.interactive.restart', notebook.uri);
+            await restartPhase('cancelled restart', () =>
+                vscode.commands.executeCommand('r.interactive.restart', notebook.uri),
+            );
             assert.strictEqual(notebook.cellCount, oldCount);
             assert.strictEqual(notebook.metadata.rGeneration, original.generation);
             confirmation.resolves('Restart Session' as unknown as vscode.MessageItem);
@@ -3971,7 +5138,9 @@ par(mfrow=c(1,1))`,
                               /* Leave the nonmodal warning open. */
                           }),
                 );
-                await vscode.commands.executeCommand('r.interactive.restart', notebook.uri);
+                await restartPhase('missing arf', () =>
+                    vscode.commands.executeCommand('r.interactive.restart', notebook.uri),
+                );
                 assert.ok(
                     confirmation.args.some((args) =>
                         args[0].includes('The current R session has not been stopped.'),
@@ -4002,7 +5171,9 @@ par(mfrow=c(1,1))`,
             executable = sinon
                 .stub(process, 'execPath')
                 .value(path.join(root, 'removed-host-runtime'));
-            await vscode.commands.executeCommand('r.interactive.restart', notebook.uri);
+            await restartPhase('missing host Node', () =>
+                vscode.commands.executeCommand('r.interactive.restart', notebook.uri),
+            );
             sinon.assert.calledOnce(interactiveErrors);
             assert.match(interactiveErrors.firstCall.args[0], /Reload VS Code/);
             assert.strictEqual(notebook.cellCount, oldCount);
@@ -4020,7 +5191,9 @@ par(mfrow=c(1,1))`,
                     path.join(root, 'missing-restart-node'),
                     vscode.ConfigurationTarget.Global,
                 );
-            await vscode.commands.executeCommand('r.interactive.restart', notebook.uri);
+            await restartPhase('missing Node override', () =>
+                vscode.commands.executeCommand('r.interactive.restart', notebook.uri),
+            );
             sinon.assert.calledOnce(interactiveErrors);
             assert.match(interactiveErrors.firstCall.args[0], /r\.interactive\.nodePath/);
             assert.strictEqual(notebook.cellCount, oldCount);
@@ -4039,7 +5212,9 @@ par(mfrow=c(1,1))`,
             const previousPath = process.env.PATH;
             try {
                 process.env.PATH = root;
-                await vscode.commands.executeCommand('r.interactive.restart', notebook.uri);
+                await restartPhase('missing tmux', () =>
+                    vscode.commands.executeCommand('r.interactive.restart', notebook.uri),
+                );
             } finally {
                 process.env.PATH = previousPath;
             }
@@ -4064,7 +5239,9 @@ par(mfrow=c(1,1))`,
             );
             try {
                 process.env.PATH = `${supervisorBin}${path.delimiter}${previousPath ?? ''}`;
-                await vscode.commands.executeCommand('r.interactive.restart', notebook.uri);
+                await restartPhase('failed tmux launch', () =>
+                    vscode.commands.executeCommand('r.interactive.restart', notebook.uri),
+                );
             } finally {
                 process.env.PATH = previousPath;
             }
@@ -4096,10 +5273,12 @@ par(mfrow=c(1,1))`,
             }
             confirmation.resetHistory();
             errors.resetHistory();
-            await Promise.all([
-                vscode.commands.executeCommand('r.interactive.restart', notebook.uri),
-                vscode.commands.executeCommand('r.interactive.restart', notebook.uri),
-            ]);
+            await restartPhase('coalesced restart', () =>
+                Promise.all([
+                    vscode.commands.executeCommand('r.interactive.restart', notebook.uri),
+                    vscode.commands.executeCommand('r.interactive.restart', notebook.uri),
+                ]),
+            );
             sinon.assert.calledOnce(confirmation);
             sinon.assert.notCalled(interactiveErrors);
             sinon.assert.notCalled(kernels);
@@ -4132,7 +5311,7 @@ par(mfrow=c(1,1))`,
             assert.strictEqual(notebook.metadata.rGeneration, config.generation);
             assert.deepStrictEqual(config.previousGenerations, [original.generation]);
             assert.notStrictEqual(config.library, path.join(root, 'library'));
-            assert.notStrictEqual(config.resources, path.join(process.cwd(), 'R'));
+            assert.notStrictEqual(config.resources, path.join(extensionRoot, 'R'));
             assert.strictEqual(config.maxOutputBytes, 1.5 * 1024 * 1024);
             assert.strictEqual(config.maxJournalBytes, 24 * 1024 * 1024);
             assert.strictEqual(config.maxAssetBytes, 96 * 1024 * 1024);
@@ -4213,7 +5392,9 @@ par(mfrow=c(1,1))`,
                     .getConfiguration('r')
                     .update(limitSettings[index], value, vscode.ConfigurationTarget.Global);
             }
-            await vscode.commands.executeCommand('r.interactive.restart', notebook.uri);
+            await restartPhase('second restart', () =>
+                vscode.commands.executeCommand('r.interactive.restart', notebook.uri),
+            );
             assertNodeLaunched(replacement.log);
             const restartedConfig = JSON.parse(
                 fs.readFileSync(path.join(root, original.id, 'config.json'), 'utf8'),
@@ -4327,6 +5508,7 @@ par(mfrow=c(1,1))`,
         }
     });
     suite('bulk session management', () => {
+        const bulkResources = new TestResources(['client', 'detach'] as const);
         const bulk: SessionManifest[] = [];
         let other: AgentClient;
         let notebook: vscode.NotebookDocument;
@@ -4341,7 +5523,7 @@ par(mfrow=c(1,1))`,
                 storage: path.join(root, id),
                 library: path.join(root, 'library'),
                 rPath: 'R',
-                resources: path.join(process.cwd(), 'R'),
+                resources: path.join(extensionRoot, 'R'),
                 provider: 'arf',
                 arfPath: process.env.ARF_PATH ?? 'arf',
                 supervision: 'detached',
@@ -4357,11 +5539,17 @@ par(mfrow=c(1,1))`,
             await until(() => manifest.status === 'idle');
             return manifest;
         };
-        suiteSetup(async () => {
+        suiteSetup(async function () {
+            // Four arf sessions start one after another; slow macOS runners can
+            // need more than the 60 second default before the shared notebook runs.
+            this.timeout(180000);
+            // Do not depend on earlier lifecycle tests (including Unix-only restart) stopping R.
+            await Promise.all(agents.map((agent) => agent.close()));
             for (let i = 0; i < 4; i++) {
                 await start();
             }
             other = new AgentClient(bulk[2]);
+            bulkResources.add('client', 'other-window client', () => other.close());
             await other.connect();
             await vscode.commands.executeCommand('r.interactive.open', bulk[0]);
             const opened = vscode.workspace.notebookDocuments.find(
@@ -4369,6 +5557,9 @@ par(mfrow=c(1,1))`,
             );
             assert.ok(opened);
             notebook = opened;
+            bulkResources.add('detach', 'bulk notebook', () =>
+                vscode.commands.executeCommand('r.interactive.detach', notebook.uri),
+            );
             const edit = new vscode.WorkspaceEdit();
             edit.set(notebook.uri, [
                 vscode.NotebookEdit.insertCells(0, [
@@ -4388,10 +5579,7 @@ par(mfrow=c(1,1))`,
             windowCount = vscode.workspace.notebookDocuments.length;
         });
         suiteTeardown(async () => {
-            other?.close();
-            if (notebook) {
-                await vscode.commands.executeCommand('r.interactive.detach', notebook.uri);
-            }
+            await bulkResources.dispose();
         });
         test('cancelling the multi-select picker or all-session confirmation leaves every session alive', async () => {
             const picker = sinon.stub(vscode.window, 'showQuickPick').resolves(undefined);
@@ -4532,10 +5720,46 @@ par(mfrow=c(1,1))`,
             }
         ).savedConnections;
         const temporary: { agent: SessionAgent; manifest: SessionManifest }[] = [];
-        const before = new Set(vscode.window.tabGroups.all.flatMap((group) => group.tabs));
+        // This test has timed out on macOS without showing which step stalled.
+        // The IDs are recorded before each agent starts, and the notebooks
+        // once found, since the first one's metadata is reset later.
+        const ids: string[] = [];
+        const notebooks: vscode.NotebookDocument[] = [];
+        const sessionState = () => ({
+            sessions: ids.map((id) => ({
+                id,
+                status: temporary.find(({ manifest }) => manifest.id === id)?.manifest.status,
+                notebooks: vscode.workspace.notebookDocuments
+                    .filter((doc) => doc.metadata.rSessionId === id)
+                    .map((doc) => doc.uri.toString()),
+                saved: saved.get(id)?.notebookUri ?? null,
+            })),
+            foundNotebooks: notebooks.map((doc) => ({
+                uri: doc.uri.toString(),
+                session: (doc.metadata.rSessionId as string | undefined) ?? null,
+            })),
+            activeNotebook: vscode.window.activeNotebookEditor?.notebook.uri.toString() ?? null,
+        });
+        // The cleanup detaches the sessions, which deletes their saved URIs,
+        // and closes their notebooks, so the state is also saved when the body
+        // throws, before the cleanup. After a Mocha timeout, which does not
+        // reject the pending step, only the state at the report is available.
+        // The stages show where the test or its cleanup stopped.
+        let stateAtFailure: ReturnType<typeof sessionState> | undefined;
+        const diagnostics = new FailureDiagnostics('Stale saved URI', () => ({
+            atFailure: stateAtFailure ?? null,
+            atReport: sessionState(),
+        }));
+        testDiagnostics = diagnostics;
+        // Teardown reports the latest stages once, so that a cleanup step that
+        // stalls after an earlier rejection is still recorded.
+        const step = <T>(name: string, operation: () => PromiseLike<T>) =>
+            diagnostics.trace(name, operation, { reportOnReject: false });
+        const before = snapshotTabs();
         try {
             for (let i = 0; i < 2; i++) {
                 const id = randomUUID();
+                ids.push(id);
                 const agent = new SessionAgent({
                     id,
                     generation: randomUUID(),
@@ -4544,7 +5768,7 @@ par(mfrow=c(1,1))`,
                     storage: path.join(root, id),
                     rPath: 'R',
                     library: path.join(root, 'library'),
-                    resources: path.join(process.cwd(), 'R'),
+                    resources: path.join(extensionRoot, 'R'),
                     provider: 'arf',
                     arfPath: process.env.ARF_PATH ?? 'arf',
                     supervision: 'test',
@@ -4553,9 +5777,9 @@ par(mfrow=c(1,1))`,
                     maxOutputBytes: 1048576,
                     maxJournalBytes: 16777216,
                 });
-                const manifest = await agent.start();
+                const manifest = await step(`session ${i}: agent start`, () => agent.start());
                 temporary.push({ agent, manifest });
-                await manager.open(manifest);
+                await step(`session ${i}: open`, () => manager.open(manifest));
             }
             const [first, second] = temporary.map(({ manifest }) =>
                 vscode.workspace.notebookDocuments.find(
@@ -4563,15 +5787,18 @@ par(mfrow=c(1,1))`,
                 ),
             );
             assert.ok(first && second);
-            await vscode.commands.executeCommand('r.interactive.detach', first.uri);
+            notebooks.push(first, second);
+            await step('detach first session', () =>
+                vscode.commands.executeCommand('r.interactive.detach', first.uri),
+            );
             const reset = new vscode.WorkspaceEdit();
             reset.set(first.uri, [vscode.NotebookEdit.updateNotebookMetadata({})]);
-            await vscode.workspace.applyEdit(reset);
+            await step('reset first notebook metadata', () => vscode.workspace.applyEdit(reset));
             saved.set(temporary[0].manifest.id, {
                 id: temporary[0].manifest.id,
                 notebookUri: second.uri.toString(),
             });
-            await manager.open(temporary[0].manifest);
+            await step('reopen first session', () => manager.open(temporary[0].manifest));
             assert.strictEqual(second.metadata.rSessionId, temporary[1].manifest.id);
             const reopened = vscode.workspace.notebookDocuments.find(
                 (doc) => doc.metadata.rSessionId === temporary[0].manifest.id,
@@ -4581,16 +5808,22 @@ par(mfrow=c(1,1))`,
                 saved.get(temporary[0].manifest.id)?.notebookUri,
                 saved.get(temporary[1].manifest.id)?.notebookUri,
             );
-        } finally {
-            for (const { agent, manifest } of temporary) {
-                await vscode.commands.executeCommand('r.interactive.detach', manifest);
-                await agent.close();
+        } catch (error) {
+            try {
+                stateAtFailure = sessionState();
+            } catch {
+                // The diagnostics must not replace the failure.
             }
-            await vscode.window.tabGroups.close(
-                vscode.window.tabGroups.all
-                    .flatMap((group) => group.tabs)
-                    .filter((tab) => !before.has(tab)),
-                true,
+            throw error;
+        } finally {
+            for (const [i, { agent, manifest }] of temporary.entries()) {
+                await step(`cleanup ${i}: detach`, () =>
+                    vscode.commands.executeCommand('r.interactive.detach', manifest),
+                );
+                await step(`cleanup ${i}: agent close`, () => agent.close());
+            }
+            await step('cleanup: close tabs', () =>
+                vscode.window.tabGroups.close(tabsOpenedSince(before), true),
             );
         }
     });
@@ -4645,12 +5878,15 @@ async function stopLanguageClient(client: LanguageClient): Promise<void> {
         await client.stop(10000);
     } catch (error) {
         // R's language server can close on shutdown before the client's exit
-        // notification is written. The client has already completed cleanup.
+        // notification is written (EPIPE), or, as seen on Windows, before its
+        // shutdown response arrives. The client has already completed cleanup.
+        // Match by code: the extension bundles its own vscode-languageclient,
+        // so its ResponseError is not an instance of the class imported here.
         if (
             client.state === State.Stopped &&
             error instanceof Error &&
             'code' in error &&
-            error.code === 'EPIPE'
+            (error.code === ErrorCodes.PendingResponseRejected || error.code === 'EPIPE')
         ) {
             return;
         }
@@ -4725,10 +5961,82 @@ suite('Interactive language client cleanup', () => {
         }
     });
 
+    test('accepts the server closing before it answers shutdown', async () => {
+        const connections: Array<{ dispose(): void }> = [];
+        const server = net.createServer((socket) => {
+            const connection = createMessageConnection(
+                new StreamMessageReader(socket),
+                new StreamMessageWriter(socket),
+            );
+            connections.push(connection);
+            connection.onRequest('initialize', () => ({ capabilities: {} }));
+            // Close without replying, leaving the client's shutdown request pending.
+            connection.onRequest('shutdown', () => {
+                socket.destroy();
+                return new Promise<never>(() => undefined);
+            });
+            connection.listen();
+        });
+        await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+        const socket = net.connect((server.address() as net.AddressInfo).port, '127.0.0.1');
+        const channel = vscode.window.createOutputChannel('Test language client cleanup', {
+            log: true,
+        });
+        const client = new LanguageClient(
+            'cleanup-test',
+            'Cleanup test',
+            () =>
+                Promise.resolve({
+                    reader: new StreamMessageReader(socket),
+                    writer: new StreamMessageWriter(socket),
+                }),
+            { documentSelector: [], outputChannel: channel },
+        );
+        try {
+            await client.start();
+            await stopLanguageClient(client);
+            assert.strictEqual(client.state, State.Stopped);
+        } finally {
+            socket.destroy();
+            connections.forEach((connection) => connection.dispose());
+            await new Promise<void>((resolve) => server.close(() => resolve()));
+            channel.dispose();
+        }
+    });
+
+    test('accepts a pending shutdown rejected by the extension bundle', async () => {
+        // The extension bundles vscode-languageclient, so its clients reject with
+        // a ResponseError class that is distinct from the one this test imports.
+        class BundledResponseError extends Error {
+            constructor(
+                readonly code: number,
+                message: string,
+            ) {
+                super(message);
+            }
+        }
+        const client = {
+            state: State.Stopped,
+            stop: () =>
+                Promise.reject(
+                    new BundledResponseError(
+                        ErrorCodes.PendingResponseRejected,
+                        'Pending response rejected since connection got disposed',
+                    ),
+                ),
+        } as unknown as LanguageClient;
+        await stopLanguageClient(client);
+    });
+
     test('does not suppress unrelated shutdown failures or an unstopped client', async () => {
         const error = Object.assign(new Error('Socket shutdown failed'), { code: 'EPIPE' });
+        const pending = new ResponseError(
+            ErrorCodes.PendingResponseRejected,
+            'Pending response rejected since connection got disposed',
+        );
         for (const [state, failure] of [
             [State.Running, error],
+            [State.Running, pending],
             [State.Stopped, new Error('Unexpected shutdown failure')],
             [State.Stopped, new Error('Stopping the server timed out')],
         ] as const) {

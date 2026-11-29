@@ -1,0 +1,24 @@
+name: Set up test tools
+description: >-
+  Install arf, R, pnpm, Node.js and the locked npm dependencies. R packages are
+  not installed yet, so sess bootstrap checks can run in this base environment.
+runs:
+  using: composite
+  steps:
+    # src/test/node/mise.toml and mise.lock pin the arf version and its
+    # checksums. Run before setup-r: on Windows, the Rtools curl it puts on PATH
+    # breaks mise-action's packslip download (jdx/mise-action#743).
+    - name: Install arf for Interactive tests
+      uses: jdx/mise-action@90f833d396d0cc3674b631d2d225e306476c303a # v5.2.10
+      with:
+        working_directory: src/test/node
+    - uses: r-lib/actions/setup-r@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05 # v2
+      with:
+        use-public-rspm: true
+    - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      with:
+        node-version: 24
+        cache: 'pnpm'
+    - run: pnpm install --frozen-lockfile
+      shell: bash

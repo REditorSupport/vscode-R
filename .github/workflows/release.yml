@@ -1,18 +1,29 @@
 name: release
 
-# runs when a tag v* is pushed
-# releases the extension to GitHub and the vscode marketplace
+# Runs when a tag v* is pushed (stable release) or on the daily schedule /
+# manual dispatch on main (Marketplace and Open VSX pre-release).
+# Stable and pre-release publishing live in a single workflow file so Open VSX
+# Trusted Publishing (which allows one workflow file per extension) covers both.
 
 on:
   push:
     tags:
       - "v*"
+  schedule:
+    - cron: '23 3 * * *'
+  workflow_dispatch:
 
-env:
-  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+concurrency:
+  group: ${{ github.event_name == 'push' && format('stable-publishing-{0}', github.ref) || 'marketplace-pre-release' }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
 
 jobs:
   check-version:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -32,6 +43,11 @@ jobs:
 
   release:
     name: Release
+    if: github.event_name == 'push'
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    # Independent of the registry jobs so the VSIX stays available as a
+    # fallback when a registry is down.
     needs: verify
     runs-on: ubuntu-latest
     permissions:
@@ -47,22 +63,47 @@ jobs:
       - name: Create release
         run: |
           VERSION=${GITHUB_REF#refs/tags/v}
-          mv artifacts/vscode-R.vsix "artifacts/r-$VERSION.vsix"
-          gh release create "v$VERSION" "artifacts/r-$VERSION.vsix" \
-            --title "v$VERSION" \
-            --notes "Release v$VERSION" \
-            --generate-notes
+          ASSET="r-$VERSION.vsix"
+          mv artifacts/vscode-R.vsix "artifacts/$ASSET"
+          if RELEASE=$(gh release view "v$VERSION" --json isDraft,assets 2>/dev/null); then
+            # A previous attempt may have created the release without the asset.
+            # Keep a completed asset: --clobber deletes it before uploading, so
+            # a failed upload would remove the existing download.
+            if jq -e --arg name "$ASSET" \
+              '.assets | any(.name == $name and .state == "uploaded")' \
+              <<<"$RELEASE" >/dev/null; then
+              echo "Release v$VERSION already has $ASSET; skipping the upload."
+            else
+              echo "Release v$VERSION already exists; uploading $ASSET."
+              # --clobber replaces an incomplete asset with the same name.
+              gh release upload "v$VERSION" "artifacts/$ASSET" --clobber
+            fi
+            # gh release create uploads assets to a draft before publishing it,
+            # so an interrupted attempt can leave the release as a draft.
+            if [ "$(jq -r .isDraft <<<"$RELEASE")" = "true" ]; then
+              echo "Release v$VERSION is a draft; publishing it."
+              gh release edit "v$VERSION" --draft=false
+            fi
+          else
+            gh release create "v$VERSION" "artifacts/$ASSET" \
+              --title "v$VERSION" \
+              --notes "Release v$VERSION" \
+              --generate-notes
+          fi
 
-  publish:
-    name: Publish
+  publish-vs-marketplace:
+    name: Publish to Visual Studio Marketplace
+    if: github.event_name == 'push'
+    environment: vs-marketplace
+    permissions:
+      contents: read
+      id-token: write
     timeout-minutes: 30
     runs-on: ubuntu-latest
-    needs:
-      - verify
-      - release
+    needs: verify
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
@@ -74,6 +115,126 @@ jobs:
           name: vscode-R.vsix
           path: artifacts/
       - name: Publish to Visual Studio Marketplace
-        run: pnpm exec vsce publish -p ${{ secrets.VSCE_TOKEN }} --packagePath artifacts/*.vsix
+        run: pnpm exec vsce publish --oidc --skip-duplicate --packagePath artifacts/*.vsix
+
+  publish-open-vsx:
+    name: Publish to Open VSX Registry
+    if: github.event_name == 'push'
+    environment: open-vsx
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    needs: verify
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: 'pnpm'
+      - run: pnpm install --frozen-lockfile
+      - name: Download artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vscode-R.vsix
+          path: artifacts/
       - name: Publish to Open VSX Registry
-        run: pnpm exec ovsx publish -p ${{ secrets.OPEN_VSX_TOKEN }} --packagePath artifacts/*.vsix
+        run: pnpm exec ovsx publish --trusted-publishing --skip-duplicate --packagePath artifacts/*.vsix
+
+  prerelease-prepare:
+    if: github.event_name != 'push' && github.repository == 'REditorSupport/vscode-R' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      publish: ${{ steps.previous.outputs.publish }}
+      date: ${{ steps.previous.outputs.date }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - name: Check publication history
+        id: previous
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Scheduled runs skip publication when only CI, test, or other
+          # development files changed since the last published SHA.
+          PRERELEASE_PATH_FILTER: 'true'
+        run: |
+          node .github/scripts/marketplace-pre-release-history.js
+
+  prerelease-verify:
+    needs: prerelease-prepare
+    if: needs.prerelease-prepare.outputs.publish == 'true'
+    uses: ./.github/workflows/main.yml
+    with:
+      prerelease-date: ${{ needs.prerelease-prepare.outputs.date }}
+
+  prerelease-publish-vs-marketplace:
+    environment: vs-marketplace
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    needs:
+      - prerelease-prepare
+      - prerelease-verify
+    if: github.event_name != 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: 'pnpm'
+      - run: pnpm install --frozen-lockfile
+      - name: Download verified pre-release
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vscode-R.vsix
+          path: artifacts/
+      - name: Recheck publication eligibility
+        id: eligibility
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node .github/scripts/marketplace-pre-release-history.js
+      - name: Publish to Visual Studio Marketplace
+        if: steps.eligibility.outputs.publish == 'true'
+        run: pnpm exec vsce publish --oidc --pre-release --skip-duplicate --packagePath artifacts/vscode-R.vsix
+
+  prerelease-publish-open-vsx:
+    environment: open-vsx
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    needs:
+      - prerelease-prepare
+      - prerelease-verify
+    if: github.event_name != 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: 'pnpm'
+      - run: pnpm install --frozen-lockfile
+      - name: Download verified pre-release
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vscode-R.vsix
+          path: artifacts/
+      - name: Recheck publication eligibility
+        id: eligibility
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node .github/scripts/marketplace-pre-release-history.js
+      - name: Publish to Open VSX Registry
+        if: steps.eligibility.outputs.publish == 'true'
+        run: pnpm exec ovsx publish --trusted-publishing --skip-duplicate --packagePath artifacts/vscode-R.vsix

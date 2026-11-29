@@ -1,26 +1,26 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { execFile } from 'child_process';
-import { promisify } from 'util';
 import { randomBytes } from 'crypto';
 import { atomicJson } from '../journal';
-import { AgentSettings, object, Submission } from '../protocol';
+import { AgentSettings, ArfRegistryEnvironment, object, Submission } from '../protocol';
 import {
     BackendCapabilities,
     BackendEvent,
     ClientReply,
+    DispatchNotSentError,
     InputReply,
     InspectionRequest,
     ResizePlotRequest,
     SessionBackend,
+    socketInspectionMethod,
 } from '../backend';
 import { SessBridge } from './sessBridge';
 import { SessGraphics } from './sessGraphics';
 import { Arf } from './arf';
 import { rString } from './rCode';
+import { exposeInspectionExpression } from './arfInspection';
 
-const run = promisify(execFile);
 export interface SessOptions {
     frontend: 'r' | 'arf';
     ownership: 'managed' | 'adopted';
@@ -29,6 +29,10 @@ export interface SessOptions {
     resources: string;
     arfPath?: string;
     arfEndpoint?: string;
+    arfSessionId?: string;
+    arfPid?: number;
+    arfDiscoveryDirectory?: string;
+    arfRegistryEnvironment?: ArfRegistryEnvironment;
     plotBackend: 'auto' | 'jgd' | 'standard';
 }
 
@@ -70,7 +74,10 @@ export class SessBackend implements SessionBackend {
             tables: true,
             html: true,
             inspection: true,
-            interrupt: process.platform !== 'win32',
+            // Whether a slow inspection is stopped at its deadline, which needs
+            // arf handler calls. An adopted session is known only after attaching.
+            inspectionDeadline: options.ownership === 'managed',
+            interrupt: true,
             jgd: false,
             plotResize: false,
             restart: options.ownership === 'managed',
@@ -114,6 +121,9 @@ export class SessBackend implements SessionBackend {
             output,
             this.token,
             (message, channel) => this.runtimeEvent(message, channel),
+            { sessionId: options.arfSessionId, pid: options.arfPid },
+            options.arfDiscoveryDirectory,
+            options.arfRegistryEnvironment,
         );
     }
     onEvent(listener: (event: BackendEvent) => void): () => void {
@@ -142,20 +152,26 @@ export class SessBackend implements SessionBackend {
         return (this.startup ??= this.startRuntime());
     }
     private async startRuntime(): Promise<void> {
-        const libraries = await run(
-            this.options.rPath,
-            ['--vanilla', '--slave', '-e', 'cat(.libPaths(), sep="\\n")'],
-            { timeout: 15000 },
-        );
-        if (this.closed) {
-            throw new Error('Backend disposed during startup');
-        }
-        const support = libraries.stdout.trim().split(/\r?\n/).filter(Boolean);
         await this.bridge.start();
         if (this.closed) {
             throw new Error('Backend disposed during startup');
         }
-        await this.graphics.start();
+        // arf runs the project's startup files once. The separate graphics processes
+        // can then use its library order without sourcing those files themselves.
+        await this.frontend.start(
+            { ...process.env, SESS_ENDPOINT: this.bridge.endpoint, JGD_SOCKET: '' },
+            exposeInspectionExpression(this.options.library),
+        );
+        const hostLibraries = await this.graphics.start(async () => {
+            const { libraryPaths, rHome } = await this.frontend.rEnvironment();
+            return {
+                rPath:
+                    rHome && path.isAbsolute(rHome)
+                        ? path.join(rHome, 'bin', process.platform === 'win32' ? 'R.exe' : 'R')
+                        : this.options.rPath,
+                libraryPaths: [...libraryPaths, this.options.library],
+            };
+        });
         if (this.closed) {
             this.graphics.dispose();
             throw new Error('Backend disposed during startup');
@@ -164,21 +180,26 @@ export class SessBackend implements SessionBackend {
         this.capabilities.plotResize = this.graphics.enabled;
         const bootstrap = path.join(this.runtime, 'bootstrap.json');
         atomicJson(bootstrap, {
-            sess: path.join(this.runtime, 'sess.sock'),
+            sess: this.bridge.endpoint,
             jgd: this.graphics.endpoint,
             token: this.token,
             useJgd: this.graphics.enabled,
         });
+        // renv can overwrite these variables in arf. Its host-only support packages
+        // remain reachable with the library environment inherited by the agent.
+        const libraryEnv = ['R_LIBS', 'R_LIBS_USER', 'R_LIBS_SITE'].map((name) => {
+            const value = process.env[name];
+            return `${name}=${value === undefined ? 'NA_character_' : rString(value)}`;
+        });
+        const support = hostLibraries
+            ? `support_libraries=c(${hostLibraries.map(rString).join(',')})`
+            : `host_library_env=c(${libraryEnv.join(',')})`;
         const code =
             `base::source(${rString(path.join(this.options.resources, 'interactive-worker.R'))}, local=base::new.env(parent=base::baseenv()))$value(` +
-            `${rString(this.options.library)}, ${rString(bootstrap)}, c(${support.map(rString).join(',')}), managed=${this.ownership === 'managed' ? 'TRUE' : 'FALSE'})`;
-        await this.frontend.start(code, {
-            ...process.env,
-            SESS_ENDPOINT: path.join(this.runtime, 'sess.sock'),
-            JGD_SOCKET: this.graphics.endpoint,
-        });
+            `${rString(this.options.library)}, ${rString(bootstrap)}, ${support}, managed=${this.ownership === 'managed' ? 'TRUE' : 'FALSE'})`;
+        await this.frontend.bootstrap(code);
     }
-    async dispatch(submission: Submission): Promise<void> {
+    async dispatch(submission: Submission, options?: { signal?: AbortSignal }): Promise<void> {
         await this.startup;
         if (this.closed) {
             throw new Error('Backend is disposed');
@@ -187,14 +208,25 @@ export class SessBackend implements SessionBackend {
         this.completion = undefined;
         this.stderrFlushed = false;
         this.outputDrained = false;
-        await this.frontend.dispatch(submission);
+        try {
+            await this.frontend.dispatch(submission, options?.signal);
+        } catch (error) {
+            if (error instanceof DispatchNotSentError) {
+                this.current = undefined;
+            }
+            throw error;
+        }
         this.outputDrained = true;
         if (this.ownership === 'adopted' && this.completion) {
             this.finish(this.completion);
         }
     }
     inspect(request: InspectionRequest): Promise<unknown> {
-        return this.bridge.request(request.method, request.params, request.timeout ?? 5000);
+        // An adopted session that does not publish the handlers keeps the socket,
+        // as do the methods that are never published.
+        return this.frontend.callsInspection() && !socketInspectionMethod(request.method)
+            ? this.frontend.inspect(request)
+            : this.bridge.request(request.method, request.params, request.timeout ?? 5000);
     }
     replyInput(_reply: InputReply): Promise<void> {
         return Promise.reject(
@@ -208,13 +240,12 @@ export class SessBackend implements SessionBackend {
         return Promise.resolve();
     }
     interrupt(): Promise<void> {
-        this.frontend.process.interrupt();
-        return Promise.resolve();
+        return this.frontend.interrupt();
     }
     async stop(options?: { force?: boolean }): Promise<void> {
         // Stop may arrive after the control endpoint opens but before R is spawned.
         await this.startup;
-        await this.frontend.process.stop(options?.force);
+        await this.frontend.stop(options?.force);
     }
     resizePlot(request: ResizePlotRequest): Promise<void> {
         this.graphics.resize(request);
@@ -230,16 +261,21 @@ export class SessBackend implements SessionBackend {
         this.orderedEvents.clear();
         this.bufferedBytes = 0;
         this.bufferedEventBytes = 0;
+        let released = false;
         try {
             if (this.ownership === 'adopted') {
                 // Best effort through the existing bridge, without evaluating user code or interrupting R.
                 await this.bridge.request('interactive_stop', {}, 500).catch(() => undefined);
             }
+            await this.frontend.dispose();
+            released = true;
         } finally {
-            this.frontend.dispose();
             this.graphics.dispose();
             this.bridge.dispose();
-            fs.rmSync(this.runtime, { recursive: true, force: true });
+            // A managed R whose exit is unconfirmed may still use these files.
+            if (released) {
+                fs.rmSync(this.runtime, { recursive: true, force: true });
+            }
         }
     }
     private runtimeEvent(message: Record<string, unknown>, channel?: string): void {
@@ -259,6 +295,7 @@ export class SessBackend implements SessionBackend {
                 break;
             case 'ready':
                 this.frontend.ready = true;
+                this.capabilities.inspectionDeadline = this.frontend.callsInspection();
                 this.emit({
                     type: 'ready',
                     capabilities: { ...this.capabilities },
@@ -394,6 +431,7 @@ export class SessBackend implements SessionBackend {
             return;
         }
         this.graphics.flush(executionId);
+        this.frontend.finished(executionId);
         this.current = undefined;
         this.completion = undefined;
         this.emit({

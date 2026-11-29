@@ -10,6 +10,7 @@ connect(
   plot_backend = c("auto", "jgd", "httpgd", "standard", "native"),
   attachment_id = NULL,
   auto_activate = TRUE,
+  allow_jgd = TRUE,
   track_variables = NULL
 )
 }
@@ -24,18 +25,19 @@ If NULL, uses SESS_ENDPOINT, then SESS_DISCOVERY_FILE.}
 
 \item{attachment_id}{Optional opaque identifier supplied by an external
 terminal integration to correlate this attachment with its preparation.
-It must be 1-128 ASCII characters from \code{A-Z}, \code{a-z}, \code{0-9},
-\code{_}, and \code{-}. It is not an authentication token or an exclusive
-ownership claim.}
+It must be 1-128 ASCII characters from \code{A-Z}, \code{a-z}, \code{0-9}, \code{_}, and \code{-}.
+It is not an authentication token or an exclusive ownership claim.}
 
 \item{auto_activate}{Logical. Whether vscode-R should select this attachment
 automatically. \code{FALSE} requires \code{attachment_id}.}
 
-\item{track_variables}{Logical or NULL. Whether the data viewer follows the
-variable passed to \code{View()} (R >= 4.6 and jdv). The VS Code extension passes
-its \code{r.session.viewers.trackVariables} setting. \code{NULL} and \code{TRUE} both
-enable tracking. \code{options(sess.dataviewer.track)}, when set, takes
-precedence over this argument.}
+\item{allow_jgd}{Logical. Whether the jgd renderer may be selected. Set to
+\code{FALSE} when optional jgd preparation was unavailable.}
+
+\item{track_variables}{Logical or NULL. Whether the data viewer follows the variable passed to
+\code{View()} (R >= 4.6 and jdv). The VS Code extension passes its
+\code{r.session.viewers.trackVariables} setting. \code{NULL} and \code{TRUE} both enable tracking.
+\code{options(sess.dataviewer.track)}, when set, takes precedence over this argument.}
 }
 \value{
 Invisibly returns \code{TRUE} when the IPC connection and runtime startup
@@ -47,9 +49,12 @@ Connect to the VS Code IPC server
 \details{
 When SESS_DISCOVERY_FILE describes the connected endpoint, an
 unexpected disconnect waits for a replacement endpoint in that file and
-reconnects with the same runtime options and session identity. The optional
+reconnects with the same runtime options and session identity. A managed R
+terminal that starts before its editor is ready retries its first discovery
+connection in the background. A new R process gets its own workspace and
+session identity. The optional
 discovery jgdSocket string updates JGD_SOCKET when the resolved backend
-includes jgd; an empty
-string clears it, and an omitted field leaves it unchanged. Set
+includes jgd and \code{allow_jgd} is \code{TRUE}; an empty string clears it, and an
+omitted field leaves it unchanged. Set
 \code{options(sess.quiet = TRUE)} to suppress the successful connection message.
 }

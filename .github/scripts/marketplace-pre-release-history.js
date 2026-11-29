@@ -1,13 +1,59 @@
 const { execFileSync } = require('node:child_process');
 const { appendFileSync } = require('node:fs');
 
-const WORKFLOW = 'marketplace-pre-release.yml';
-const PUBLISH_JOB = 'publish';
+const WORKFLOW = 'release.yml';
+// Retain the retired marketplace-pre-release.yml workflow ID on the canonical
+// repository so runs from before the workflow consolidation stay visible.
+const LEGACY_WORKFLOW_IDS = {
+    'REditorSupport/vscode-R': ['376461048'],
+};
+// Include former job names when inspecting existing Actions history.
+const PUBLISH_JOBS = [
+    'publish',
+    'publish-vs-marketplace',
+    'publish-open-vsx',
+    'prerelease-publish-vs-marketplace',
+    'prerelease-publish-open-vsx',
+];
 const REGISTRY_STEPS = [
     'Publish to Visual Studio Marketplace',
     'Publish to Open VSX Registry',
 ];
 const RUN_JQ = '{total_count, workflow_runs: [.workflow_runs[] | {id, created_at, head_sha, head_branch, event}]}';
+// Changes limited to these paths do not affect the published extension, so a
+// scheduled run skips publication when nothing else changed since the last
+// published SHA. Anything not matched here is treated as relevant.
+// TODO: This list mirrors the repository layout file by file and is easy to
+// let drift. Moving the extension sources into a dedicated subdirectory (for
+// example `extensions/vscode-R/`) would let the filter shrink to that
+// directory plus a few shared build inputs.
+const IGNORED_PATH_PATTERNS = [
+    /^\.github\//,
+    /^src\/test\//,
+    /^sess\/tests\//,
+    /^R\/tests\//,
+    /^scripts\/benchmark-[^/]*$/,
+    /^scripts\/[^/]*\.test\.js$/,
+    /^\.vscode\//,
+    /^\.vscode-test\.mjs$/,
+    /^\.mocharc\.interactive\.cjs$/,
+    /^\.oxfmtrc\.jsonc$/,
+    /^\.oxlintrc\.jsonc$/,
+    /^\.markdownlint\.json$/,
+    /^\.gitignore$/,
+    /^cliff\.toml$/,
+    /^CONTRIBUTING\.md$/,
+    /^CHANGELOG\.old\.md$/,
+    /^AGENTS\.md$/,
+    /^\.(?:agents|claude|codex|roborev)\//,
+];
+// Files under ignored directories that still determine the packaged VSIX.
+const RELEVANT_PATH_EXCEPTIONS = new Set([
+    '.github/scripts/extension-version.js',
+    '.github/workflows/main.yml',
+    '.github/workflows/release.yml',
+]);
+const GIT_TIMEOUT_MS = 120000;
 const JOBS_JQ = '{total_count, jobs: [.jobs[] | {name, run_attempt, steps: [(.steps // [])[] | select(.name == "Publish to Visual Studio Marketplace" or .name == "Publish to Open VSX Registry") | {name, status, conclusion}]}]}';
 
 function pagesToItems(pages, property) {
@@ -58,6 +104,40 @@ function createGhApi(execFile = execFileSync) {
         }
         return trimmed.split(/\r?\n/).map((line) => JSON.parse(line));
     }
+    function listWorkflowRuns(repository, workflow) {
+        const path = `repos/${repository}/actions/workflows/${workflow}/runs`;
+        const allRuns = [];
+        let totalCount;
+        let page = 1;
+        do {
+            const pages = call([
+                path,
+                '-f', 'per_page=100',
+                '-f', `page=${page}`,
+            ], { jq: RUN_JQ, paginate: false });
+            if (pages.length !== 1) {
+                throw new Error(`GitHub API returned an invalid workflow runs page ${page}`);
+            }
+            const pageTotal = pages[0].total_count;
+            if (!Number.isSafeInteger(pageTotal) || pageTotal < 0 || (totalCount !== undefined && pageTotal !== totalCount)) {
+                throw new Error('GitHub API returned an invalid or changing workflow run total_count');
+            }
+            totalCount = pageTotal;
+            const pageRuns = pagesToItems(pages, 'workflow_runs');
+            if (pageRuns.length === 0 && allRuns.length < totalCount) {
+                throw new Error(`GitHub API returned incomplete workflow run history (${allRuns.length} of ${totalCount})`);
+            }
+            allRuns.push(...pageRuns);
+            page += 1;
+        } while (allRuns.length < totalCount);
+        if (allRuns.length !== totalCount) {
+            throw new Error(`GitHub API returned incomplete workflow run history (${allRuns.length} of ${totalCount})`);
+        }
+        if (new Set(allRuns.map((run) => String(run.id))).size !== allRuns.length) {
+            throw new Error('GitHub API returned duplicate workflow runs across pages');
+        }
+        return allRuns;
+    }
     return {
         getRun(repository, runId) {
             const run = call([`repos/${repository}/actions/runs/${runId}`], { paginate: false });
@@ -67,38 +147,18 @@ function createGhApi(execFile = execFileSync) {
             return run;
         },
         listRuns(repository) {
-            const path = `repos/${repository}/actions/workflows/${WORKFLOW}/runs`;
-            const allRuns = [];
-            let totalCount;
-            let page = 1;
-            do {
-                const pages = call([
-                    path,
-                    '-f', 'per_page=100',
-                    '-f', `page=${page}`,
-                ], { jq: RUN_JQ, paginate: false });
-                if (pages.length !== 1) {
-                    throw new Error(`GitHub API returned an invalid workflow runs page ${page}`);
+            const runs = listWorkflowRuns(repository, WORKFLOW);
+            for (const legacyId of LEGACY_WORKFLOW_IDS[repository] || []) {
+                try {
+                    runs.push(...listWorkflowRuns(repository, legacyId));
+                } catch (error) {
+                    const detail = `${error?.stderr || ''}\n${error?.message || ''}`;
+                    if (!/HTTP 404\b/.test(detail)) {
+                        throw error;
+                    }
                 }
-                const pageTotal = pages[0].total_count;
-                if (!Number.isSafeInteger(pageTotal) || pageTotal < 0 || (totalCount !== undefined && pageTotal !== totalCount)) {
-                    throw new Error('GitHub API returned an invalid or changing workflow run total_count');
-                }
-                totalCount = pageTotal;
-                const pageRuns = pagesToItems(pages, 'workflow_runs');
-                if (pageRuns.length === 0 && allRuns.length < totalCount) {
-                    throw new Error(`GitHub API returned incomplete workflow run history (${allRuns.length} of ${totalCount})`);
-                }
-                allRuns.push(...pageRuns);
-                page += 1;
-            } while (allRuns.length < totalCount);
-            if (allRuns.length !== totalCount) {
-                throw new Error(`GitHub API returned incomplete workflow run history (${allRuns.length} of ${totalCount})`);
             }
-            if (new Set(allRuns.map((run) => String(run.id))).size !== allRuns.length) {
-                throw new Error('GitHub API returned duplicate workflow runs across pages');
-            }
-            return allRuns;
+            return runs;
         },
         listJobs(repository, runId) {
             const pages = call([
@@ -111,21 +171,43 @@ function createGhApi(execFile = execFileSync) {
     };
 }
 
-function didAttemptPublication(job) {
-    if (job.name !== PUBLISH_JOB || !Array.isArray(job.steps)) {
-        return false;
-    }
-    return job.steps.some((step) => REGISTRY_STEPS.includes(step.name)
+function registrySteps(jobs) {
+    return jobs.filter((job) => PUBLISH_JOBS.includes(job.name))
+        .flatMap((job) => Array.isArray(job.steps) ? job.steps : []);
+}
+
+function didAttemptPublication(jobs) {
+    return registrySteps(jobs).some((step) => REGISTRY_STEPS.includes(step.name)
         && (step.status === 'in_progress' || step.status === 'completed')
         && step.conclusion !== 'skipped');
 }
 
-function completedBothRegistries(job) {
-    if (job.name !== PUBLISH_JOB || !Array.isArray(job.steps)) {
-        return false;
-    }
-    return REGISTRY_STEPS.every((name) => job.steps.some((step) =>
+function completedBothRegistries(jobs) {
+    const steps = registrySteps(jobs);
+    return REGISTRY_STEPS.every((name) => steps.some((step) =>
         step.name === name && step.status === 'completed' && step.conclusion === 'success'));
+}
+
+function isRelevantPath(path) {
+    return RELEVANT_PATH_EXCEPTIONS.has(path) || !IGNORED_PATH_PATTERNS.some((pattern) => pattern.test(path));
+}
+
+function createGitChangedFiles(execFile = execFileSync) {
+    const git = (args) => execFile('git', args, {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: GIT_TIMEOUT_MS,
+        maxBuffer: 64 * 1024 * 1024,
+    });
+    return function listChangedFiles(base, head) {
+        // A two-endpoint tree diff needs both commits but not the history
+        // between them, so fetching the base into a shallow clone is enough.
+        git(['fetch', '--no-tags', '--depth=1', 'origin', base]);
+        // Without rename detection, moving a file across the ignore boundary
+        // still reports the relevant side.
+        const output = git(['diff', '--no-renames', '--name-only', '-z', base, head, '--']);
+        return output.split('\0').filter((path) => path !== '');
+    };
 }
 
 function utcDate(run) {
@@ -135,7 +217,7 @@ function utcDate(run) {
     return run.created_at.slice(0, 10);
 }
 
-async function decidePublication({ api, repository, runId, sha }) {
+async function decidePublication({ api, repository, runId, sha, listChangedFiles }) {
     const currentRun = await api.getRun(repository, runId);
     if (String(currentRun.id) !== String(runId) || currentRun.head_sha !== sha || currentRun.head_branch !== 'main') {
         throw new Error('Current run identity does not match the requested main branch run');
@@ -170,7 +252,7 @@ async function decidePublication({ api, repository, runId, sha }) {
         const isCurrentRun = String(run.id) === String(runId);
         if (!isCurrentRun && utcDate(run) >= runDate) {
             const jobs = await jobsFor(run);
-            if (jobs.some(didAttemptPublication)) {
+            if (didAttemptPublication(jobs)) {
                 dateReserved = true;
                 break;
             }
@@ -192,10 +274,32 @@ async function decidePublication({ api, repository, runId, sha }) {
         }
         for (let index = end - 1; index >= start; index -= 1) {
             const jobs = await jobsFor(runs[index]);
-            if (jobs.some(completedBothRegistries)) {
-                return runs[start].head_sha === sha
-                    ? { publish: false, date: runDate, reason: 'unchanged' }
-                    : { publish: true, date: runDate, reason: 'new-sha' };
+            if (completedBothRegistries(jobs)) {
+                const publishedSha = runs[start].head_sha;
+                if (publishedSha === sha) {
+                    return { publish: false, date: runDate, reason: 'unchanged' };
+                }
+                // Manual runs are explicit requests and bypass the path filter.
+                if (!listChangedFiles || currentRun.event !== 'schedule') {
+                    return { publish: true, date: runDate, reason: 'new-sha' };
+                }
+                // A full rerun repeats this preparation. Once an earlier attempt
+                // of this run started publishing, keep it eligible so the retry
+                // can complete the other registry, even if the diff now succeeds
+                // with a different result than the attempt that published.
+                if (didAttemptPublication(await jobsFor(currentRun))) {
+                    return { publish: true, date: runDate, reason: 'retry-after-attempt' };
+                }
+                let changedFiles;
+                try {
+                    changedFiles = await listChangedFiles(publishedSha, sha);
+                } catch (error) {
+                    console.warn(`Could not list changes since ${publishedSha}; publishing anyway.`, error);
+                    return { publish: true, date: runDate, reason: 'diff-unavailable' };
+                }
+                return changedFiles.some(isRelevantPath)
+                    ? { publish: true, date: runDate, reason: 'new-sha' }
+                    : { publish: false, date: runDate, reason: 'no-relevant-changes' };
             }
         }
         start = end;
@@ -208,7 +312,11 @@ async function main() {
     if (!repository || !runId || !sha || !outputPath) {
         throw new Error('Required GitHub Actions environment variables are missing');
     }
-    const decision = await decidePublication({ api: createGhApi(), repository, runId, sha });
+    // Only the preparation job filters by path. Publication rechecks must not
+    // repeat it: a fetch that fails in one registry job and succeeds in the
+    // other would publish to only one registry.
+    const listChangedFiles = process.env.PRERELEASE_PATH_FILTER === 'true' ? createGitChangedFiles() : undefined;
+    const decision = await decidePublication({ api: createGhApi(), repository, runId, sha, listChangedFiles });
     appendFileSync(outputPath, `date=${decision.date}\npublish=${decision.publish}\n`);
     console.log(decision.publish ? `Publish pre-release for ${decision.date} (${decision.reason}).` : `Skip pre-release (${decision.reason}).`);
 }
@@ -220,4 +328,4 @@ if (require.main === module) {
     });
 }
 
-module.exports = { decidePublication, didAttemptPublication, completedBothRegistries, pagesToItems, completePagesToItems, createGhApi };
+module.exports = { decidePublication, isRelevantPath, createGitChangedFiles, didAttemptPublication, completedBothRegistries, pagesToItems, completePagesToItems, createGhApi };

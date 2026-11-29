@@ -1,8 +1,41 @@
 # Changelog
 
-## Unreleased
+## 3.4.0 - 2026-11-09
 
-- Accepting a function or method completion that inserts parentheses now opens signature help, respecting `editor.parameterHints.enabled`.
+### Compatibility and upgrade notes
+
+- Raised the minimum supported VS Code version to **1.101.0** (Node.js 22). (#1850, #1906)
+
+### New features
+
+- Terminal startup and manual attachment now offer to install `jgd` and `rstudioapi` into a vscode-R-managed tool library, with consent, without modifying user or project libraries. (#1907, #1909)
+
+### Improvements and bug fixes
+
+- Improved workspace refresh, R Interactive output, and editor responsiveness. (#1908, #1921)
+- Improved session startup reliability and fixed Help navigation and plot loading. (#1921)
+
+**Full Changelog**: <https://github.com/REditorSupport/vscode-R/compare/v3.2.2...v3.4.0>
+
+The comparison also lists #1911, which was already released in 3.2.2 via a backport.
+
+## 3.2.2 - 2026-10-26
+
+- Restored httpgd plot and local help rendering with EJS 7. (#1911)
+
+**Full Changelog**: <https://github.com/REditorSupport/vscode-R/compare/v3.2.1...v3.2.2>
+
+## 3.2.1 - 2026-10-24
+
+### Improvements and bug fixes
+
+- Accepting a function or method completion that inserts parentheses now opens signature help, respecting `editor.parameterHints.enabled`. (#1878)
+- Fixed session column completion in grouped and nested pipelines, including native R pipes and magrittr pipes. (#1901)
+- Added an explicit **Apply** button and **Blank** option for filtering logical columns in the data viewer, including missing (`NA`) values.
+- Fixed R Interactive plots disappearing during incremental output updates. (#1888)
+- R Interactive execution timing now includes final output delivery and is retained across reconnects. (#1888)
+
+**Full Changelog**: <https://github.com/REditorSupport/vscode-R/compare/v3.2.0...v3.2.1>
 
 ## 3.2.0 - 2026-10-15
 
@@ -249,7 +282,7 @@ same user/workspace scope).
 
 ### Features
 
-* feat: change default of r.lsp.multiServer to false
+- feat: change default of r.lsp.multiServer to false
 
 **Full Changelog**: <https://github.com/REditorSupport/vscode-R/compare/v2.8.7...v2.8.8>
 
@@ -257,16 +290,16 @@ same user/workspace scope).
 
 ### Bug Fixes
 
-* fix: correct r.term and r.path setting names in error message
+- fix: correct r.term and r.path setting names in error message
 
 ### Features
 
-* feat: support multi-root workspaces in single-server mode
+- feat: support multi-root workspaces in single-server mode
 
 ### Other
 
-* Allow bracketedPaste on win32 platform ([#1631](https://github.com/REditorSupport/vscode-R/issues/1631))
-* feat: default to single language server for multi-root workspaces ([#1682](https://github.com/REditorSupport/vscode-R/issues/1682))
+- Allow bracketedPaste on win32 platform ([#1631](https://github.com/REditorSupport/vscode-R/issues/1631))
+- feat: default to single language server for multi-root workspaces ([#1682](https://github.com/REditorSupport/vscode-R/issues/1682))
 
 **Full Changelog**: <https://github.com/REditorSupport/vscode-R/compare/v2.8.6...v2.8.7>
 
@@ -274,13 +307,13 @@ same user/workspace scope).
 
 ### Other
 
-* Syntax update and bump to 2.8.6 ([#1605](https://github.com/REditorSupport/vscode-R/issues/1605))
-* Show sidebar icon only when extension is active ([#1579](https://github.com/REditorSupport/vscode-R/issues/1579))
-* Move R and R markdown syntaxes to vscode-R-syntax ([#1606](https://github.com/REditorSupport/vscode-R/issues/1606))
+- Syntax update and bump to 2.8.6 ([#1605](https://github.com/REditorSupport/vscode-R/issues/1605))
+- Show sidebar icon only when extension is active ([#1579](https://github.com/REditorSupport/vscode-R/issues/1579))
+- Move R and R markdown syntaxes to vscode-R-syntax ([#1606](https://github.com/REditorSupport/vscode-R/issues/1606))
 
 ### Refactor
 
-* refactor: restructure files ([#1613](https://github.com/REditorSupport/vscode-R/issues/1613))
+- refactor: restructure files ([#1613](https://github.com/REditorSupport/vscode-R/issues/1613))
 
 **Full Changelog**: <https://github.com/REditorSupport/vscode-R/compare/v2.8.5...v2.8.6>
 

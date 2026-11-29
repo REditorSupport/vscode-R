@@ -15,9 +15,17 @@ import { config, readContent, readSessSourceRevision, setContext, UriIcon } from
 import * as rTerminal from './rTerminal';
 import { getProcessAncestors } from './processTree';
 import { TerminalSessionRegistry } from './terminalSessionRegistry';
+import { TerminalStartupMonitor } from './terminalStartupMonitor';
 import { SessionProcessMonitor } from './sessionProcessMonitor';
 import { sessionProcessIdentity } from './sessionIdentity';
 import { NativeTerminalPidWaitRegistry } from './nativeTerminalPidWait';
+import { WorkspaceRefreshScheduler } from './workspaceRefresh';
+import {
+    NativeRpcConnection,
+    NativeRpcFrames,
+    RpcRequestOptions,
+    withRpcCancellation,
+} from './nativeRpc';
 import { purgeAddinPickerItems, RSEditOperation, RSRange } from './rstudioapi';
 
 import {
@@ -58,6 +66,9 @@ import {
     ViewerSessionSource,
 } from './viewerSession';
 import { SessConsentChoice, SessConsentService } from './sessConsent';
+import { ToolConsentService } from './toolConsent';
+import { TOOL_MINIMUM_VERSIONS } from './toolVersions';
+import { createToolConsentService } from './toolConsentAdapter';
 import {
     assessTerminalStartup,
     parseTerminalStartupRecord,
@@ -75,7 +86,7 @@ export interface GlobalEnv {
     [key: string]: {
         class: string[] | string;
         type: string;
-        length: number;
+        length?: number;
         str: string;
         dim?: number[];
         names?: string[];
@@ -88,10 +99,16 @@ export interface WorkspaceData {
     search: string[];
     loaded_namespaces: string[];
     globalenv: GlobalEnv;
+    revision?: number;
 }
 
 // Thin adapter to track per-socket metadata alongside net.Socket
 interface IpcSocket extends net.Socket {
+    /**
+     * Settles once an attached connection has looked up its terminal and made
+     * its activation decision; the connection is usable before that.
+     */
+    _terminalLookup?: Promise<void>;
     _terminalPid?: number;
     _pipePath?: string;
     _sessionId?: string;
@@ -258,7 +275,11 @@ const sessionDocumentBound = new vscode.EventEmitter<Uri>();
 export const onDidBindSessionDocument = sessionDocumentBound.event;
 
 export function sessionForDocument(uri: Uri): Session | undefined {
-    return boundSessionForDocument(uri) ?? activeSession;
+    const target = boundSessionForDocument(uri) ?? activeSession;
+    if (target) {
+        void ensureSessionWorkspace(target);
+    }
+    return target;
 }
 
 export function boundSessionForDocument(uri: Uri): Session | undefined {
@@ -273,6 +294,7 @@ export function boundSessionForDocument(uri: Uri): Session | undefined {
 export function bindSessionDocument(uri: Uri, session: Session): void {
     const previous = boundSessionForDocument(uri);
     documentSessions.set(uri.toString(), session);
+    void ensureSessionWorkspace(session);
     if (previous !== session) {
         sessionDocumentBound.fire(uri);
     }
@@ -283,6 +305,7 @@ export function unbindSessionDocument(uri: Uri): void {
 }
 
 export function unregisterSessionTransport(target: Session): void {
+    workspaceRefreshes.get(target)?.dispose();
     for (const [uri, owner] of documentSessions) {
         if (owner === target) {
             documentSessions.delete(uri);
@@ -305,7 +328,6 @@ export function unregisterSessionTransport(target: Session): void {
 function clearActiveSession(): Promise<void> {
     sessionSelectionRevision++;
     deferWorkspaceRefresh();
-    workspaceRefreshPending = false;
     activeSession = undefined;
     workspaceData = { search: [], loaded_namespaces: [], globalenv: {} };
     workingDir = '';
@@ -367,8 +389,19 @@ export function updateSessionWorkspace(target: Session, data: WorkspaceData): vo
     }
 }
 
+export function invalidateWorkspaceChildren(target: Session): void {
+    if (
+        sessions.get(target.sessionId) === target &&
+        isConnectedSession(target) &&
+        !target.workspaceUnavailable
+    ) {
+        rWorkspace?.invalidateChildren(target);
+    }
+}
+
 /** Move document routing to a new process; existing data viewers keep their old owner. */
 export function replaceSessionTransport(previous: Session, next: Session): void {
+    workspaceRefreshes.get(previous)?.dispose();
     for (const [uri, owner] of documentSessions) {
         if (owner === previous) {
             documentSessions.set(uri, next);
@@ -429,7 +462,7 @@ const TERMINAL_ATTACH_TIMEOUT = 30000;
 /** Read the bounded status sidecar written by the R startup helper. */
 async function readTerminalStartupRecord(
     filePath: string,
-    token: string,
+    token?: string,
 ): Promise<TerminalStartupRecord | undefined> {
     let file: fs.promises.FileHandle | undefined;
     try {
@@ -672,9 +705,7 @@ export let activeSession: Session | undefined;
 // Older terminal lookups must not overwrite a newer selection or activation.
 let sessionSelectionRevision = 0;
 let activeBrowserUri: Uri | undefined;
-let workspaceRefreshTimer: NodeJS.Timeout | undefined;
-let workspaceRefreshInProgress = false;
-let workspaceRefreshPending = false;
+const workspaceRefreshes = new WeakMap<Session, WorkspaceRefreshScheduler<WorkspaceData>>();
 
 interface DataViewColumnDef {
     headerName: string;
@@ -877,16 +908,25 @@ export function deploySessionWatcher(extensionPath: string): void {
         attachConsentService = undefined;
         attachConsentDirectory = undefined;
         attachConsentStartup = undefined;
+        attachToolConsentService = undefined;
+        attachToolConsentDirectory = undefined;
+        attachToolConsentStartup = undefined;
         attachSessionScriptPath = undefined;
     }
     attachmentLifecycleGeneration++;
+    void terminalStartupWatcher?.dispose();
+    terminalStartupWatcher = undefined;
     attachmentLifecycleStopping = false;
     console.info(`[deploySessionWatcher] extensionPath: ${extensionPath}`);
     resDir = path.join(extensionPath, 'dist', 'resources');
 
+    const generation = attachmentLifecycleGeneration;
     void getGlobalPipePath()
         .then(async (pipePath) => {
-            await refreshTerminalDiscoveryFiles(pipePath);
+            await Promise.all([
+                watchTerminalStartupRecords(pipePath, generation),
+                refreshTerminalDiscoveryFiles(pipePath),
+            ]);
         })
         .catch((err) => {
             console.error('Failed to initialize global session server', err);
@@ -911,14 +951,7 @@ function isLiveSessionSocket(socket: IpcSocket): boolean {
     );
 }
 
-const pendingRequests = new Map<
-    number,
-    {
-        resolve: (value: unknown) => void;
-        reject: (reason?: unknown) => void;
-        socket: IpcSocket;
-    }
->();
+const nativeRpcConnections = new WeakMap<IpcSocket, NativeRpcConnection>();
 
 const terminalDiscoveryOperations = new WeakMap<vscode.Terminal, Promise<void>>();
 
@@ -950,6 +983,9 @@ let attachSessionScriptPath: string | undefined;
 let attachConsentDirectory: string | undefined;
 let attachConsentService: SessConsentService | undefined;
 let attachConsentStartup: Promise<string> | undefined;
+let attachToolConsentDirectory: string | undefined;
+let attachToolConsentService: ToolConsentService | undefined;
+let attachToolConsentStartup: Promise<string> | undefined;
 let attachmentLifecycleGeneration = 0;
 let attachmentLifecycleStopping = false;
 let attachScriptPublication: Promise<void> = Promise.resolve();
@@ -1221,6 +1257,86 @@ async function findDiscoveryFileForTerminal(terminalPid: number): Promise<string
     return candidates[0]?.filePath;
 }
 
+// A full editor restart gives a restored terminal a new process ID and omits
+// its original env from Terminal.creationOptions. R's managed startup helper
+// publishes a new attempt in its original sidecar even before it can attach.
+let terminalStartupWatcher: TerminalStartupMonitor | undefined;
+
+async function watchTerminalStartupRecords(endpoint: string, generation: number): Promise<void> {
+    const isCurrent = () =>
+        generation === attachmentLifecycleGeneration && !attachmentLifecycleStopping;
+    if (!isCurrent()) {
+        return;
+    }
+    terminalStartupWatcher = new TerminalStartupMonitor(
+        getSessionDiscoveryDir(),
+        readTerminalStartupRecord,
+        async (file, record, observedRetry) => {
+            const discovery = file.slice(0, -'.startup'.length);
+            if (!isCurrent() || !isExtensionDiscoveryPath(discovery)) {
+                return;
+            }
+            await refreshRevivedTerminal(discovery, endpoint, isCurrent, record, observedRetry);
+        },
+    );
+    await terminalStartupWatcher.start();
+}
+
+async function refreshRevivedTerminal(
+    discovery: string,
+    endpoint: string,
+    isCurrent: () => boolean,
+    record: TerminalStartupRecord,
+    observedRetry: boolean,
+): Promise<void> {
+    const file = discovery + '.startup';
+    if (
+        !window.terminals.some(
+            (term) =>
+                isNativeTerminalEligible(term) &&
+                (observedRetry || terminalDiscoveryPath(term) === discovery),
+        )
+    ) {
+        return;
+    }
+    if (await pathExists(discovery)) {
+        const saved = (await readJson(discovery)) as Partial<SessionDiscoveryFile>;
+        if (
+            saved.version !== 1 ||
+            saved.endpoint !== record.endpoint ||
+            saved.endpoint === endpoint
+        ) {
+            return;
+        }
+    }
+    const candidate = await findLocalTerminal(String(record.pid));
+    const options = candidate?.terminal.creationOptions as vscode.TerminalOptions | undefined;
+    const envPath = options?.env?.['SESS_DISCOVERY_FILE'];
+    if (
+        !candidate?.isCurrent() ||
+        !isCurrent() ||
+        (envPath !== discovery && (!observedRetry || envPath !== undefined))
+    ) {
+        return;
+    }
+    const latest = await readTerminalStartupRecord(file, record.token);
+    if (
+        latest?.attemptId !== record.attemptId ||
+        latest.pid !== record.pid ||
+        latest.endpoint !== record.endpoint ||
+        latest.status !== 'failed'
+    ) {
+        return;
+    }
+    await updateTerminalSessionDiscoveryFile(
+        candidate.terminal,
+        discovery,
+        endpoint,
+        Number(candidate.pid),
+        () => isCurrent() && candidate.isCurrent(),
+    );
+}
+
 export async function refreshTerminalDiscoveryFiles(
     pipePath: string,
     terminals: readonly vscode.Terminal[] = vscode.window.terminals,
@@ -1229,44 +1345,43 @@ export async function refreshTerminalDiscoveryFiles(
     if (attachmentLifecycleStopping) {
         return;
     }
-    for (const term of terminals) {
-        if (generation !== attachmentLifecycleGeneration || attachmentLifecycleStopping) {
-            return;
-        }
-        if (!isNativeTerminalEligible(term)) {
-            continue;
-        }
-        const envPath = terminalDiscoveryPath(term);
-        const pidWait = await nativeTerminalPidWaits.waitFor(term, () => term.processId, {
-            isEligible: () => isNativeTerminalEligible(term),
-        });
-        if (pidWait.kind === 'invalidated') {
-            if (pidWait.reason === 'lifecycle') {
+    await Promise.all(
+        terminals.map(async (term) => {
+            if (generation !== attachmentLifecycleGeneration || attachmentLifecycleStopping) {
                 return;
             }
-            continue;
-        }
-        const terminalPid = pidWait.value;
-        const isCurrent = () =>
-            generation === attachmentLifecycleGeneration &&
-            !attachmentLifecycleStopping &&
-            pidWait.isCurrent() &&
-            isNativeTerminalEligible(term);
-        if (!terminalPid || !isCurrent()) {
-            continue;
-        }
-        let discoveryPath = envPath;
-        discoveryPath ??= await findDiscoveryFileForTerminal(terminalPid);
-        if (discoveryPath && isCurrent()) {
-            await updateTerminalSessionDiscoveryFile(
-                term,
-                discoveryPath,
-                pipePath,
-                terminalPid,
-                isCurrent,
-            );
-        }
-    }
+            if (!isNativeTerminalEligible(term)) {
+                return;
+            }
+            const envPath = terminalDiscoveryPath(term);
+            const pidWait = await nativeTerminalPidWaits.waitFor(term, () => term.processId, {
+                isEligible: () => isNativeTerminalEligible(term),
+            });
+            if (pidWait.kind === 'invalidated') {
+                return;
+            }
+            const terminalPid = pidWait.value;
+            const isCurrent = () =>
+                generation === attachmentLifecycleGeneration &&
+                !attachmentLifecycleStopping &&
+                pidWait.isCurrent() &&
+                isNativeTerminalEligible(term);
+            if (!terminalPid || !isCurrent()) {
+                return;
+            }
+            let discoveryPath = envPath;
+            discoveryPath ??= await findDiscoveryFileForTerminal(terminalPid);
+            if (discoveryPath && isCurrent()) {
+                await updateTerminalSessionDiscoveryFile(
+                    term,
+                    discoveryPath,
+                    pipePath,
+                    terminalPid,
+                    isCurrent,
+                );
+            }
+        }),
+    );
 }
 
 export async function updateTerminalDiscovery(terminal: vscode.Terminal): Promise<void> {
@@ -1364,8 +1479,9 @@ function startGlobalSessionServer(generation: number): Promise<string> {
             console.info('[SessionServer] Client connected via IPC pipe');
             activeConnections.add(socket);
 
-            let readBuffers: Buffer[] = [];
-            let readBufferLength = 0;
+            const rpc = new NativeRpcConnection(socket);
+            nativeRpcConnections.set(socket, rpc);
+            let attachment: Promise<void> | undefined;
 
             const handleLine = (buf: Buffer) => {
                 let lineEnd = buf.length;
@@ -1380,21 +1496,27 @@ function startGlobalSessionServer(generation: number): Promise<string> {
                 void (async () => {
                     try {
                         const message = JSON.parse(line) as Record<string, unknown>;
+                        if (
+                            message.method === 'attach' &&
+                            (message.id === undefined || message.id === null)
+                        ) {
+                            attachment = handleNotification(message, socket);
+                            await attachment;
+                            return;
+                        }
+                        // R announces retained devices immediately after attach.
+                        // An accepted attach binds the socket before its terminal
+                        // lookup, so those notifications do not wait for it. Once
+                        // the socket is bound, RPC responses must remain independent
+                        // of any UI work still completing in the attach handler.
+                        if (!socket._sessionId && attachment) {
+                            await attachment;
+                        }
                         if (message.method !== 'attach' && !isCurrentSocket(socket)) {
                             return;
                         }
                         if (message.id !== undefined && !message.method) {
-                            // Response to a request we sent
-                            const id = Number(message.id);
-                            const pending = pendingRequests.get(id);
-                            if (pending?.socket === socket) {
-                                pendingRequests.delete(id);
-                                if (message.error) {
-                                    pending.reject(message.error);
-                                } else {
-                                    pending.resolve(message.result);
-                                }
-                            }
+                            rpc.response(message);
                         } else if (message.id === undefined || message.id === null) {
                             await handleNotification(message, socket);
                         } else {
@@ -1406,56 +1528,26 @@ function startGlobalSessionServer(generation: number): Promise<string> {
                 })();
             };
 
+            const frames = new NativeRpcFrames(handleLine);
             socket.on('data', (data: Buffer) => {
-                let start = 0;
-                let newline = data.indexOf(0x0a, start);
-
-                while (newline !== -1) {
-                    const incoming = data.subarray(start, newline);
-                    let buf: Buffer;
-
-                    if (readBuffers.length === 0) {
-                        buf = incoming;
-                    } else {
-                        if (incoming.length > 0) {
-                            readBuffers.push(incoming);
-                            readBufferLength += incoming.length;
-                        }
-                        buf =
-                            readBuffers.length === 1
-                                ? readBuffers[0]
-                                : Buffer.concat(readBuffers, readBufferLength);
-                        readBuffers = [];
-                        readBufferLength = 0;
-                    }
-
-                    handleLine(buf);
-                    start = newline + 1;
-                    newline = data.indexOf(0x0a, start);
-                }
-
-                if (start < data.length) {
-                    const incoming = data.subarray(start);
-                    readBuffers.push(incoming);
-                    readBufferLength += incoming.length;
+                try {
+                    frames.push(data);
+                } catch (error) {
+                    console.error('[SessionServer] Invalid IPC frame', error);
+                    socket.destroy();
                 }
             });
 
             socket.on('close', () => {
                 console.info('[SessionServer] Client disconnected');
-                readBuffers = [];
-                readBufferLength = 0;
+                frames.clear();
+                rpc.close();
+                nativeRpcConnections.delete(socket);
                 activeConnections.delete(socket);
                 for (const [id, pending] of pendingSessionAttachments) {
                     if (pending.socket === socket) {
                         pendingSessionAttachments.delete(id);
                         pending.controller.abort();
-                    }
-                }
-                for (const [id, pending] of pendingRequests.entries()) {
-                    if (pending.socket === socket) {
-                        pendingRequests.delete(id);
-                        pending.reject(new Error('IPC socket disconnected'));
                     }
                 }
                 if (pipeClient === socket) {
@@ -1585,10 +1677,13 @@ function buildAttachSessionScript(
     pipePath: string,
     sessPath: string,
     consentDirectory: string,
+    toolConsentDirectory: string,
     attachment?: { attachmentId: string; autoActivate: boolean },
 ): string {
     const backend = resolveBackend();
     const jgdSocket = getSessionJgdSocket();
+    const jgdCanPrompt = toolConsentDirectory.length > 0 && canPromptForJgdInstall(backend);
+    const rstudioapiCanPrompt = toolConsentDirectory.length > 0 && canPromptForRStudioApiInstall();
     return [
         'local({',
         '  tryCatch({',
@@ -1599,6 +1694,13 @@ function buildAttachSessionScript(
         `  consent_dir <- ${asRStringLiteral(consentDirectory.replace(/\\/g, '/'))}`,
         `  source_helper <- ${asRStringLiteral(extensionContext.asAbsolutePath(path.join('R', 'sess_source.R')).replace(/\\/g, '/'))}`,
         `  installer_helper <- ${asRStringLiteral(extensionContext.asAbsolutePath(path.join('R', 'sess-package-install.R')).replace(/\\/g, '/'))}`,
+        `  tool_root <- ${asRStringLiteral(extensionContext.globalStorageUri.fsPath.replace(/\\/g, '/'))}`,
+        `  tool_consent_dir <- ${asRStringLiteral(toolConsentDirectory.replace(/\\/g, '/'))}`,
+        `  tool_library_helper <- ${asRStringLiteral(extensionContext.asAbsolutePath(path.join('R', 'tool-library.R')).replace(/\\/g, '/'))}`,
+        `  tool_consent_helper <- ${asRStringLiteral(extensionContext.asAbsolutePath(path.join('R', 'tool-consent.R')).replace(/\\/g, '/'))}`,
+        `  tool_prepare_helper <- ${asRStringLiteral(extensionContext.asAbsolutePath(path.join('R', 'prepare-tools.R')).replace(/\\/g, '/'))}`,
+        `  jgd_can_prompt <- ${jgdCanPrompt ? 'TRUE' : 'FALSE'}`,
+        `  rstudioapi_can_prompt <- ${rstudioapiCanPrompt ? 'TRUE' : 'FALSE'}`,
         `  startup_helper <- ${asRStringLiteral(extensionContext.asAbsolutePath(path.join('R', 'terminal-startup.R')).replace(/\\/g, '/'))}`,
         `  attach_helper <- ${asRStringLiteral(extensionContext.asAbsolutePath(path.join('R', 'attach_sess.R')).replace(/\\/g, '/'))}`,
         ...(backend === 'native'
@@ -1610,7 +1712,7 @@ function buildAttachSessionScript(
               ]),
         '  source(startup_helper, local = TRUE)',
         '  source(attach_helper, local = TRUE)',
-        `  vscode_r_attach_sess(endpoint, sess_src, managed_root, consent_dir, source_helper, installer_helper, ${asRStringLiteral(backend)}, use_rstudioapi = ${config().get<boolean>('session.emulateRStudioAPI') ? 'TRUE' : 'FALSE'}, track_variables = ${trackVariablesSetting() ? 'TRUE' : 'FALSE'}${attachment ? `, attachment_id = ${asRStringLiteral(attachment.attachmentId)}, auto_activate = ${attachment.autoActivate ? 'TRUE' : 'FALSE'}` : ''})`,
+        `  vscode_r_attach_sess(endpoint, sess_src, managed_root, consent_dir, source_helper, installer_helper, ${asRStringLiteral(backend)}, tool_root = tool_root, tool_consent_directory = tool_consent_dir, tool_library_helper = tool_library_helper, tool_consent_helper = tool_consent_helper, tool_prepare_helper = tool_prepare_helper, jgd_can_prompt = jgd_can_prompt, jgd_minimum_version = ${asRStringLiteral(TOOL_MINIMUM_VERSIONS.jgd)}, rstudioapi_can_prompt = rstudioapi_can_prompt, rstudioapi_minimum_version = ${asRStringLiteral(TOOL_MINIMUM_VERSIONS.rstudioapi)}, use_rstudioapi = ${config().get<boolean>('session.emulateRStudioAPI') ? 'TRUE' : 'FALSE'}, track_variables = ${trackVariablesSetting() ? 'TRUE' : 'FALSE'}${attachment ? `, attachment_id = ${asRStringLiteral(attachment.attachmentId)}, auto_activate = ${attachment.autoActivate ? 'TRUE' : 'FALSE'}` : ''})`,
         '    })',
         '    invisible(isTRUE(attached))',
         '  }, error = function(error) {',
@@ -1726,6 +1828,77 @@ export async function getSessConsentDirectory(): Promise<string> {
     return ensureAttachSessConsentService();
 }
 
+async function ensureAttachToolConsentService(
+    generation = attachmentLifecycleGeneration,
+): Promise<string> {
+    if (!isAttachmentLifecycleCurrent(generation)) {
+        return '';
+    }
+    if (attachToolConsentStartup) {
+        return attachToolConsentStartup;
+    }
+    if (attachToolConsentService && attachToolConsentDirectory) {
+        return attachToolConsentDirectory;
+    }
+
+    const startup = (async (): Promise<string> => {
+        const directory = path.join(
+            extensionContext.globalStorageUri.fsPath,
+            'tmp',
+            'attach',
+            'tool-consent',
+            crypto.randomBytes(16).toString('hex'),
+        );
+        let service: ToolConsentService | undefined;
+        try {
+            service = createToolConsentService(
+                directory,
+                () => config().get<boolean>('sessionWatcher') === true,
+                extensionContext.globalState,
+                200,
+            );
+            await service.start();
+            if (!isAttachmentLifecycleCurrent(generation)) {
+                await service.stop();
+                await removePathIfExists(directory);
+                return '';
+            }
+            attachToolConsentDirectory = directory;
+            attachToolConsentService = service;
+            return directory;
+        } catch (error) {
+            await service?.stop().catch(() => undefined);
+            await removePathIfExists(directory);
+            console.error('[session] Failed to start managed tool consent service', error);
+            return '';
+        }
+    })();
+    attachToolConsentStartup = startup;
+    try {
+        return await startup;
+    } finally {
+        if (attachToolConsentStartup === startup) {
+            attachToolConsentStartup = undefined;
+        }
+    }
+}
+
+/** Return the dedicated request directory for managed R tool installation consent. */
+export async function getToolConsentDirectory(): Promise<string> {
+    return ensureAttachToolConsentService();
+}
+
+/** Whether the running consent service may offer to install jgd for this plot backend. */
+export function canPromptForJgdInstall(backend: string): boolean {
+    const policy = backend === 'jgd' ? 'always' : backend === 'auto' ? 'once' : undefined;
+    return policy !== undefined && attachToolConsentService?.canPrompt(['jgd'], policy) === true;
+}
+
+/** Whether the running consent service may offer to install rstudioapi. */
+export function canPromptForRStudioApiInstall(): boolean {
+    return attachToolConsentService?.canPrompt(['rstudioapi'], 'once') === true;
+}
+
 function validateAttachmentEndpoint(endpoint: unknown): asserts endpoint is string {
     if (typeof endpoint !== 'string' || endpoint.length === 0 || endpoint.includes('\0')) {
         throw new TypeError('A non-empty local sess IPC endpoint is required.');
@@ -1772,6 +1945,7 @@ async function prepareAttachmentCore(
         .asAbsolutePath(path.join('dist', 'resources', 'sess'))
         .replace(/\\/g, '/');
     const consentDirectory = await ensureAttachSessConsentService(generation);
+    const toolConsentDirectory = await ensureAttachToolConsentService(generation);
     if (!isAttachmentLifecycleCurrent(generation)) {
         throw new Error('The session watcher shut down while preparing sess attachment.');
     }
@@ -1783,7 +1957,7 @@ async function prepareAttachmentCore(
     try {
         await fsp.writeFile(
             temporaryPath,
-            buildAttachSessionScript(endpoint, sessPath, consentDirectory, {
+            buildAttachSessionScript(endpoint, sessPath, consentDirectory, toolConsentDirectory, {
                 attachmentId,
                 autoActivate,
             }),
@@ -1845,6 +2019,7 @@ async function getAttachSessionCommandCore(): Promise<string> {
         .asAbsolutePath(path.join('dist', 'resources', 'sess'))
         .replace(/\\/g, '/');
     const consentDirectory = await ensureAttachSessConsentService(generation);
+    const toolConsentDirectory = await ensureAttachToolConsentService(generation);
     if (!isAttachmentLifecycleCurrent(generation)) {
         throw new Error('The session watcher is shutting down.');
     }
@@ -1861,7 +2036,12 @@ async function getAttachSessionCommandCore(): Promise<string> {
             try {
                 await fsp.writeFile(
                     temporaryPath,
-                    buildAttachSessionScript(pipePath, sessPath, consentDirectory),
+                    buildAttachSessionScript(
+                        pipePath,
+                        sessPath,
+                        consentDirectory,
+                        toolConsentDirectory,
+                    ),
                     { encoding: 'utf-8', mode: 0o600, flag: 'wx' },
                 );
                 await setOwnerOnlyPermissions(temporaryPath);
@@ -1917,11 +2097,16 @@ export async function shutdownSessionWatcher(): Promise<void> {
     nativeTerminalPidWaits.invalidateAll();
     attachmentLifecycleGeneration++;
     attachmentLifecycleStopping = true;
+    const startupMonitorStopped = terminalStartupWatcher?.dispose();
+    terminalStartupWatcher = undefined;
     const terminalIntegrationSnapshot = [...terminalIntegrations.values()];
     const shutdownGeneration = attachmentLifecycleGeneration;
     const consentStartup = attachConsentStartup;
     const consentService = attachConsentService;
     const consentDirectory = attachConsentDirectory;
+    const toolConsentStartup = attachToolConsentStartup;
+    const toolConsentService = attachToolConsentService;
+    const toolConsentDirectory = attachToolConsentDirectory;
     const serverStartup = globalSessionServerStartup;
     const pipePathAtShutdown = globalPipePath;
     const serverAtShutdown = globalSessionServer;
@@ -1970,10 +2155,12 @@ export async function shutdownSessionWatcher(): Promise<void> {
     sessionSelectionRevision++;
     revokeTerminalIntegrationSnapshot(terminalIntegrationSnapshot);
     enqueueSessionConnectionChanges(shutdownChanges);
-    await Promise.allSettled(pendingOperations);
+    await Promise.allSettled([...pendingOperations, startupMonitorStopped]);
     await manualCleanup.catch(() => undefined);
     await consentStartup?.catch(() => undefined);
     await consentService?.stop();
+    await toolConsentStartup?.catch(() => undefined);
+    await toolConsentService?.stop();
     if (attachConsentService === consentService) {
         attachConsentService = undefined;
     }
@@ -1985,6 +2172,18 @@ export async function shutdownSessionWatcher(): Promise<void> {
     }
     if (attachConsentStartup === consentStartup) {
         attachConsentStartup = undefined;
+    }
+    if (attachToolConsentService === toolConsentService) {
+        attachToolConsentService = undefined;
+    }
+    if (toolConsentDirectory) {
+        await removePathIfExists(toolConsentDirectory);
+        if (attachToolConsentDirectory === toolConsentDirectory) {
+            attachToolConsentDirectory = undefined;
+        }
+    }
+    if (attachToolConsentStartup === toolConsentStartup) {
+        attachToolConsentStartup = undefined;
     }
     // Await the startup snapshot so a server published by it can be closed below.
     await serverStartup?.catch(() => undefined);
@@ -2307,64 +2506,68 @@ export function removeSessionFiles(): void {
     console.info('[removeSessionFiles] Done');
 }
 
-async function updatePlot() {
-    if (!globalPipePath) {
-        return;
-    }
-    await globalPlotManager?.showStandardPlot();
-}
-
-export function deferWorkspaceRefresh(): void {
-    if (workspaceRefreshTimer) {
-        clearTimeout(workspaceRefreshTimer);
-        workspaceRefreshTimer = undefined;
+export function deferWorkspaceRefresh(terminal?: vscode.Terminal): void {
+    const target = terminal ? terminalRegistry.ownerOf(terminal) : activeSession;
+    if (target) {
+        workspaceRefreshes.get(target)?.defer();
     }
 }
 
-function scheduleWorkspaceRefresh(delayMs: number = 500): void {
-    workspaceRefreshPending = true;
-    if (workspaceRefreshTimer) {
-        clearTimeout(workspaceRefreshTimer);
+function workspaceRefreshFor(target: Session): WorkspaceRefreshScheduler<WorkspaceData> {
+    let refresh = workspaceRefreshes.get(target);
+    if (!refresh) {
+        refresh = new WorkspaceRefreshScheduler<WorkspaceData>(
+            async () => {
+                const response = await sessionRequest(
+                    { method: 'workspace', params: { revision: target.workspaceData.revision } },
+                    target,
+                );
+                if (!response) {
+                    return undefined;
+                }
+                if ((response as { unchanged?: boolean }).unchanged) {
+                    return target.workspaceData;
+                }
+                return response as WorkspaceData;
+            },
+            (data) => {
+                if (data === target.workspaceData) {
+                    invalidateWorkspaceChildren(target);
+                } else {
+                    updateSessionWorkspace(target, data);
+                }
+            },
+            () =>
+                sessions.get(target.sessionId) === target &&
+                !target.workspaceUnavailable &&
+                isConnectedSession(target),
+            (error) => console.error('[updateWorkspace]', error),
+        );
+        workspaceRefreshes.set(target, refresh);
     }
-    workspaceRefreshTimer = setTimeout(() => {
-        workspaceRefreshTimer = undefined;
-        void runWorkspaceRefresh();
-    }, delayMs);
+    return refresh;
 }
 
-async function runWorkspaceRefresh(): Promise<void> {
-    if (workspaceRefreshInProgress || !workspaceRefreshPending) {
-        return;
-    }
-    workspaceRefreshPending = false;
-    workspaceRefreshInProgress = true;
-    try {
-        await updateWorkspace();
-    } finally {
-        workspaceRefreshInProgress = false;
-        if (workspaceRefreshPending) {
-            scheduleWorkspaceRefresh();
-        }
+function scheduleWorkspaceRefresh(delayMs: number = 500, target = activeSession): void {
+    if (target) {
+        workspaceRefreshFor(target).invalidate(delayMs);
     }
 }
 
-export async function updateWorkspace() {
-    const requestedSession = activeSession;
-    if (
-        (!globalPipePath && !requestedSession?.requester) ||
-        !requestedSession ||
-        requestedSession.workspaceUnavailable
-    ) {
-        return;
+/** Resolve dirty metadata for the document's owner without selecting that session. */
+export function ensureSessionWorkspace(target: Session): Promise<void> {
+    // Interactive agents own invalidation and publish their complete cached workspace.
+    if (target.requester) {
+        return Promise.resolve();
     }
-    try {
-        const response = await sessionRequest({ method: 'workspace' }, requestedSession);
-        if (response && sessions.get(requestedSession.sessionId) === requestedSession) {
-            updateSessionWorkspace(requestedSession, response as WorkspaceData);
-            console.info('[updateWorkspace] Done');
-        }
-    } catch (e) {
-        console.error(e);
+    return workspaceRefreshFor(target).ensure();
+}
+
+export async function updateWorkspace(): Promise<void> {
+    if (activeSession) {
+        const refresh = workspaceRefreshFor(activeSession);
+        refresh.invalidate();
+        await refresh.ensure();
     }
 }
 
@@ -2621,6 +2824,34 @@ export function getViewerSessionContext(
             ? saved
             : attached;
     return owner ? createViewerSessionContext(owner, sessionProcessMonitor) : undefined;
+}
+
+export function resolvePlotSession(source: ViewerSessionSource): Session | undefined {
+    const target = sessions.get(source.sessionId);
+    return target &&
+        !target.processExited &&
+        isConnectedSession(target) &&
+        sessionProcessIdentity(target) === sessionProcessIdentity(source)
+        ? target
+        : undefined;
+}
+
+// JGD connects over a local socket and labels devices as r-<pid>-<device>.
+// Never infer ownership from whichever terminal happens to be active.
+export function resolveJgdSessionSource(deviceLabel: string): ViewerSessionSource | undefined {
+    const match = /^r-(\d+)-\d+$/.exec(deviceLabel);
+    if (!match) {
+        return undefined;
+    }
+    const owners = [...sessions.values()].filter(
+        (owner) =>
+            owner.pid === match[1] &&
+            owner.rVer &&
+            isLocalHost(owner.host) &&
+            !owner.processExited &&
+            isConnectedSession(owner),
+    );
+    return owners.length === 1 ? getViewerSessionContext(owners[0].sessionId)?.source : undefined;
 }
 
 export async function getTableHtml(
@@ -3503,6 +3734,9 @@ import * as rstudioapi from './rstudioapi';
 
 export async function activateSession(session: Session): Promise<void> {
     sessionSelectionRevision++;
+    if (activeSession && activeSession !== session) {
+        workspaceRefreshes.get(activeSession)?.defer();
+    }
     activeSession = session;
     const refreshed = refreshActiveSession(session);
     if (!session.workspaceUnavailable) {
@@ -3625,44 +3859,97 @@ async function findLocalTerminal(
     signal?: AbortSignal,
 ): Promise<NativeTerminalCandidate | undefined> {
     const candidates = new Map<number, NativeTerminalCandidate>();
-    for (const terminal of window.terminals) {
+    const pending = new Map<vscode.Terminal, AbortController>();
+    const cancelPending = (): void => {
+        for (const controller of pending.values()) {
+            controller.abort();
+        }
+    };
+    let invalidated = false;
+    let exactMatch!: (candidate: NativeTerminalCandidate) => void;
+    const exact = new Promise<NativeTerminalCandidate>((resolve) => {
+        exactMatch = resolve;
+    });
+    // A terminal's processId can remain pending indefinitely. Read candidates
+    // concurrently, return exact matches immediately, and bound other PID waits.
+    const timer = setTimeout(cancelPending, 1000);
+    signal?.addEventListener('abort', cancelPending, { once: true });
+    try {
         if (signal?.aborted) {
             return undefined;
         }
-        if (!isNativeTerminalEligible(terminal)) {
-            continue;
-        }
-        const isCurrent = terminalRegistry.snapshot(terminal);
-        const pidWait = await nativeTerminalPidWaits.waitFor(terminal, () => terminal.processId, {
-            signal,
-            isEligible: () => isNativeTerminalEligible(terminal),
-        });
-        if (pidWait.kind === 'invalidated') {
-            if (pidWait.reason !== 'terminal') {
-                return undefined;
+        const reads = window.terminals.filter(isNativeTerminalEligible).map(async (terminal) => {
+            if (signal?.aborted || invalidated) {
+                return;
             }
-            continue;
+            const isCurrent = terminalRegistry.snapshot(terminal);
+            const controller = new AbortController();
+            pending.set(terminal, controller);
+            try {
+                const pidWait = await nativeTerminalPidWaits.waitFor(
+                    terminal,
+                    () => terminal.processId,
+                    {
+                        signal: controller.signal,
+                        isEligible: () => isNativeTerminalEligible(terminal),
+                    },
+                );
+                if (pidWait.kind === 'invalidated') {
+                    if (pidWait.reason === 'lifecycle') {
+                        invalidated = true;
+                        cancelPending();
+                    }
+                    return;
+                }
+                const terminalPid = pidWait.value;
+                const candidate = {
+                    terminal,
+                    pid: String(terminalPid),
+                    isCurrent: () =>
+                        !signal?.aborted &&
+                        pidWait.isCurrent() &&
+                        isCurrent() &&
+                        isNativeTerminalEligible(terminal),
+                };
+                if (terminalPid === undefined || !candidate.isCurrent()) {
+                    return;
+                }
+                candidates.set(terminalPid, candidate);
+                if (candidate.pid === rPid) {
+                    exactMatch(candidate);
+                }
+            } finally {
+                // Completed candidates keep their validity checks after we
+                // cancel unfinished reads on early return or at the deadline.
+                pending.delete(terminal);
+            }
+        });
+        const complete = Promise.all(reads).then(() => undefined);
+        const direct = await Promise.race([exact, complete]);
+        if (signal?.aborted || invalidated) {
+            return undefined;
         }
-        const terminalPid = pidWait.value;
-        if (terminalPid === undefined || !pidWait.isCurrent() || !isCurrent()) {
-            continue;
+        if (direct?.isCurrent()) {
+            return direct;
         }
-        const candidate = {
-            terminal,
-            pid: String(terminalPid),
-            isCurrent: () =>
-                pidWait.isCurrent() && isCurrent() && isNativeTerminalEligible(terminal),
-        };
-        if (candidate.pid === rPid) {
-            return candidate;
-        }
-        candidates.set(terminalPid, candidate);
+        await complete;
+    } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', cancelPending);
+        cancelPending();
+    }
+    if (signal?.aborted || invalidated) {
+        return undefined;
     }
     if (!candidates.size) {
         return undefined;
     }
     // Prefer the nearest terminal ancestor; never associate a sibling process.
     const ancestors = await getProcessAncestors(Number(rPid));
+    if (!ancestors) {
+        // Not knowing the ancestors does not rule out any terminal.
+        throw new Error('Could not read the process table');
+    }
     const attachedRPids = new Set(
         [...sessions.values()]
             .filter((session) => isLocalHost(session.host) && !session.socket.destroyed)
@@ -3799,58 +4086,22 @@ async function handleNotification(message: Record<string, unknown>, socket: IpcS
             pendingSessionAttachments.set(sessionId, pendingAttachment);
             const selectionRevision = sessionSelectionRevision;
             const selectedTerminal = window.activeTerminal;
-            const discardPendingAttachment = (): void => {
-                if (pendingSessionAttachments.get(sessionId) !== pendingAttachment) {
-                    return;
-                }
-                pendingSessionAttachments.delete(sessionId);
-                pendingAttachment.controller.abort();
-                if (!socket._sessionId) {
-                    socket.destroy();
-                }
-            };
-            let candidate: NativeTerminalCandidate | undefined;
-            try {
-                candidate =
-                    autoActivate && rPid && isLocalHost(host)
-                        ? await findLocalTerminal(rPid, pendingAttachment.controller.signal)
-                        : undefined;
-            } catch (error) {
-                discardPendingAttachment();
-                throw error;
-            }
-            if (!isLiveSessionSocket(socket)) {
-                discardPendingAttachment();
-                return;
-            }
-            // Another attach notification on this socket may have completed while
-            // local terminal association was being resolved above.
-            const attachedSessionId = socket._sessionId;
-            if (attachedSessionId) {
-                if (attachedSessionId !== sessionId) {
-                    void window.showErrorMessage(
-                        `Cannot attach R session ${sessionId}: this IPC connection is already bound to session ${attachedSessionId}. Reconnect using a new IPC connection.`,
-                    );
-                    socket.destroy();
-                }
-                return;
-            }
-            const currentPendingAttachment = pendingSessionAttachments.get(sessionId);
-            if (currentPendingAttachment !== pendingAttachment) {
-                // A newer handshake can reuse the same socket. Only destroy a
-                // different obsolete socket; never close the newer handshake's socket.
-                if (currentPendingAttachment?.socket !== socket) {
-                    socket.destroy();
-                }
-                return;
-            }
-            pendingSessionAttachments.delete(sessionId);
-            if (!isLiveSessionSocket(socket)) {
-                socket.destroy();
-                return;
-            }
-            const native = candidate?.isCurrent() ? candidate : undefined;
+
+            // Register the connection before any await. Finding its terminal can
+            // take seconds (a process-table query on Windows), and the session
+            // must be usable while that runs; the terminal is associated after.
             const previous = sessions.get(sessionId);
+            // A reconnect from the same local R process keeps its native terminal,
+            // so selecting that terminal still selects the session meanwhile.
+            const inherited =
+                previous &&
+                rPid &&
+                previous.pid === rPid &&
+                isLocalHost(host) &&
+                previous.host === (host || 'unknown')
+                    ? terminalRegistry.forSession(previous)
+                    : undefined;
+            const inheritedTerminalPid = previous?.socket._terminalPid;
             if (previous) {
                 terminalRegistry.releaseSession(previous);
             }
@@ -3863,6 +4114,19 @@ async function handleNotification(message: Record<string, unknown>, socket: IpcS
             );
             session.connectionId = crypto.randomBytes(16).toString('hex');
             session.attachmentId = attachmentId;
+            session.rVer = String(params.version);
+            session.pid = rPid;
+            session.info = (params.info as SessionInfo | undefined) ?? {
+                version: session.rVer,
+                command: '',
+                start_time: '',
+            };
+            session.sessionDir = params.tempdir;
+            session.workingDir = params.wd;
+            let lookupDone!: () => void;
+            socket._terminalLookup = new Promise<void>((resolve) => {
+                lookupDone = resolve;
+            });
             socket._sessionId = sessionId;
             sessions.set(sessionId, session);
             const changes: RSessionConnectionChange[] = [];
@@ -3873,32 +4137,95 @@ async function handleNotification(message: Record<string, unknown>, socket: IpcS
             if (previous && previous.socket !== socket) {
                 previous.socket.destroy();
             }
-            session.rVer = String(params.version);
-            session.pid = rPid;
-            session.info = (params.info as SessionInfo | undefined) ?? {
-                version: session.rVer,
-                command: '',
-                start_time: '',
-            };
-            session.sessionDir = params.tempdir;
-            session.workingDir = params.wd;
-
-            const terminalPid =
-                native && terminalRegistry.attachNative(native.terminal, session)
-                    ? native.pid
+            // Only an attach that would look up its terminal inherits it, and
+            // only while the terminal is still eligible: one that gained a
+            // terminal integration since must go through that integration.
+            // The lookup below confirms or releases this provisional binding.
+            const provisional =
+                autoActivate &&
+                inherited?.kind === 'native' &&
+                isNativeTerminalEligible(inherited.terminal) &&
+                terminalRegistry.attachNative(inherited.terminal, session)
+                    ? terminalRegistry.forSession(session)
                     : undefined;
-            if (terminalPid) {
-                socket._terminalPid = Number(terminalPid);
+            if (provisional && inheritedTerminalPid) {
+                socket._terminalPid = inheritedTerminalPid;
             }
+            // Replacing the selected connection keeps the user's logical choice.
+            const replacesSelection = previous !== undefined && activeSession === previous;
+            let activation: Promise<void> = replacesSelection
+                ? activateSession(session)
+                : Promise.resolve();
+            // The lookup below can take seconds; observe a rejection now and
+            // still surface it when the activation is awaited.
+            activation.catch(() => undefined);
+            const isCurrentAttachment = () =>
+                sessions.get(sessionId) === session &&
+                session.socket === socket &&
+                socket._sessionId === sessionId &&
+                isLiveSessionSocket(socket) &&
+                !pendingAttachment.controller.signal.aborted;
+            // Start the lookup before notifying listeners, so its ownership snapshot
+            // detects a terminal a listener binds explicitly.
+            let lookupFailed = false;
+            const discovery =
+                autoActivate && rPid && isLocalHost(host)
+                    ? findLocalTerminal(rPid, pendingAttachment.controller.signal).catch(
+                          (error: unknown) => {
+                              lookupFailed = true;
+                              console.error(
+                                  `[startSessionWatcher] terminal lookup for session ${sessionId} failed`,
+                                  error,
+                              );
+                              return undefined;
+                          },
+                      )
+                    : Promise.resolve(undefined);
+            const connected = createSessionReference(session);
+            if (connected) {
+                changes.push(Object.freeze({ kind: 'connected', session: connected }));
+            }
+            enqueueSessionConnectionChanges(changes);
+            purgeAddinPickerItems();
+
+            let candidate: NativeTerminalCandidate | undefined;
+            try {
+                candidate = await discovery;
+            } finally {
+                if (pendingSessionAttachments.get(sessionId) === pendingAttachment) {
+                    pendingSessionAttachments.delete(sessionId);
+                }
+            }
+            if (!isCurrentAttachment()) {
+                lookupDone();
+                await activation;
+                return;
+            }
+            const native = candidate?.isCurrent() ? candidate : undefined;
+            if (native && terminalRegistry.attachNative(native.terminal, session)) {
+                socket._terminalPid = Number(native.pid);
+            } else if (
+                provisional &&
+                (!lookupFailed || !isNativeTerminalEligible(provisional.terminal)) &&
+                terminalRegistry.forSession(session) === provisional
+            ) {
+                // The lookup ruled out the inherited terminal, for example
+                // because a connected R process is between it and this one, or
+                // the terminal gained an integration while the lookup failed.
+                // A binding made during the lookup is kept.
+                terminalRegistry.releaseSession(session);
+                socket._terminalPid = undefined;
+            }
+            const terminalPid =
+                terminalRegistry.forSession(session)?.kind === 'native'
+                    ? socket._terminalPid
+                    : undefined;
 
             const canUseLegacyUiEffects =
                 autoActivate &&
                 selectionRevision === sessionSelectionRevision &&
                 selectedTerminal === window.activeTerminal;
-            let activation: Promise<void> = Promise.resolve();
-            if (previous && activeSession === previous) {
-                activation = activateSession(session);
-            } else if (autoActivate) {
+            if (!replacesSelection && autoActivate) {
                 activation = activateAttachedSession(
                     session,
                     previous,
@@ -3906,19 +4233,14 @@ async function handleNotification(message: Record<string, unknown>, socket: IpcS
                     selectedTerminal,
                 );
             }
-            // Capture after the synchronous activation decision but before notifying
-            // listeners, so a reentrant user/listener selection cancels stale effects.
+            // Capture after the synchronous activation decision, so a later
+            // user or listener selection cancels stale effects.
             const committedSelectionRevision = sessionSelectionRevision;
-            const connected = createSessionReference(session);
-            if (connected) {
-                changes.push(Object.freeze({ kind: 'connected', session: connected }));
-            }
-            enqueueSessionConnectionChanges(changes);
 
             console.info(
                 `[startSessionWatcher] attach session ${sessionId} (${host || 'unknown'}:${rPid || 'unknown'}), terminal PID: ${terminalPid ?? 'unassociated'}`,
             );
-            purgeAddinPickerItems();
+            lookupDone();
             await activation;
             const mayApplyUiEffects = () =>
                 activeSession === session ||
@@ -3927,7 +4249,7 @@ async function handleNotification(message: Record<string, unknown>, socket: IpcS
                 return;
             }
             if (typeof params.plot_url === 'string' && params.plot_url) {
-                await globalPlotManager?.showHttpgdPlot(params.plot_url);
+                await globalPlotManager?.showHttpgdPlot(params.plot_url, session);
             }
             if (isLiveSessionSocket(socket) && isCurrentSocket(socket) && mayApplyUiEffects()) {
                 scheduleWorkspaceRefresh(0);
@@ -3936,8 +4258,14 @@ async function handleNotification(message: Record<string, unknown>, socket: IpcS
         }
 
         case 'workspace_updated': {
-            if (socket === activeSession?.socket) {
-                scheduleWorkspaceRefresh();
+            const target = socket._sessionId && sessions.get(socket._sessionId);
+            if (target && target.socket === socket) {
+                const refresh = workspaceRefreshFor(target);
+                if (target === activeSession) {
+                    refresh.invalidate(500);
+                } else {
+                    refresh.invalidate();
+                }
             }
             break;
         }
@@ -3947,7 +4275,12 @@ async function handleNotification(message: Record<string, unknown>, socket: IpcS
         }
         case 'httpgd': {
             if (typeof params.url === 'string' && params.url) {
-                await globalPlotManager?.showHttpgdPlot(params.url);
+                const target = socket._sessionId ? sessions.get(socket._sessionId) : undefined;
+                await globalPlotManager?.showHttpgdPlot(
+                    params.url,
+                    target,
+                    params.restoring === true,
+                );
             }
             break;
         }
@@ -4050,7 +4383,10 @@ async function handleNotification(message: Record<string, unknown>, socket: IpcS
             break;
         }
         case 'plot_updated': {
-            void updatePlot();
+            const target = socket._sessionId && sessions.get(socket._sessionId);
+            if (target && target.socket === socket) {
+                void globalPlotManager?.showStandardPlot(target, params.restoring === true);
+            }
             break;
         }
         case 'restart_r': {
@@ -4209,6 +4545,7 @@ export async function cleanupSession(sessionId: string, closingSocket?: IpcSocke
     if (!session || (closingSocket && session.socket !== closingSocket)) {
         return;
     }
+    workspaceRefreshes.get(session)?.dispose();
     sessions.delete(sessionId);
     disposeJdvHost(sessionId);
     terminalRegistry.releaseSession(session);
@@ -4229,46 +4566,25 @@ export async function cleanupSession(sessionId: string, closingSocket?: IpcSocke
 export async function sessionRequest(
     data: Record<string, unknown>,
     target: Session | string | null | undefined = activeSession,
+    options: RpcRequestOptions = {},
 ): Promise<unknown> {
     try {
         const owner = typeof target === 'string' ? sessions.get(target) : target;
-        if (owner?.requester) {
-            return await owner.requester(data);
+        const requester = owner?.requester;
+        if (requester) {
+            return await withRpcCancellation(() => requester(data), options.signal);
         }
         // An explicitly bound viewer must never fall back to the active session.
         const socket = owner?.socket ?? (target === undefined ? pipeClient : undefined);
-        if (!socket || socket.destroyed) {
+        const rpc = socket && nativeRpcConnections.get(socket);
+        if (!socket || socket.destroyed || !rpc) {
             throw new Error('IPC socket is not connected');
         }
-
-        return await new Promise((resolve, reject) => {
-            const id =
-                data.id !== undefined ? Number(data.id) : Math.floor(Math.random() * 1000000);
-            const payload = data.jsonrpc
-                ? data
-                : {
-                      jsonrpc: '2.0',
-                      id,
-                      ...data,
-                  };
-
-            pendingRequests.set(id, { resolve, reject, socket });
-
-            try {
-                socket.write(JSON.stringify(payload) + '\n');
-            } catch (e) {
-                pendingRequests.delete(id);
-                reject(e);
-            }
-
-            setTimeout(() => {
-                if (pendingRequests.has(id)) {
-                    pendingRequests.delete(id);
-                    reject(new Error('Request timed out'));
-                }
-            }, 5000);
-        });
+        return await rpc.request(data, options);
     } catch (error) {
+        if (error instanceof Error && error.name === 'AbortError') {
+            return undefined;
+        }
         if (error instanceof Error) {
             console.log('error message: ', error.message);
         } else {

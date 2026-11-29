@@ -4,12 +4,21 @@ import * as path from 'path';
 import * as os from 'os';
 import { randomBytes, randomUUID } from 'crypto';
 import { StringDecoder } from 'string_decoder';
+import { localEndpoint, listenLocal } from './transport';
 import { JsonLines } from './framing';
 import { SessionJournal, atomicJson, retainedAssetIds } from './journal';
 import { AssetStore } from './assets';
-import { BackendEvent, BackendFactory, SessionBackend, inspectionMethod } from './backend';
+import {
+    BackendEvent,
+    BackendFactory,
+    DispatchNotSentError,
+    SessionBackend,
+    StopRefusedError,
+    inspectionMethod,
+} from './backend';
 import {
     AGENT_PROTOCOL,
+    MAX_MESSAGE_BYTES,
     AgentConfig,
     AgentSnapshot,
     ExecutionRecord,
@@ -20,14 +29,28 @@ import {
     identifier,
     sessionLabel,
 } from './protocol';
-import { searchHistory } from './history';
+import { MessagePages, boundedJson } from './messagePages';
 import { normalizeJdvDisplay } from './jdvTable';
+import { isDeepStrictEqual } from 'node:util';
+import { WorkspaceRefreshScheduler } from '../workspaceRefresh';
+
+/**
+ * Inspection failures that mean R never started the request: it waited too
+ * long to start, or the client or arf did not queue it.
+ */
+const RETRYABLE_INSPECTION_FAILURES: ReadonlySet<unknown> = new Set([
+    'queue_timeout',
+    'overloaded',
+    'queue_full',
+]);
 
 interface Client {
     socket: net.Socket;
     authenticated: boolean;
     subscribed: boolean;
     id: string;
+    paging?: boolean;
+    pages: MessagePages;
 }
 /** This process never imports vscode and is supervised independently of the editor. */
 export class SessionAgent {
@@ -45,6 +68,7 @@ export class SessionAgent {
     private current?: string;
     private input?: Record<string, unknown>;
     private workspace?: Record<string, unknown>;
+    private workspaceRefresh: WorkspaceRefreshScheduler<Record<string, unknown>>;
     private outputBytes = new Map<string, number>();
     private truncated = new Set<string>();
     private retentionWarnings = new Set<string>();
@@ -53,7 +77,19 @@ export class SessionAgent {
     private closing?: Promise<void>;
     private stopped = false;
     private stopping = false;
+    private stopRequest?: Promise<void>;
+    /** The status that `stopping` masks, which a refused Stop restores. */
+    private runtimeStatus: SessionManifest['status'] = 'starting';
     private dispatching = false;
+    /** Retries a dispatch that could not reach R, without sending a cell twice. */
+    private redispatchTimer?: NodeJS.Timeout;
+    private redispatchDelay = 0;
+    /** Resolves once the dispatch in flight has recorded the outcome it established. */
+    private dispatchAttempt?: Promise<void>;
+    /** Stops the dispatch in flight until its code is written. */
+    private dispatchAbort?: AbortController;
+    /** Whether the cell of the dispatch in flight was cancelled, rather than held for Stop. */
+    private dispatchCancelled = false;
     private externalOutput: Record<string, unknown>[] = [];
     private externalBytes = 0;
     private externalTimer?: NodeJS.Timeout;
@@ -78,6 +114,56 @@ export class SessionAgent {
             () => retainedAssetIds(config.storage),
         );
         this.backend = factory(config);
+        this.workspaceRefresh = new WorkspaceRefreshScheduler(
+            async () => {
+                const response = object(
+                    await this.backend.inspect({
+                        method: 'workspace',
+                        params: { revision: this.workspace?.revision },
+                        timeout: 2000,
+                    }),
+                );
+                return response.unchanged ? this.workspace : response;
+            },
+            (workspace) => {
+                if (!isDeepStrictEqual(workspace, this.workspace)) {
+                    // Cache only a published workspace. If publishing fails,
+                    // such as when the journal cannot be written, the next
+                    // read asks for the last published revision and gets the
+                    // whole workspace again instead of an unchanged reply.
+                    this.event('workspace', workspace);
+                    this.workspace = workspace;
+                } else {
+                    this.event('workspaceInvalidated', {});
+                }
+            },
+            () =>
+                !this.stopped &&
+                !this.stopping &&
+                this.backendReady &&
+                !this.current &&
+                this.manifest.capabilities.inspection !== false,
+            undefined,
+            // Unlike a terminal session's, the agent's workspace is not
+            // refreshed when completions or documents read it, only after
+            // executions, on notifications, and on a manual refresh. Retry an
+            // inspection that failed, such as by timing out on a busy machine,
+            // so the cache does not stay stale until one of those.
+            {
+                retryDelaysMs: [500, 2000, 5000],
+                shouldRetry: (error) =>
+                    // Without a deadline, as for an adopted session's socket,
+                    // R keeps running an inspection after it times out, so a
+                    // retry could queue another full scan of the workspace.
+                    this.backend.capabilities.inspectionDeadline !== false &&
+                    // Retry only an inspection that never started. One that
+                    // started may have forced a promise in the global
+                    // environment, and a retry would run its code again.
+                    error instanceof Error &&
+                    error.name === 'InspectionError' &&
+                    RETRYABLE_INSPECTION_FAILURES.has((error as { kind?: unknown }).kind),
+            },
+        );
         this.manifest = {
             protocol: AGENT_PROTOCOL,
             id: config.id,
@@ -85,7 +171,7 @@ export class SessionAgent {
             label: config.label,
             host: os.hostname(),
             directory: config.directory,
-            endpoint: path.join(this.runtime, 'control.sock'),
+            endpoint: localEndpoint(this.runtime, 'control.sock'),
             token: randomBytes(32).toString('hex'),
             agentPid: process.pid,
             provider: config.provider,
@@ -100,11 +186,14 @@ export class SessionAgent {
                 rename: true,
                 cancelQueued: true,
                 assetStorage: true,
+                // Stop never signals an adopted arf. Clients do not ask an
+                // older agent, which would, to stop an adopted session.
+                adoptedStop: true,
             },
             supervision: config.supervision,
         };
         // A previous agent's accepted/running work must never be replayed automatically.
-        for (const entry of this.journal.executions.values()) {
+        for (const entry of this.journal.executions.unfinished()) {
             if (entry.state === 'running' || entry.state === 'queued') {
                 this.journal.update({ ...entry, state: 'unknown', ended: Date.now() });
             }
@@ -121,6 +210,9 @@ export class SessionAgent {
             }
             this.manifest.assetBase = this.assets.base;
             await this.listen(this.manifest.endpoint, (socket) => this.connectClient(socket));
+            if (this.stopped) {
+                throw new Error('Agent stopped during startup');
+            }
             this.saveManifest();
             await this.backend.start();
             if (this.stopped) {
@@ -129,6 +221,16 @@ export class SessionAgent {
             Object.assign(this.manifest.capabilities, this.backend.capabilities);
             this.saveManifest();
         } catch (error) {
+            if (!this.stopped) {
+                // The editor may already have opened the control endpoint. Save the
+                // cause before closing its socket so it can diagnose the disconnect.
+                this.manifest.startupError = error instanceof Error ? error.message : String(error);
+                try {
+                    this.saveManifest();
+                } catch {
+                    // A storage failure must still release the backend and report the original error.
+                }
+            }
             await this.close();
             throw error;
         }
@@ -138,11 +240,7 @@ export class SessionAgent {
     private async listen(endpoint: string, connect: (socket: net.Socket) => void): Promise<void> {
         const server = net.createServer(connect);
         this.servers.push(server);
-        await new Promise<void>((resolve, reject) => {
-            server.once('error', reject);
-            server.listen(endpoint, resolve);
-        });
-        fs.chmodSync(endpoint, 0o600);
+        await listenLocal(server, endpoint);
     }
 
     private saveManifest(): void {
@@ -175,8 +273,13 @@ export class SessionAgent {
     }
 
     private state(status: SessionManifest['status']): void {
-        if (this.stopped) {
+        // A confirmed exit is final for this generation. Later events of a
+        // cell still settle its record, but not the session's status.
+        if (this.stopped || this.manifest.status === 'exited') {
             return;
+        }
+        if (status !== 'stopping') {
+            this.runtimeStatus = status;
         }
         if (this.stopping && status !== 'exited') {
             status = 'stopping';
@@ -201,17 +304,54 @@ export class SessionAgent {
     }
 
     private send(socket: net.Socket, message: unknown): void {
-        if (!socket.destroyed) {
-            if (socket.writableLength > 8 * 1024 * 1024) {
+        if (socket.destroyed) {
+            return;
+        }
+        if (socket.writableLength > 8 * 1024 * 1024) {
+            socket.destroy();
+            return;
+        }
+        let encoded = boundedJson(message);
+        if (Buffer.byteLength(encoded) > MAX_MESSAGE_BYTES) {
+            const client = [...this.clients].find((entry) => entry.socket === socket);
+            const value = message as { id?: number; result?: unknown; event?: SessionEvent };
+            if (client?.paging) {
+                try {
+                    encoded = value.event
+                        ? JSON.stringify({ eventPage: client.pages.retain(value.event) })
+                        : JSON.stringify({
+                              id: value.id,
+                              resultPage: client.pages.retain(value.result),
+                          });
+                } catch (error) {
+                    if (value.id !== undefined) {
+                        encoded = JSON.stringify({ id: value.id, error: String(error) });
+                    } else {
+                        socket.destroy();
+                        return;
+                    }
+                }
+            } else if (value.id !== undefined) {
+                encoded = JSON.stringify({
+                    id: value.id,
+                    error: 'Response exceeds the message limit; update vscode-R to read paged snapshots',
+                });
+            } else {
                 socket.destroy();
                 return;
             }
-            socket.write(JSON.stringify(message) + '\n');
         }
+        socket.write(encoded + '\n');
     }
 
     private connectClient(socket: net.Socket): void {
-        const client: Client = { socket, authenticated: false, subscribed: false, id: '' };
+        const client: Client = {
+            socket,
+            authenticated: false,
+            subscribed: false,
+            id: '',
+            pages: new MessagePages(),
+        };
         this.clients.add(client);
         const authTimer = setTimeout(() => {
             if (!client.authenticated) {
@@ -238,7 +378,7 @@ export class SessionAgent {
             clearTimeout(authTimer);
             this.clients.delete(client);
             if (this.manifest.status === 'exited' && !this.clients.size && !this.stopped) {
-                void this.close();
+                this.closeAfterExit(true);
             }
             // Keep the lease briefly for reconnect; accepted executions keep running.
         });
@@ -258,6 +398,7 @@ export class SessionAgent {
             throw new Error('Invalid request');
         }
         const params = object(request.params ?? {});
+        client.pages.expire();
         if (!client.authenticated) {
             if (
                 request.method !== 'hello' ||
@@ -269,6 +410,7 @@ export class SessionAgent {
             }
             client.id = identifier(params.clientId);
             client.authenticated = true;
+            client.paging = params.paging === true;
             this.send(client.socket, { id: request.id, result: this.manifest });
             return;
         }
@@ -277,6 +419,9 @@ export class SessionAgent {
         }
         let result: unknown = true;
         switch (request.method) {
+            case 'messagePage':
+                result = client.pages.read(String(params.token), Number(params.offset));
+                break;
             case 'claim':
                 if (
                     !this.lease ||
@@ -312,7 +457,7 @@ export class SessionAgent {
                 if (!Number.isSafeInteger(before) || Number(before) < 1) {
                     throw new Error('Invalid history cursor');
                 }
-                result = searchHistory(this.journal.executions.values(), query, Number(before));
+                result = this.journal.executions.history(query, Number(before));
                 break;
             }
             case 'rename': {
@@ -334,18 +479,25 @@ export class SessionAgent {
             case 'snapshot': {
                 const recent = this.journal.recent(
                     Math.max(1, Math.min(Number(params.limit) || 50, this.config.historyLimit)),
+                    this.current,
                 );
-                // Bound one protocol response. Older/full output remains in the journal.
+                // Bound historical output while preserving active code whose JSON
+                // escapes exceed the allowance. send() pages the complete envelope.
                 let size = 0;
                 const executions: ExecutionRecord[] = [];
-                for (const record of recent.executions.slice().reverse()) {
+                for (const record of recent.executions
+                    .slice()
+                    .sort((a, b) =>
+                        a.id === this.current ? -1 : b.id === this.current ? 1 : b.order - a.order,
+                    )) {
                     const bytes = Buffer.byteLength(JSON.stringify(record));
-                    if (size + bytes > 1400 * 1024) {
+                    if (record.id !== this.current && size + bytes > 1400 * 1024) {
                         break;
                     }
                     size += bytes;
-                    executions.unshift(record);
+                    executions.push(record);
                 }
+                executions.sort((a, b) => a.order - b.order);
                 const ids = new Set(executions.map((record) => record.id));
                 const events: SessionEvent[] = [];
                 for (const event of recent.events.slice().reverse()) {
@@ -439,8 +591,10 @@ export class SessionAgent {
                 if (params.id && params.id !== this.current) {
                     throw new Error('Execution is no longer running');
                 }
-                // Inspection can still be running after its request timed out,
-                // without a submitted execution in `current`.
+                // Only a submission is interrupted. An inspection stops by itself
+                // at its execution deadline, where the runtime supports one, so
+                // it is not an interrupt target; the backend rejects the request
+                // when nothing has been submitted.
                 await this.backend.interrupt();
                 break;
             case 'input':
@@ -467,11 +621,14 @@ export class SessionAgent {
                 if (this.backend.capabilities.inspection === false) {
                     throw new Error('This runtime does not support inspection');
                 }
-                if (this.current) {
-                    if (params.method === 'workspace') {
-                        result = this.workspace ?? {};
-                        break;
+                if (params.method === 'workspace') {
+                    if (!this.current) {
+                        await this.refreshWorkspace();
                     }
+                    result = this.workspace ?? {};
+                    break;
+                }
+                if (this.current) {
                     throw new Error('R is busy; cached data remains available. Retry when idle.');
                 }
                 result = await this.backend.inspect({
@@ -548,9 +705,7 @@ export class SessionAgent {
                     throw new Error('Stop R before shutting down its agent');
                 }
                 this.send(client.socket, { id: request.id, result: true });
-                setTimeout(() => {
-                    void this.close();
-                }, 100);
+                setTimeout(() => this.closeAfterExit(false), 100);
                 return;
             default:
                 throw new Error(`Unknown agent method: ${request.method}`);
@@ -586,7 +741,7 @@ export class SessionAgent {
                     event.executionId,
                 );
             } catch {
-                this.manifest.status = 'unknown';
+                this.runtimeStatus = this.manifest.status = 'unknown';
             }
         }
     }
@@ -649,9 +804,7 @@ export class SessionAgent {
                 this.event(event.type, { method: event.method, params: event.params }, executionId);
                 break;
             case 'workspaceChanged':
-                if (!this.current) {
-                    void this.refreshWorkspace();
-                }
+                this.workspaceRefresh.invalidate(25);
                 break;
             case 'clientRequest': {
                 const id = this.nextRequest++;
@@ -700,19 +853,29 @@ export class SessionAgent {
                     break;
                 }
                 this.backendReady = false;
+                this.workspaceRefresh.invalidate();
                 if (this.current) {
                     this.uncertain(this.current, event.message);
                 }
                 this.state('unknown');
                 break;
-            case 'exit':
+            case 'exit': {
                 this.backendReady = false;
                 this.event('exit', { code: event.code, signal: event.signal });
-                if (this.current) {
-                    this.finish(this.journal.executions.get(this.current)!, 'unknown');
+                const current = this.current && this.journal.executions.get(this.current);
+                // A cell whose dispatch is in flight may not have been sent;
+                // the dispatch settles its outcome.
+                if (current && !(this.dispatching && current.state === 'queued')) {
+                    this.finish(current, 'unknown');
                 }
                 this.state('exited');
+                // A Stop whose exit came after its caller left, such as from
+                // Stop Selected, ends the agent as the last client would have.
+                if (this.stopping && !this.clients.size) {
+                    this.closeAfterExit(true);
+                }
                 break;
+            }
         }
     }
 
@@ -821,29 +984,19 @@ export class SessionAgent {
     }
 
     private async refreshWorkspace(): Promise<void> {
-        if (
-            this.stopped ||
-            !this.backendReady ||
-            this.current ||
-            this.manifest.capabilities.inspection === false
-        ) {
-            return;
-        }
-        try {
-            const workspace = object(
-                await this.backend.inspect({ method: 'workspace', params: {}, timeout: 2000 }),
-            );
-            if (this.stopped) {
-                return;
-            }
-            this.workspace = workspace;
-            this.event('workspace', this.workspace, undefined);
-        } catch {
-            /* A busy or disconnected process retains the last workspace snapshot. */
-        }
+        this.workspaceRefresh.invalidate();
+        await this.workspaceRefresh.ensure();
     }
 
     private cancelQueued(): number {
+        const sending = this.current && this.journal.executions.get(this.current);
+        // Only a dispatch in flight may still not have written the cell. Once
+        // it has settled, a cell that is still queued was sent and waits for R
+        // to report that it started.
+        if (sending && sending.state === 'queued' && this.dispatchAbort) {
+            this.dispatchCancelled = true;
+            this.dispatchAbort.abort();
+        }
         const queued = this.queue.splice(0);
         for (const id of queued) {
             const record = this.journal.executions.get(id);
@@ -873,6 +1026,7 @@ export class SessionAgent {
             this.stopping ||
             !this.backendReady ||
             this.dispatching ||
+            this.redispatchTimer ||
             this.current ||
             !this.queue.length ||
             this.manifest.status === 'exited' ||
@@ -888,10 +1042,43 @@ export class SessionAgent {
         }
         this.current = id;
         this.dispatching = true;
+        const abort = new AbortController();
+        this.dispatchAbort = abort;
+        const attempt = this.backend.dispatch(record, { signal: abort.signal });
+        let settled!: () => void;
+        this.dispatchAttempt = new Promise((resolve) => {
+            settled = resolve;
+        });
         try {
-            await this.backend.dispatch(record);
+            await attempt;
+            this.redispatchDelay = 0;
+            if (this.current === id && this.exited()) {
+                // R exited without reporting the outcome of the sent cell.
+                this.finish(record, 'unknown');
+            }
         } catch (error) {
             if (this.stopped || this.current !== id) {
+                return;
+            }
+            if (error instanceof DispatchNotSentError) {
+                if (this.dispatchCancelled) {
+                    // The cell was cancelled, by request, Stop or exit, before
+                    // it was written.
+                    this.finish(record, 'cancelled');
+                    return;
+                }
+                // R has not received the cell, so it stays first in the queue.
+                this.current = undefined;
+                this.queue.unshift(id);
+                // A cell held for Stop runs again if Stop is refused; one that
+                // could not reach R waits until the session can be reached.
+                if (!abort.signal.aborted) {
+                    this.scheduleRedispatch(error.message);
+                }
+                return;
+            }
+            if (this.exited()) {
+                this.finish(record, 'unknown');
                 return;
             }
             this.uncertain(id, String(error));
@@ -899,10 +1086,32 @@ export class SessionAgent {
             // Keep current until completion or confirmed process exit establishes the outcome.
         } finally {
             this.dispatching = false;
+            this.dispatchAttempt = undefined;
+            this.dispatchAbort = undefined;
+            this.dispatchCancelled = false;
+            settled();
             if (!this.current) {
                 void this.pump();
             }
         }
+    }
+
+    /** Read after an await, where a status checked before it may have changed. */
+    private exited(): boolean {
+        return this.manifest.status === 'exited';
+    }
+
+    private scheduleRedispatch(message: string): void {
+        if (!this.redispatchDelay) {
+            this.event('agentWarning', {
+                message: `${message}. Queued code will run once R can be reached again.`,
+            });
+        }
+        this.redispatchDelay = Math.min(Math.max(this.redispatchDelay * 2, 500), 30000);
+        this.redispatchTimer = setTimeout(() => {
+            this.redispatchTimer = undefined;
+            void this.pump();
+        }, this.redispatchDelay);
     }
 
     private uncertain(id: string, message: string): void {
@@ -911,14 +1120,73 @@ export class SessionAgent {
         this.event('uncertain', { record: this.journal.executions.get(id) }, id, true);
     }
 
-    private async stopWorker(): Promise<void> {
-        if (this.stopping || this.manifest.status === 'exited') {
-            return;
+    /** Overlapping Stop requests share the outcome of the one in flight. */
+    private stopWorker(): Promise<void> {
+        if (this.stopRequest) {
+            return this.stopRequest;
         }
+        if (this.manifest.status === 'exited') {
+            return Promise.resolve();
+        }
+        if (this.stopping) {
+            // An accepted shutdown has outlived its exit deadline; the process
+            // monitor reports the exit once it happens.
+            return Promise.reject(new Error('Stop was requested, but R has not exited yet'));
+        }
+        return (this.stopRequest = this.runStop().finally(() => {
+            this.stopRequest = undefined;
+        }));
+    }
+
+    private async runStop(): Promise<void> {
         this.stopping = true;
-        this.cancelQueued();
         this.state('stopping');
-        await this.backend.stop();
+        // A cell still being sent is held, so that it is not written while R
+        // is asked to stop; it is cancelled with the queue unless Stop is refused.
+        this.dispatchAbort?.abort();
+        try {
+            await this.backend.stop();
+        } catch (error) {
+            if (error instanceof StopRefusedError) {
+                // Nothing was stopped: keep the queue and continue as before,
+                // including a workspace refresh deferred while stopping.
+                this.stopping = false;
+                this.state(this.runtimeStatus);
+                void this.workspaceRefresh.ensure().finally(() => {
+                    void this.pump();
+                });
+                throw error;
+            }
+            this.cancelQueued();
+            throw error;
+        }
+        this.cancelQueued();
+    }
+
+    /**
+     * Closes the agent after R has exited, once a dispatch in flight has
+     * recorded whether its cell was sent. A cell whose outcome is still not
+     * established after 5 s is recorded as unknown as the agent closes.
+     * Closing because no client remains is skipped if a client has connected
+     * meanwhile, and the cell is then left to its dispatch; a requested
+     * shutdown always closes.
+     */
+    private closeAfterExit(unattended: boolean): void {
+        const deadline = new Promise((resolve) => setTimeout(resolve, 5000).unref());
+        void Promise.race([this.dispatchAttempt, deadline])
+            .then(() => {
+                if (unattended && this.clients.size) {
+                    // The agent stays open, so a dispatch in flight still records
+                    // whether its cell was sent.
+                    return;
+                }
+                const current = this.current && this.journal.executions.get(this.current);
+                if (current && !this.stopped) {
+                    this.finish(current, 'unknown');
+                }
+                return this.close();
+            })
+            .catch((error) => process.stderr.write(String(error) + '\n'));
     }
 
     close(): Promise<void> {
@@ -926,8 +1194,10 @@ export class SessionAgent {
             return this.closing;
         }
         this.stopped = true;
+        this.workspaceRefresh.dispose();
         this.unsubscribe();
         clearTimeout(this.externalTimer);
+        clearTimeout(this.redispatchTimer);
         this.assets.close();
         for (const client of this.clients) {
             client.socket.destroy();

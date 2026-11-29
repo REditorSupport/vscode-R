@@ -1,6 +1,6 @@
 # R Interactive architecture
 
-R Interactive keeps R execution independent of the VS Code extension host. Each session has an agent, a runtime backend, a durable transcript, and retained assets. The editor reconnects to the agent instead of resubmitting code. See the [wiki user guide](https://github.com/REditorSupport/vscode-R/wiki/R-Interactive) for setup and behavior, and [CONTRIBUTING.md](../../CONTRIBUTING.md#testing-r-interactive) for validation commands.
+R Interactive keeps R execution independent of the VS Code extension host. Each session has an agent, a runtime backend, a durable transcript, and retained assets. The editor reconnects to the agent instead of resubmitting code. See the [user guide](https://reditorsupport.github.io/vscode-R/features/r-interactive) for setup and behavior, and [CONTRIBUTING.md](../../CONTRIBUTING.md#testing-r-interactive) for validation commands.
 
 ## Component boundaries
 
@@ -15,7 +15,7 @@ R Interactive keeps R execution independent of the VS Code extension host. Each 
 | [renderer.ts](renderer.ts) | Browser-side rich output and controls; live requests return through the editor to the owning session |
 | [inputFeatures.ts](inputFeatures.ts) | Automatic formatting omitted by VS Code's native Interactive input editor |
 
-`SessionAgent` receives a backend factory. It does not import sess, arf, R-process launch helpers, or JGD wire types. Backend definitions are internal; there is no public plugin registration API.
+`SessionAgent` receives a backend factory. It does not import sess, arf, R-process launch helpers, or jgd wire types. Backend definitions are internal; there is no public plugin registration API.
 
 ## Input formatting
 
@@ -39,10 +39,23 @@ The shipped `sess` backend uses arf with pure R sess helpers:
 [SessBackend](backends/sessBackend.ts) owns readiness, metadata, capabilities, and
 ordered output. [SessBridge](backends/sessBridge.ts) owns authenticated sess
 JSON-RPC, inspection, rich events, and requests to the editor. [Arf](backends/arf.ts)
-owns launch/adoption and dispatch; [process.ts](backends/process.ts) handles
-signals, ownership, and confirmed process exit. Shared discovery/HTTP helpers
-remain in [arf.ts](arf.ts). Plain R Interactive creation is unavailable; ordinary
+owns launch/adoption, dispatch, interruption, and Stop; [process.ts](backends/process.ts)
+handles ownership, signals, and confirmed process exit. Shared discovery/HTTP
+helpers and the version check remain in [arf.ts](arf.ts), and the long-lived
+connection in [arfAttach.ts](arfAttach.ts). Plain R Interactive creation is unavailable; ordinary
 R terminals are unaffected, and existing agents can still be reconnected.
+
+Existing arf sessions are listed with `arf ipc list`, run without a shell under
+the extension host's environment, so the CLI decides where sessions are stored
+on each platform. A custom `ARF_IPC_SESSIONS_DIR` must therefore be the same
+absolute path for arf and the extension host; the default directory is not
+listed as well. A failed, slow, oversized, or malformed listing is reported as
+unavailable rather than as no sessions. Listed sessions are candidates: the
+`session` request to each endpoint must answer for the listed PID, with the
+listed start time when one is listed, and its `session_id` and PID go into the
+agent config. The first attach must report the same session and PID before any
+bootstrap is evaluated, and the bootstrap is evaluated on that verified attach
+connection.
 
 Managed sessions dispatch the private `sess:::interactive_execute` entry point
 through arf `user_input` (send), respecting arf's visible-operation policy and
@@ -55,6 +68,57 @@ R sinks, frontend styling, and forked workers cannot rewrite those frames. A
 server reply timeout after execution started does not cancel R; its events still
 establish completion. Other transport failures remain ambiguous without retries.
 
+The backend attaches to arf before submitting code. Before running a submission,
+sess publishes an arf event carrying its ID, so the event's arf execution ID
+identifies that submission; a managed `user_input` acknowledgement reports the
+same ID. Interruption is an arf IPC `interrupt` for that execution ID, held until
+the ID is known and dropped once sess reports completion. It is never a signal:
+headless arf ends the whole session on SIGINT when R is idle, so a signal that
+races with completion would end the session. sess reports the outcome; arf's
+acceptance does not. Stop sends arf `shutdown` and waits for the process to exit.
+A managed process is killed after a deadline, and when its IPC does not answer.
+An adopted process is never signaled or killed, because it belongs to whoever
+started it and its PID may have been reused: if arf rejects `shutdown`, as an
+interactive arf does, Stop is refused and the session keeps running; if arf
+accepts it but does not exit within the deadline, Stop reports that and the
+process monitor records the exit later.
+
+Inspection (workspace, hover/completion, and data-viewer requests) is an arf
+handler `call` with an execution deadline, not a sess socket request. Under arf
+the sess socket is served from idle event processing, where R interrupts are
+suppressed, so a slow request there cannot be stopped; arf delivers the deadline
+as an interrupt to a handler call and replies only after the handler stopped.
+Managed arf starts with `--ipc-expose`, which publishes ten selectors
+`vscode-r.inspect.json/<method>` from a table installed with sess
+([expose-inspection.R](../../sess/inst/arf/expose-inspection.R)); startup fails
+if the session does not report all of them as published. arf evaluates
+that expression before the bootstrap loads sess from the private library, so the
+handlers only forward to sess when called: they fail with an error until the
+private sess has started, and never load a sess themselves. A handler takes the
+request parameters as one JSON string, validates them in R, and returns the
+result as one JSON string, decoded like a socket reply. `interactive_stop` and
+`plot_latest` are not published, and nothing calls an arbitrary function by
+name. Hover and completion resolve names and `$`/`@` chains without evaluating
+the request text; other input is an R error, which reads as no result.
+
+The request's `timeout` is the execution deadline, and also how long a request
+may wait to start. The reply to a call that hit its deadline follows the
+handler's stop, so the transport wait is longer than both. Errors keep their
+cause: queue timeout (R was busy and the request never ran), execution deadline
+(R interrupted it), transport timeout (the client stopped waiting and it may
+still run), R error, interrupt, and an unpublished handler. Calls go through the
+long-lived attach connection, so arf drops calls that have not started when it
+closes, and replies need no connection per request. Requests are sent one at a
+time: identical read-only requests share a call, and the number of waiting
+requests is bounded, so the arf call queue shared by all clients does not fill.
+
+An adopted arf uses calls only when `session.handler_api` is locked and lists
+every selector, which its user must have published; otherwise inspection stays
+on the sess socket and cannot be interrupted. The `inspectionDeadline`
+capability reports which one applies. Manual interruption of a running
+inspection is not offered: an interrupt request stops submitted code, and an
+inspection stops at its deadline.
+
 Adopted sessions use visible arf evaluation and return captured console output on
 completion, while rich events use sess RPC. The backend waits for both completion
 and the captured response. There is no subscription for arbitrary terminal console
@@ -64,12 +128,41 @@ sess hooks without changing frontend console callbacks or killing adopted R.
 Both providers report notebook stdin/debugger support as unavailable: arf IPC
 `user_input` submits code, rather than answering nested R prompts. Use ordinary
 R terminals for `readline`, `scan`, and debugger interaction. arf IPC is
-experimental; the integration is tested against arf 0.5.3. Persistent supervision
-currently remains limited to Linux/macOS.
+experimental; the integration requires arf 0.7.2-rc.1 or later and is tested with
+the version pinned in `src/test/node/mise.toml`. Managed sessions also support
+Windows with detached supervision, and existing arf sessions are discovered and
+adopted on every platform.
 
-[SessGraphics](backends/sessGraphics.ts) owns JGD negotiation, its font-metrics worker, plot attribution/coalescing, SVG production, and resize transport. It emits display payloads with stable identities. The agent stores assets and journals references. Static graphics remains available without JGD; another backend can supply SVG/PNG directly.
+[SessGraphics](backends/sessGraphics.ts) owns jgd negotiation, its font-metrics worker, plot attribution/coalescing, SVG production, and resize transport. It emits display payloads with stable identities. The agent stores assets and journals references. Static graphics remains available without jgd; another backend can supply SVG/PNG directly.
 
 Backend-specific preflight and private package installation live behind the registry and [sessPreparation.ts](backends/sessPreparation.ts). vscode-R installs the `sess` snapshot bundled with the extension; missing Imports use the configured repository. Common agent settings do not require a sess library or R path. The agent bundle cache is separate from the sess runtime cache. Existing flat launch configurations are normalized by `backendDescriptor()`; `withBackend()` derives compatibility fields for older readers. The [sess README](../../sess/README.md) documents its R hooks and wire protocol.
+
+## Workspace, history, and output delivery
+
+Workspace invalidations coalesce per session, with one inspection in flight and
+one pending refresh. Obsolete connections cannot publish late metadata. Automatic
+sess snapshots use structural metadata; custom member inspection remains an
+explicit completion operation. Revisions omit unchanged workspace payloads while
+metadata is recomputed to account for mutable R objects.
+
+Interactive snapshots and large workspace events negotiate pull-based message
+paging. Each wire frame stays within the protocol limit, including the complete
+envelope and workspace. Pages belong to the requesting connection and expire;
+reconnection requests a fresh snapshot rather than resubmitting R code.
+
+Journal indexes map executions to retained byte ranges and committed display
+references. They can be rebuilt from the journal after interrupted writes or
+legacy restoration. Execution source and event working sets have byte limits;
+the durable admission ledger still prevents duplicate execution after eviction.
+Archived history reads use asynchronous file operations. Asset collection retains
+its conservative behavior when a journal cannot establish which assets are live.
+
+Console delivery keeps prefix snapshots of buffered text and appends only the
+new suffix to existing notebook output. Rich displays keep their stable identities
+and continue to replace changed frames. Failed or obsolete renders do not advance
+the delivered offset. Notebook content and metadata edits invalidate execution-ID
+lookups; output-only changes preserve the cell index. Completion timing still
+includes the final output write.
 
 ## Backend contract and ordering
 
@@ -79,8 +172,8 @@ Use the types in [backend.ts](backend.ts) as the source of truth. The essential 
 - `dispatch()` acknowledges transport, not evaluation completion. `started` and `finished` events establish the result and can arrive before the dispatch promise settles. The agent records admission and the current execution first; late replies must not complete an execution twice.
 - Events carry execution IDs where known. External terminal output stays identifiable as external; missing source or uncertain boundaries must not be invented.
 - A transport failure can leave execution outcome unknown. Block further dispatch until the outcome is established; never automatically retry submitted R code. Transport loss does not prove process death, particularly for adopted arf.
-- Inspection is a typed set of workspace, hover/completion, and data-viewer operations. Keep sockets, subprocesses, wire packets, and transport request IDs inside the backend. Runtime requests to the editor use opaque backend IDs; expired prompts must not become actionable on replay.
-- The agent validates input identity, generation, and controlling-client authorization. The backend delivers input/replies and handles interruption, including slow inspection after its editor request timed out.
+- Inspection is a typed set of workspace, hover/completion, and data-viewer operations. Keep sockets, subprocesses, wire packets, and transport request IDs inside the backend. `InspectionRequest.timeout` is a deadline, and a backend that can interrupt the request reports `inspectionDeadline`. Runtime requests to the editor use opaque backend IDs; expired prompts must not become actionable on replay.
+- The agent validates input identity, generation, and controlling-client authorization. The backend delivers input/replies and handles interruption of submissions. A slow inspection ends at its execution deadline rather than by an interrupt request.
 - Runtime capabilities come from the backend; persistence, history, rename, and queue cancellation remain agent-owned. Use capabilities and ownership for operational checks, with compatibility defaults for older manifests.
 
 ## Lifecycle
@@ -88,7 +181,7 @@ Use the types in [backend.ts](backend.ts) as the source of truth. The essential 
 | Action | Contract |
 | --- | --- |
 | Close a view or disconnect the editor | Release the editor connection; keep the independent agent and R alive |
-| Explicit Stop | Authorize through the agent, cancel queued work, and wait for confirmed runtime exit; this can stop an adopted process |
+| Explicit Stop | Authorize through the agent and wait for confirmed runtime exit; queued work is cancelled unless the runtime refuses. An adopted process is only asked to shut down, and a refusal leaves the session and its queue unchanged |
 | Restart | Validate and prepare the replacement before stopping R, retain the transcript, and create a fresh generation; adopted arf is restarted externally |
 | Dispose the backend | Perform bounded, idempotent cleanup, reject pending calls, and suppress late callbacks; clean up managed processes, but leave adopted R alive and restore its hooks where possible |
 
@@ -101,3 +194,12 @@ The agent uses the extension host runtime by default: Electron in Node mode on d
 [interactiveBackend.test.ts](../test/node/interactiveBackend.test.ts) uses a scripted backend without sess configuration to exercise agent policy, event ordering, ambiguity, input, and lifecycle rules. Real-runtime, library-isolation, supervisor, editor, and renderer checks cover the integration; see the [test instructions](../../CONTRIBUTING.md#testing-r-interactive) and [analysis fixtures](../test/examples/README.md).
 
 The [original plans and dated review reports](https://github.com/REditorSupport/vscode-R/tree/c2167d2cdb403375fa10ad3e29cde73a49cfc014/docs) are preserved at a fixed revision of [PR #1805](https://github.com/REditorSupport/vscode-R/pull/1805). They describe development history, not the current contract. The backend boundary originated in [this review](https://github.com/REditorSupport/vscode-R/pull/1805#pullrequestreview-5392223174).
+
+## Windows
+
+Control, sess, and jgd endpoints are named pipes with the default security
+descriptor, which other users cannot open for writing; control and sess still
+require the session token. Storage under `%LOCALAPPDATA%` and runtime directories
+under `%TEMP%` rely on the inherited user-profile ACL, which the extension does
+not rewrite. The detached agent has no editor-owned stdio and cannot leave a Job
+Object that forbids breakaway.

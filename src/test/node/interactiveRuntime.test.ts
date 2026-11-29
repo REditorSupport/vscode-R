@@ -5,7 +5,7 @@ import * as path from 'path';
 import { execFile, spawn } from 'child_process';
 import { promisify, stripVTControlCharacters } from 'util';
 import { randomUUID } from 'crypto';
-import { arfRequest, probeArfSession } from '../../interactive/arf';
+import { arfRequest, discoverArf, probeArfSession } from '../../interactive/arf';
 import { SessionAgent } from '../../interactive/agentMain';
 import { AgentClient } from '../../interactive/client';
 import {
@@ -34,7 +34,7 @@ import {
 const run = promisify(execFile);
 const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
-(process.platform === 'win32' ? suite.skip : suite)('Interactive real R runtime', function () {
+suite('Interactive real R runtime', function () {
     this.timeout(60000);
     let temporary: string;
     let root: string;
@@ -268,14 +268,39 @@ const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
         }
     });
 
+    test('evaluates CRLF editor code while retaining its original text in history', async () => {
+        const code = 'crlf_value <- 41\r\ncrlf_value + 1\r\n';
+        const id = await submit(code);
+        const record = await finished(id);
+        assert.strictEqual(record.state, 'success');
+        assert.strictEqual(record.code, code);
+        assert.match(text(id), /42/);
+    });
+
     test('streams output before completion and keeps one R environment', async () => {
-        const id = await submit(
-            'answer <- 42; cat("early λ🙂\\n"); Sys.sleep(0.5); cat("late\\n"); answer',
-        );
-        await until(() => text(id).includes('early'));
-        assert.ok(!events.some((event) => event.executionId === id && event.type === 'finished'));
+        // R waits after the early output until the test has seen it, rather
+        // than for a fixed time the test must resume within.
+        const gate = path.join(temporary, `stream-gate-${randomUUID()}`);
+        let id: string;
+        try {
+            id = await submit(`answer <- 42; cat("early λ🙂\\n")
+local({
+    started <- Sys.time()
+    while (!file.exists(${rString(gate)})) {
+        if (difftime(Sys.time(), started, units = "secs") > 30) stop("The test did not open the gate")
+        Sys.sleep(0.02)
+    }
+})
+cat("late\\n"); answer`);
+            await until(() => text(id).includes('early'));
+            assert.ok(
+                !events.some((event) => event.executionId === id && event.type === 'finished'),
+            );
+        } finally {
+            fs.writeFileSync(gate, '');
+        }
         assert.strictEqual((await finished(id)).state, 'success');
-        assert.match(text(id), /early λ🙂/);
+        assert.match(text(id), /early λ🙂[\s\S]*late/);
         assert.match(text(id), /42/);
         const next = await submit('answer + 1');
         await finished(next);
@@ -435,6 +460,159 @@ sess::display("display-${cell}", "text/plain"); cat("stderr-${cell}\\n", file=st
         );
     });
 
+    function closeTestConfig(): AgentConfig {
+        const id = randomUUID();
+        return {
+            id,
+            generation: randomUUID(),
+            label: 'Managed close',
+            directory: root,
+            storage: path.join(root, id),
+            rPath: 'R',
+            library,
+            resources,
+            provider: 'arf',
+            arfPath: process.env.ARF_PATH ?? 'arf',
+            supervision: 'test',
+            plotBackend: 'standard',
+            historyLimit: 50,
+            maxOutputBytes: 1048576,
+            maxJournalBytes: 16777216,
+        };
+    }
+
+    interface LiveArf {
+        pid: number;
+        registration: string;
+        endpoint: string;
+    }
+    /** The registration and endpoint of a running arf, which answers on it. */
+    async function liveArf(registry: string, pid: number | undefined): Promise<LiveArf> {
+        assert.ok(pid);
+        const registration = path.join(registry, `${pid}.json`);
+        const { socket_path: endpoint } = JSON.parse(fs.readFileSync(registration, 'utf8')) as {
+            socket_path: string;
+        };
+        await arfRequest(endpoint, 'session');
+        return { pid, registration, endpoint };
+    }
+    async function expectArfCleanup(
+        registry: string,
+        pid: number | undefined,
+        close: () => Promise<unknown>,
+    ): Promise<void> {
+        const live = await liveArf(registry, pid);
+        await close();
+        await expectArfGone(live);
+    }
+    async function expectArfGone({ pid, registration, endpoint }: LiveArf): Promise<void> {
+        assert.ok(!fs.existsSync(registration), 'arf left its session registration behind');
+        if (process.platform !== 'win32') {
+            assert.ok(!fs.existsSync(endpoint), 'arf left its IPC socket behind');
+        }
+        assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+        await assert.rejects(arfRequest(endpoint, 'session', {}, 1000));
+    }
+
+    test('closing a managed agent removes arf IPC artifacts before returning', async () => {
+        const registry = fs.mkdtempSync(path.join(temporary, 'close-registry-'));
+        const previous = process.env.ARF_IPC_SESSIONS_DIR;
+        const closing = new SessionAgent(closeTestConfig());
+        try {
+            process.env.ARF_IPC_SESSIONS_DIR = registry;
+            const { rPid } = await closing.start();
+            await expectArfCleanup(registry, rPid, async () => {
+                const first = closing.close();
+                assert.strictEqual(closing.close(), first);
+                await first;
+            });
+        } finally {
+            if (previous === undefined) {
+                delete process.env.ARF_IPC_SESSIONS_DIR;
+            } else {
+                process.env.ARF_IPC_SESSIONS_DIR = previous;
+            }
+            await closing.close();
+            fs.rmSync(registry, { recursive: true, force: true });
+        }
+    });
+
+    test('an agent signalled during R shutdown waits for managed arf cleanup', async function () {
+        if (process.platform === 'win32') {
+            this.skip();
+        }
+        const registry = fs.mkdtempSync(path.join(temporary, 'signal-registry-'));
+        const config = closeTestConfig();
+        const configFile = path.join(temporary, `${config.id}.json`);
+        fs.writeFileSync(configFile, JSON.stringify(config), { mode: 0o600 });
+        const runtime = hostNodeRuntime();
+        const child = spawn(runtime.executable, [agentBundle, configFile], {
+            env: { ...nodeEnvironment(runtime), ARF_IPC_SESSIONS_DIR: registry },
+            stdio: ['ignore', 'ignore', 'pipe'],
+        });
+        let stderr = '';
+        child.stderr!.on('data', (chunk: Buffer) => (stderr += chunk.toString()));
+        const exited = new Promise<{ code: number | null; signal: string | null }>(
+            (resolve, reject) => {
+                child.once('error', reject);
+                child.once('exit', (code, signal) => resolve({ code, signal }));
+            },
+        );
+        void exited.catch(() => undefined);
+        const file = path.join(config.storage, 'manifest.json');
+        const gate = path.join(temporary, `${config.id}.gate`);
+        let connected: AgentClient | undefined;
+        try {
+            await until(() => child.exitCode !== null || fs.existsSync(file));
+            assert.strictEqual(child.exitCode, null, stderr);
+            connected = new AgentClient(
+                JSON.parse(fs.readFileSync(file, 'utf8')) as SessionManifest,
+            );
+            await connected.connect();
+            let pid: number | undefined;
+            await until(() => {
+                const saved = JSON.parse(fs.readFileSync(file, 'utf8')) as SessionManifest;
+                pid = saved.status === 'idle' ? saved.rPid : undefined;
+                return pid !== undefined || saved.startupError !== undefined;
+            });
+            // Probe arf before R is busy, so that the probe does not wait for R.
+            const live = await liveArf(registry, pid);
+            // R stays busy until the gate opens, after both signals were sent.
+            const code = `while (!file.exists(${JSON.stringify(gate)})) Sys.sleep(0.05)`;
+            const id = randomUUID();
+            let started = false;
+            let disconnected = false;
+            connected.on('event', (event: SessionEvent) => {
+                if (event.type === 'started' && event.executionId === id) {
+                    started = true;
+                }
+            });
+            connected.on('disconnect', () => (disconnected = true));
+            await connected.subscribe(0);
+            await connected.request('submit', { submission: { id, code } });
+            await until(() => started);
+            assert.ok(child.kill('SIGTERM'));
+            // The agent drops its clients as it starts to close.
+            await until(() => disconnected);
+            assert.strictEqual(child.exitCode, null, stderr);
+            assert.ok(child.kill('SIGTERM'));
+            await delay(200);
+            assert.strictEqual(child.signalCode, null, 'the second SIGTERM ended the agent');
+            assert.strictEqual(child.exitCode, null, 'the agent exited before R did');
+            fs.writeFileSync(gate, '');
+            assert.deepStrictEqual(await exited, { code: 0, signal: null }, stderr);
+            await expectArfGone(live);
+        } finally {
+            fs.writeFileSync(gate, '');
+            connected?.close();
+            if (child.exitCode === null && child.signalCode === null) {
+                child.kill('SIGTERM');
+            }
+            await exited;
+            fs.rmSync(registry, { recursive: true, force: true });
+        }
+    });
+
     test('closing a busy agent prevents late callbacks from writing its closed journal', async () => {
         const id = await submit('Sys.sleep(30)');
         await until(() =>
@@ -539,37 +717,86 @@ sess::display("display-${cell}", "text/plain"); cat("stderr-${cell}\\n", file=st
         assert.match(text(next), /17/);
     });
 
-    test('interrupts a slow inspection and continues serving R requests', async () => {
-        for (const afterTimeout of [false, true]) {
-            const marker = `inspection-started-${String(afterTimeout)}`;
-            const inspection = client
-                .request('inspect', {
-                    method: 'hover',
-                    params: {
-                        expr: `local({ cat("${marker}"); Sys.sleep(30); 42 })`,
-                    },
-                })
-                .then(
-                    () => '',
-                    (error: Error) => error.message,
-                );
-            await until(() =>
-                events.some(
-                    (event) => event.type === 'stream' && String(event.data.text).includes(marker),
-                ),
+    test('an interrupt between executions does not end the session', async () => {
+        // A signal that reaches idle headless arf ends the session, so an
+        // interrupt that races with completion must not be sent as a signal.
+        const first = await submit('kept_between <- 23');
+        assert.strictEqual((await finished(first)).state, 'success');
+        await assert.rejects(client.request('interrupt'), /No submitted code is running/);
+        const next = await submit('kept_between');
+        assert.strictEqual((await finished(next)).state, 'success');
+        assert.match(text(next), /23/);
+    });
+
+    test('stops a slow inspection at its execution deadline and continues serving R requests', async () => {
+        // Hovering a plain name reads the binding, which runs R code. It takes
+        // 30 seconds unless it is interrupted, and files record how far it got:
+        // stdout is captured by the call and cannot be used as a signal.
+        const started = path.join(temporary, `${randomUUID()}-started`);
+        const completed = path.join(temporary, `${randomUUID()}-completed`);
+        const binding = await submit(`makeActiveBinding(
+    "slow_binding",
+    function() {
+        writeLines("started", ${rString(started)})
+        for (i in 1:60) Sys.sleep(0.5)
+        writeLines("completed", ${rString(completed)})
+        1L
+    },
+    globalenv()
+)`);
+        assert.strictEqual((await finished(binding)).state, 'success');
+
+        const begun = Date.now();
+        const failure = await client
+            .request('inspect', { method: 'hover', params: { expr: 'slow_binding' } })
+            .then(
+                () => undefined,
+                (error: Error) => error,
             );
-            if (afterTimeout) {
-                assert.match(await inspection, /timed out/i);
-            }
-            await client.request('interrupt');
-            if (!afterTimeout) {
-                assert.match(await inspection, /interrupted/i);
-            }
-            const next = await submit('21 * 2');
-            assert.strictEqual((await finished(next)).state, 'success');
-            assert.match(text(next), /42/);
-            assert.ok(await client.request('inspect', { method: 'workspace' }));
+        const elapsed = Date.now() - begun;
+        assert.ok(failure, 'a slow inspection must fail rather than return a value');
+        assert.match(failure.message, /execution deadline/i);
+        assert.ok(fs.existsSync(started), 'the binding must have started');
+        // The deadline is 5 seconds; the binding alone would take 30.
+        assert.ok(elapsed >= 4000 && elapsed < 15000, `stopped after ${elapsed} ms`);
+
+        // R is free again at once: it was not left running the binding.
+        const next = await submit('21 * 2');
+        assert.strictEqual((await finished(next)).state, 'success');
+        assert.match(text(next), /42/);
+        assert.ok(Date.now() - begun < 20000);
+        assert.ok(!fs.existsSync(completed), 'the binding must have been interrupted');
+        assert.ok(await client.request('inspect', { method: 'workspace' }));
+    });
+
+    test('hover and completion do not evaluate their request text', async () => {
+        const id = await submit('evaluated <- FALSE; items <- list(a = 1, b = 2)');
+        assert.strictEqual((await finished(id)).state, 'success');
+        // A request that is not a name or an accessor chain finds nothing.
+        for (const expr of ['{ evaluated <<- TRUE; 1 }', 'evaluated <<- TRUE', 'repeat items']) {
+            assert.ok(!(await client.request('inspect', { method: 'hover', params: { expr } })));
+            assert.ok(
+                !(await client.request('inspect', {
+                    method: 'completion',
+                    params: { expr, trigger: '$' },
+                })),
+            );
         }
+        const hover = await client.request<{ str: string }>('inspect', {
+            method: 'hover',
+            params: { expr: 'items$a' },
+        });
+        assert.match(hover.str, /1/);
+        const items = await client.request<{ name: string }[]>('inspect', {
+            method: 'completion',
+            params: { expr: 'items', trigger: '$' },
+        });
+        assert.deepStrictEqual(
+            items.map((item) => item.name),
+            ['a', 'b'],
+        );
+        const check = await submit('stopifnot(!evaluated)');
+        assert.strictEqual((await finished(check)).state, 'success');
     });
 
     const jdvAvailable = async (): Promise<boolean> =>
@@ -1681,7 +1908,11 @@ dt`);
         assert.strictEqual((await client.snapshot()).manifest.rPid, manifest.rPid);
     });
 
-    test('forked R workers cannot corrupt the parent console bridge', async () => {
+    test('forked R workers cannot corrupt the parent console bridge', async function () {
+        // R supports forked mclapply workers only on Unix.
+        if (process.platform === 'win32') {
+            this.skip();
+        }
         const id = await submit(`
             values <- parallel::mclapply(1:4, function(i) {
                 for (j in 1:10) cat(strrep(as.character(i), 8192))
@@ -2294,14 +2525,14 @@ ggplot(diamonds, aes(x = carat, y = price, color = cut)) +
             supervision === 'auto'
                 ? `${process.platform === 'linux' ? 'Linux' : 'Desktop'} auto without tmux`
                 : 'Detached';
-        test(`${label} session leaves the editor process tree and retains objects after its termination`, async () => {
+        test(`${label} session ${process.platform === 'win32' ? 'survives editor termination and retains objects' : 'leaves the editor process tree and retains objects after its termination'}`, async () => {
             const runtime = hostNodeRuntime();
             const node = runtime.executable;
             const rPath = resolveExecutable('R', root);
             assert.ok(rPath);
             const arfPath = resolveExecutable(process.env.ARF_PATH ?? 'arf', root);
             const environment = nodeEnvironment(runtime);
-            if (supervision === 'auto') {
+            if (supervision === 'auto' && process.platform !== 'win32') {
                 // arf discovers R via PATH on Linux. Keep R and its shell utilities
                 // available while excluding tmux even on CI hosts where it is installed.
                 const bin = path.join(temporary, 'without-tmux');
@@ -2399,18 +2630,22 @@ ggplot(diamonds, aes(x = carat, y = price, color = cut)) +
                 await complete(before);
                 const originalPid = (await independent.snapshot()).manifest.rPid;
                 assert.ok(originalPid);
-                // Check every ancestor, while the editor is still alive. A direct detached
-                // child survives ordinary exit but remains vulnerable to recursive cleanup.
-                let ancestor = value.agentPid;
-                for (let i = 0; ancestor > 1 && i < 50; i++) {
-                    assert.notStrictEqual(
-                        ancestor,
-                        parent.pid,
-                        'Agent must not remain in the editor process tree',
-                    );
-                    ancestor = Number(
-                        (await run('ps', ['-p', String(ancestor), '-o', 'ppid='])).stdout.trim(),
-                    );
+                if (process.platform !== 'win32') {
+                    // Check every ancestor, while the editor is still alive. A direct detached
+                    // child survives ordinary exit but remains vulnerable to recursive cleanup.
+                    let ancestor = value.agentPid;
+                    for (let i = 0; ancestor > 1 && i < 50; i++) {
+                        assert.notStrictEqual(
+                            ancestor,
+                            parent.pid,
+                            'Agent must not remain in the editor process tree',
+                        );
+                        ancestor = Number(
+                            (
+                                await run('ps', ['-p', String(ancestor), '-o', 'ppid='])
+                            ).stdout.trim(),
+                        );
+                    }
                 }
                 independent.close();
                 await new Promise<void>((resolve) => {
@@ -2449,14 +2684,396 @@ ggplot(diamonds, aes(x = carat, y = price, color = cut)) +
         });
     }
 
+    // The minimal path on every platform, including Windows named pipes:
+    // list, probe, attach, evaluate, and leave arf running after the agent.
+    test('discovers and attaches to a running arf, which outlives the agent', async function () {
+        const arf = process.env.ARF_PATH ?? 'arf';
+        try {
+            await run(arf, ['--version']);
+        } catch (error) {
+            if (process.env.ARF_PATH) {
+                throw error;
+            }
+            this.skip();
+        }
+        const env = {
+            ...process.env,
+            ARF_IPC_SESSIONS_DIR: path.join(temporary, `arf-sessions-${randomUUID()}`),
+        };
+        const child = spawn(arf, ['headless', '--json'], {
+            stdio: ['ignore', 'pipe', 'pipe'],
+            env,
+            windowsHide: true,
+        });
+        let adopted: SessionAgent | undefined;
+        let connection: AgentClient | undefined;
+        let stderr = '';
+        child.stderr.on('data', (chunk: Buffer) => {
+            stderr += chunk.toString();
+        });
+        try {
+            // arf prints its session as JSON once IPC and R are ready.
+            await new Promise<void>((resolve, reject) => {
+                let stdout = '';
+                const timer = setTimeout(
+                    () => reject(new Error(`arf did not report readiness: ${stdout}${stderr}`)),
+                    30000,
+                );
+                child.stdout.on('data', (chunk: Buffer) => {
+                    stdout += chunk.toString();
+                    for (const line of stdout.split('\n')) {
+                        try {
+                            if ((JSON.parse(line) as { socket_path?: unknown }).socket_path) {
+                                clearTimeout(timer);
+                                resolve();
+                            }
+                        } catch {
+                            // Other startup output.
+                        }
+                    }
+                });
+                child.once('error', reject);
+                child.once('exit', () =>
+                    reject(new Error(`arf exited before readiness: ${stderr}`)),
+                );
+            });
+            const discovery = await discoverArf(arf, temporary, env);
+            assert.ok(discovery.available, JSON.stringify(discovery));
+            const listed = discovery.sessions.filter((session) => session.pid === child.pid);
+            assert.strictEqual(listed.length, 1, JSON.stringify(discovery.sessions));
+            const probed = await probeArfSession(listed[0], 5000);
+            assert.ok(probed, `probe failed for ${JSON.stringify(listed[0])}`);
+            const assigned = (await arfRequest(probed.socket_path, 'evaluate', {
+                code: 'kept_before_discovery <- 91',
+                visible: true,
+            })) as { status?: unknown };
+            assert.strictEqual(assigned.status, 'ok', JSON.stringify(assigned));
+            const id = randomUUID();
+            adopted = new SessionAgent({
+                id,
+                generation: randomUUID(),
+                label: 'Discovered arf',
+                directory: root,
+                storage: path.join(root, id),
+                rPath: 'R',
+                library,
+                resources,
+                provider: 'arf-existing',
+                arfEndpoint: probed.socket_path,
+                arfSessionId: probed.session_id,
+                arfPid: probed.pid,
+                arfPath: path.join(root, 'missing-arf'),
+                supervision: 'test',
+                plotBackend: 'standard',
+                historyLimit: 50,
+                maxOutputBytes: 1048576,
+                maxJournalBytes: 16777216,
+            });
+            connection = new AgentClient(await adopted.start());
+            await connection.connect();
+            const observed: SessionEvent[] = [];
+            connection.on('event', (event) => observed.push(event as SessionEvent));
+            await connection.subscribe(0);
+            const execution = randomUUID();
+            await connection.request('submit', {
+                submission: { id: execution, code: 'stopifnot(kept_before_discovery == 91)' },
+            });
+            await until(
+                () =>
+                    observed.some(
+                        (event) => event.executionId === execution && event.type === 'finished',
+                    ),
+                20000,
+                observed,
+            );
+            assert.strictEqual(
+                (await connection.request<ExecutionRecord>('execution', { id: execution })).state,
+                'success',
+            );
+            connection.close();
+            connection = undefined;
+            await adopted.close();
+            adopted = undefined;
+            assert.strictEqual(child.exitCode, null);
+            const check = (await arfRequest(probed.socket_path, 'evaluate', {
+                code: 'stopifnot(kept_before_discovery == 91)',
+                visible: true,
+            })) as { status?: unknown };
+            assert.strictEqual(check.status, 'ok', JSON.stringify(check));
+        } finally {
+            try {
+                connection?.close();
+                await adopted?.close();
+            } finally {
+                // The test started this arf, so it ends it, and waits so that
+                // Windows does not still hold its files during teardown.
+                if (child.exitCode === null && child.signalCode === null) {
+                    const exited = new Promise((resolve) => child.once('exit', resolve));
+                    child.kill();
+                    await exited;
+                }
+            }
+        }
+    });
+    // An arf that runs in a terminal, driven through a pseudo-terminal on
+    // every platform: it is discovered and adopted, evaluates and interrupts
+    // through IPC, refuses Stop, and keeps its terminal after the agent closes.
+    test('adopts an interactive arf, which refuses Stop and keeps its terminal', async function () {
+        this.timeout(180000);
+        if (process.platform === 'win32' && process.arch !== 'x64') {
+            // The pseudo-terminal package is published for x64 Node only on
+            // Windows. The headless adoption test still runs.
+            this.skip();
+        }
+        const arf = process.env.ARF_PATH ?? 'arf';
+        try {
+            await run(arf, ['--version']);
+        } catch (error) {
+            if (process.env.ARF_PATH) {
+                throw error;
+            }
+            this.skip();
+        }
+        const { TuiTest } = await import('@microsoft/tui-test');
+        const directory = path.join(temporary, `interactive-arf-${randomUUID()}`);
+        const pidFile = path.join(directory, 'arf.pid');
+        // An empty configuration keeps the user's arf settings, such as the
+        // prompt, out of the test.
+        const config = path.join(directory, 'arf.toml');
+        fs.mkdirSync(path.join(directory, 'history'), { recursive: true });
+        fs.writeFileSync(config, '');
+        const env: Record<string, string> = Object.fromEntries(
+            Object.entries({
+                ...process.env,
+                ARF_IPC_SESSIONS_DIR: path.join(directory, 'sessions'),
+            }).filter((entry): entry is [string, string] => entry[1] !== undefined),
+        );
+        const terminal = TuiTest.ephemeral('vscode-r-interactive-arf');
+        let adopted: SessionAgent | undefined;
+        let connection: AgentClient | undefined;
+        const facts: Record<string, unknown> = {};
+        // Each read has its own deadline: a Mocha timeout would not cancel it.
+        const screen = async (): Promise<string> => {
+            let timer: NodeJS.Timeout | undefined;
+            try {
+                return await Promise.race([
+                    terminal.text({ full: true }),
+                    new Promise<string>((resolve) => {
+                        timer = setTimeout(() => resolve('(terminal text timed out)'), 5000);
+                    }),
+                ]);
+            } catch (error) {
+                return `(terminal text unavailable: ${String(error)})`;
+            } finally {
+                clearTimeout(timer);
+            }
+        };
+        const prompt = /R [\d.]+>/;
+        const shown = async (text: string, timeout = 20000): Promise<void> => {
+            const deadline = Date.now() + timeout;
+            while (!(await screen()).includes(text)) {
+                if (Date.now() >= deadline) {
+                    throw new Error(`The terminal did not show ${JSON.stringify(text)}`);
+                }
+                await delay(100);
+            }
+        };
+        try {
+            await terminal.run(
+                arf,
+                [
+                    '--with-ipc',
+                    '--ipc-pid-file',
+                    pidFile,
+                    '--history-dir',
+                    path.join(directory, 'history'),
+                    '--config',
+                    config,
+                    '--no-banner',
+                    '--vanilla',
+                ],
+                {
+                    cwd: directory,
+                    env,
+                    cols: 120,
+                    rows: 30,
+                    timeouts: {
+                        text: 20000,
+                        idle: 20000,
+                        command: 30000,
+                        exit: 30000,
+                        ready: 60000,
+                    },
+                },
+            );
+            // The prompt shows the R version, such as `R 4.5.2>`.
+            const deadline = Date.now() + 60000;
+            while (!prompt.test(await screen())) {
+                if (Date.now() >= deadline) {
+                    throw new Error('arf did not show its prompt');
+                }
+                await delay(100);
+            }
+            // arf creates the PID file before writing it, so read until it holds a PID.
+            let pid = 0;
+            await until(() => {
+                try {
+                    pid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+                } catch {
+                    pid = 0;
+                }
+                return Number.isSafeInteger(pid) && pid > 0;
+            }, 30000);
+            facts.pid = pid;
+            // arf asks before running visible IPC evaluations unless allowed.
+            await terminal.submit(':ipc send-policy allow');
+            await shown('IPC send policy: allow');
+
+            const discovery = await discoverArf(arf, directory, env);
+            facts.discovery = discovery;
+            assert.ok(discovery.available);
+            const listed = discovery.sessions.filter((session) => session.pid === pid);
+            assert.strictEqual(listed.length, 1);
+            assert.strictEqual(listed[0].session_type, 'interactive');
+            const probed = await probeArfSession(listed[0], 5000);
+            assert.ok(probed);
+            facts.sessionId = probed.session_id;
+
+            const id = randomUUID();
+            adopted = new SessionAgent({
+                id,
+                generation: randomUUID(),
+                label: 'Interactive arf',
+                directory,
+                storage: path.join(root, id),
+                rPath: 'R',
+                library,
+                resources,
+                provider: 'arf-existing',
+                arfEndpoint: probed.socket_path,
+                arfSessionId: probed.session_id,
+                arfPid: probed.pid,
+                arfPath: path.join(root, 'missing-arf'),
+                supervision: 'test',
+                plotBackend: 'standard',
+                historyLimit: 50,
+                maxOutputBytes: 1048576,
+                maxJournalBytes: 16777216,
+            });
+            connection = new AgentClient(await adopted.start());
+            await connection.connect();
+            const observed: SessionEvent[] = [];
+            connection.on('event', (event) => observed.push(event as SessionEvent));
+            await connection.subscribe(0);
+            const active = connection;
+            const evaluate = async (code: string): Promise<ExecutionRecord> => {
+                const execution = randomUUID();
+                await active.request('submit', { submission: { id: execution, code } });
+                await until(
+                    () =>
+                        observed.some(
+                            (event) => event.executionId === execution && event.type === 'finished',
+                        ),
+                    30000,
+                    observed,
+                );
+                return active.request<ExecutionRecord>('execution', { id: execution });
+            };
+            assert.strictEqual((await evaluate('adopted_value <- 17')).state, 'success');
+            assert.strictEqual((await evaluate('stopifnot(adopted_value == 17)')).state, 'success');
+
+            // Wait until R runs the code before interrupting it through IPC.
+            const running = randomUUID();
+            await connection.request('submit', {
+                submission: {
+                    id: running,
+                    code: '{ sess::display("interrupt ready", "text/plain"); for (i in seq_len(300)) Sys.sleep(0.1) }',
+                },
+            });
+            await until(
+                () =>
+                    observed.some(
+                        (event) =>
+                            event.executionId === running &&
+                            event.type === 'display' &&
+                            event.data.text === 'interrupt ready',
+                    ),
+                30000,
+                observed,
+            );
+            await connection.request('interrupt', { id: running });
+            await until(
+                () =>
+                    observed.some(
+                        (event) => event.executionId === running && event.type === 'finished',
+                    ),
+                30000,
+                observed,
+            );
+            assert.strictEqual(
+                (await connection.request<ExecutionRecord>('execution', { id: running })).state,
+                'interrupted',
+            );
+
+            await assert.rejects(connection.request('stop'), /terminal that started arf/);
+            process.kill(pid, 0);
+            assert.notStrictEqual((await connection.snapshot()).manifest.status, 'stopping');
+            assert.strictEqual((await evaluate('stopifnot(adopted_value == 17)')).state, 'success');
+
+            connection.close();
+            connection = undefined;
+            await adopted.close();
+            adopted = undefined;
+            process.kill(pid, 0);
+            await terminal.submit('cat("after agent", adopted_value + 1, "\\n")');
+            await shown('after agent 18');
+            // The echoed command does not contain the output, and a prompt
+            // after the output shows that the REPL takes input again.
+            const ready = Date.now() + 20000;
+            while (!prompt.test((await screen()).split('after agent 18').at(-1)!)) {
+                if (Date.now() >= ready) {
+                    throw new Error('arf did not show a prompt after the terminal evaluation');
+                }
+                await delay(100);
+            }
+            // Quitting R lets arf remove its socket and session registration,
+            // which are outside the suite's temporary directory.
+            await terminal.submit("q('no')");
+            await terminal.waitExit({ timeout: 10000 });
+        } catch (error) {
+            facts.terminal = await screen();
+            throw new Error(
+                `${error instanceof Error ? error.stack : String(error)}\n${JSON.stringify(facts, null, 2)}`,
+            );
+        } finally {
+            try {
+                connection?.close();
+                await adopted?.close();
+            } finally {
+                await terminal.closeQuiet();
+            }
+        }
+    });
     test('adopts an existing arf process without losing its objects', async function () {
         const arf = process.env.ARF_PATH ?? 'arf';
         try {
             await run(arf, ['--version']);
-        } catch {
+        } catch (error) {
+            // An arf that CI specified must run; only a missing default is skipped.
+            if (process.env.ARF_PATH) {
+                throw error;
+            }
             this.skip();
         }
-        const child = spawn(arf, ['headless', '--json'], { stdio: ['ignore', 'pipe', 'pipe'] });
+        // Discovery lists only this arf, and the CLI lists it from the same directory.
+        const discoveryEnv = {
+            ...process.env,
+            ARF_IPC_SESSIONS_DIR: path.join(temporary, `arf-sessions-${randomUUID()}`),
+        };
+        const child = spawn(arf, ['headless', '--json'], {
+            stdio: ['ignore', 'pipe', 'pipe'],
+            env: discoveryEnv,
+        });
         let adopted: SessionAgent | undefined;
         let connection: AgentClient | undefined;
         try {
@@ -2480,7 +3097,18 @@ ggplot(diamonds, aes(x = carat, y = price, color = cut)) +
                 code: 'kept_before_adoption <- 73',
                 visible: true,
             });
-            assert.ok(await probeArfSession({ pid: Number(child.pid), socket_path: endpoint }));
+            const discovery = await discoverArf(arf, temporary, discoveryEnv);
+            assert.ok(discovery.available, JSON.stringify(discovery));
+            assert.deepStrictEqual(
+                discovery.sessions.map((session) => [session.pid, session.socket_path]),
+                [[child.pid, endpoint]],
+            );
+            const probed = await probeArfSession(discovery.sessions[0]);
+            assert.ok(probed);
+            assert.strictEqual(
+                await probeArfSession({ ...discovery.sessions[0], pid: Number(child.pid) + 1 }),
+                undefined,
+            );
             assert.strictEqual(
                 await probeArfSession({
                     pid: Number(child.pid),
@@ -2499,7 +3127,9 @@ ggplot(diamonds, aes(x = carat, y = price, color = cut)) +
                 library,
                 resources,
                 provider: 'arf-existing',
-                arfEndpoint: endpoint,
+                arfEndpoint: probed.socket_path,
+                arfSessionId: probed.session_id,
+                arfPid: probed.pid,
                 arfPath: path.join(root, 'missing-arf'),
                 supervision: 'test',
                 plotBackend: 'standard',

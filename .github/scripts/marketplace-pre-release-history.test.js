@@ -2,7 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
-const { createGhApi, decidePublication, pagesToItems, completePagesToItems } = require('./marketplace-pre-release-history');
+const { createGhApi, createGitChangedFiles, decidePublication, isRelevantPath, pagesToItems, completePagesToItems, didAttemptPublication, completedBothRegistries } = require('./marketplace-pre-release-history');
 
 const marketplace = 'Publish to Visual Studio Marketplace';
 const openVsx = 'Publish to Open VSX Registry';
@@ -49,16 +49,16 @@ function harness(current, runs, jobsByRun) {
     };
 }
 
-async function evaluate(current, runs, jobsByRun) {
+async function evaluate(current, runs, jobsByRun, listChangedFiles) {
     const state = harness(current, runs, jobsByRun);
     const { api, jobsQueried } = state;
-    const result = await decidePublication({ api, repository: 'owner/repo', runId: current.id, sha: current.head_sha });
+    const result = await decidePublication({ api, repository: 'owner/repo', runId: current.id, sha: current.head_sha, listChangedFiles });
     assert.equal(state.historyQueries, 1);
     return { result, jobsQueried, historyQueries: state.historyQueries };
 }
 
-async function decide(current, runs, jobsByRun) {
-    return (await evaluate(current, runs, jobsByRun)).result;
+async function decide(current, runs, jobsByRun, listChangedFiles) {
+    return (await evaluate(current, runs, jobsByRun, listChangedFiles)).result;
 }
 
 test('manual publication consumes the date for a scheduled run, then allows the next date', async () => {
@@ -335,25 +335,293 @@ test('run pagination fails closed on empty, inconsistent, or duplicate pages', (
         : { total_count: 101, workflow_runs: [item(100)] }).listRuns('owner/repo'), /duplicate workflow runs/);
 });
 
-test('workflow rechecks eligibility in the publishing job and gates both registries', () => {
-    const workflowPath = join(__dirname, '../workflows/marketplace-pre-release.yml');
-    const workflow = readFileSync(workflowPath, 'utf8');
-    const prepareStart = workflow.indexOf('  prepare:');
-    const publishStart = workflow.indexOf('\n  publish:\n    needs:');
-    const prepare = workflow.slice(prepareStart, publishStart);
-    const helperIndex = prepare.indexOf('.github/scripts/marketplace-pre-release-history.js');
-    assert.ok(helperIndex >= 0);
-    assert.ok(prepare.slice(0, helperIndex).includes('uses: actions/checkout@'));
-    assert.match(prepare.slice(0, helperIndex), /uses: actions\/setup-node@[\s\S]*?node-version: 24/);
-    const publish = workflow.slice(publishStart);
-    const eligibilityIndex = publish.indexOf('id: eligibility');
-    assert.ok(eligibilityIndex >= 0);
-    assert.match(publish.slice(eligibilityIndex), /run: node \.github\/scripts\/marketplace-pre-release-history\.js/);
-    for (const name of [marketplace, openVsx]) {
-        const index = publish.indexOf(`- name: ${name}`);
-        assert.ok(index > eligibilityIndex, `${name} must run after the eligibility check`);
-        const nextStep = publish.indexOf('\n      - name:', index + 1);
-        const step = publish.slice(index, nextStep < 0 ? undefined : nextStep);
-        assert.match(step, /if: steps\.eligibility\.outputs\.publish == 'true'/);
+test('consolidated release workflow configures trusted publishing and rechecks pre-release eligibility', () => {
+    const workflow = readFileSync(join(__dirname, '../workflows/release.yml'), 'utf8');
+    assert.ok(!workflow.includes('VSCE_PAT'));
+    assert.ok(!workflow.includes('OVSX_PAT'));
+    assert.ok(!workflow.includes('VSCE_TOKEN'));
+    assert.ok(!workflow.includes('OPEN_VSX_TOKEN'));
+    assert.ok(workflow.includes("format('stable-publishing-{0}', github.ref)"));
+    assert.ok(!workflow.includes("format('release-{0}', github.ref)"));
+
+    for (const [job, envName, command] of [
+        ['publish-vs-marketplace', 'vs-marketplace', 'vsce publish --oidc'],
+        ['publish-open-vsx', 'open-vsx', 'ovsx publish --trusted-publishing'],
+    ]) {
+        const start = workflow.indexOf(`\n  ${job}:`);
+        assert.ok(start >= 0);
+        const nextJob = workflow.slice(start + 1).search(/\n  [a-z-]+:/);
+        const body = nextJob < 0 ? workflow.slice(start) : workflow.slice(start, start + 1 + nextJob);
+        assert.ok(body.includes(`environment: ${envName}`));
+        assert.ok(body.includes('id-token: write'));
+        assert.ok(body.includes(command));
     }
+
+    for (const [job, name, envName, command] of [
+        ['prerelease-publish-vs-marketplace', marketplace, 'vs-marketplace', 'vsce publish --oidc --pre-release'],
+        ['prerelease-publish-open-vsx', openVsx, 'open-vsx', 'ovsx publish --trusted-publishing'],
+    ]) {
+        const start = workflow.indexOf(`\n  ${job}:`);
+        assert.ok(start >= 0);
+        const nextJob = workflow.slice(start + 1).search(/\n  [a-z-]+:/);
+        const body = nextJob < 0 ? workflow.slice(start) : workflow.slice(start, start + 1 + nextJob);
+        assert.ok(body.includes(`environment: ${envName}`));
+        assert.ok(body.includes('id-token: write'));
+        assert.ok(body.includes('actions: read'));
+        const eligibility = body.indexOf('id: eligibility');
+        assert.ok(eligibility >= 0);
+        assert.ok(body.indexOf('.github/scripts/marketplace-pre-release-history.js', eligibility) > eligibility);
+        const publication = body.indexOf(`- name: ${name}`);
+        assert.ok(publication > eligibility);
+        assert.ok(body.slice(publication).includes("if: steps.eligibility.outputs.publish == 'true'"));
+        assert.ok(body.slice(publication).includes(command));
+    }
+});
+
+test('canonical repository run lookup includes retired marketplace-pre-release workflow ID', () => {
+    const queriedPaths = [];
+    const api = createGhApi((_command, args) => {
+        const path = args.find((arg) => arg.startsWith('repos/'));
+        queriedPaths.push(path);
+        const id = path.includes('/376461048/') ? 10 : 20;
+        return `${JSON.stringify({
+            total_count: 1,
+            workflow_runs: [run(id, '2026-11-10', 'sha-a')],
+        })}\n`;
+    });
+    const runs = api.listRuns('REditorSupport/vscode-R');
+    assert.deepEqual(queriedPaths, [
+        'repos/REditorSupport/vscode-R/actions/workflows/release.yml/runs',
+        'repos/REditorSupport/vscode-R/actions/workflows/376461048/runs',
+    ]);
+    assert.deepEqual(runs.map((item) => item.id), [20, 10]);
+
+    const purgedLegacyApi = createGhApi((_command, args) => {
+        const path = args.find((arg) => arg.startsWith('repos/'));
+        if (path.includes('/376461048/')) {
+            throw new Error('gh: Not Found (HTTP 404)');
+        }
+        return `${JSON.stringify({
+            total_count: 1,
+            workflow_runs: [run(20, '2026-11-10', 'sha-a')],
+        })}\n`;
+    });
+    assert.deepEqual(purgedLegacyApi.listRuns('REditorSupport/vscode-R').map((item) => item.id), [20]);
+
+    const transientFailureApi = createGhApi((_command, args) => {
+        const path = args.find((arg) => arg.startsWith('repos/'));
+        if (path.includes('/376461048/')) {
+            throw new Error('gh: Bad Gateway (HTTP 502)');
+        }
+        return `${JSON.stringify({ total_count: 0, workflow_runs: [] })}\n`;
+    });
+    assert.throws(() => transientFailureApi.listRuns('REditorSupport/vscode-R'), /HTTP 502/);
+});
+
+function splitJobs(options) {
+    return publishJob(options).steps.map((step, index) => ({
+        name: ['publish-vs-marketplace', 'publish-open-vsx'][index], steps: [step],
+    }));
+}
+
+function prereleaseSplitJobs(options) {
+    return publishJob(options).steps.map((step, index) => ({
+        name: ['prerelease-publish-vs-marketplace', 'prerelease-publish-open-vsx'][index], steps: [step],
+    }));
+}
+
+test('split jobs: re-running only the failed registry job completes the publication', async () => {
+    const prior = run(820, '2026-10-05', 'sha-a');
+    const current = run(821, '2026-10-06', 'sha-a');
+    const firstAttempt = prereleaseSplitJobs({ openVsxConclusion: 'failure' });
+    const retriedOpenVsx = { ...prereleaseSplitJobs()[1], run_attempt: 2 };
+    const jobs = [...firstAttempt, retriedOpenVsx];
+    assert.equal(completedBothRegistries(firstAttempt), false);
+    assert.equal(completedBothRegistries(jobs), true);
+    assert.deepEqual(await decide(current, [prior, current], new Map([['820', jobs]])), {
+        publish: false, date: '2026-10-06', reason: 'unchanged',
+    });
+});
+
+for (const [format, jobsFor] of [
+    ['prerelease split jobs', prereleaseSplitJobs],
+    ['legacy split jobs', splitJobs],
+    ['old combined job', (options) => [publishJob(options)]],
+]) {
+    test(`${format}: both registries succeeded suppress unchanged SHA`, async () => {
+        const prior = run(800, '2026-10-05', 'sha-a');
+        const current = run(801, '2026-10-06', 'sha-a');
+        const jobs = jobsFor();
+        assert.equal(didAttemptPublication(jobs), true);
+        assert.equal(completedBothRegistries(jobs), true);
+        assert.deepEqual(await decide(current, [prior, current], new Map([['800', jobs]])), {
+            publish: false, date: '2026-10-06', reason: 'unchanged',
+        });
+    });
+    test(`${format}: partial publication reserves date without completing publication`, async () => {
+        const prior = run(810, '2026-10-05', 'sha-a');
+        const current = run(811, '2026-10-05', 'sha-a');
+        const jobs = jobsFor({ openVsxConclusion: 'failure' });
+        assert.equal(didAttemptPublication(jobs), true);
+        assert.equal(completedBothRegistries(jobs), false);
+        assert.deepEqual(await decide(current, [prior, current], new Map([['810', jobs]])), {
+            publish: false, date: '2026-10-05', reason: 'date-reserved',
+        });
+    });
+}
+
+test('path classification ignores development-only files but keeps packaging inputs', () => {
+    for (const path of [
+        '.github/workflows/workflow-helpers.yml',
+        '.github/scripts/marketplace-pre-release-history.js',
+        'src/test/node/plot.test.ts',
+        'sess/tests/test_sess.R',
+        'R/tests/attach_sess.R',
+        'scripts/benchmark-journal.cjs',
+        'scripts/sess-source.test.js',
+        '.vscode/settings.json',
+        '.vscode-test.mjs',
+        'CONTRIBUTING.md',
+        'cliff.toml',
+    ]) {
+        assert.equal(isRelevantPath(path), false, path);
+    }
+    for (const path of [
+        '.github/scripts/extension-version.js',
+        '.github/workflows/main.yml',
+        '.github/workflows/release.yml',
+        '.gitattributes',
+        'src/extension.ts',
+        'src/testing.ts',
+        'sess/R/session.R',
+        'R/sess_source.R',
+        'scripts/prepare-sess.js',
+        'package.json',
+        'pnpm-lock.yaml',
+        'esbuild.js',
+        'README.md',
+        'CHANGELOG.md',
+    ]) {
+        assert.equal(isRelevantPath(path), true, path);
+    }
+});
+
+function pathFilterRuns(currentEvent = 'schedule') {
+    const published = run(900, '2026-10-01', 'sha-a');
+    const skipped = run(901, '2026-10-02', 'sha-b');
+    const current = run(902, '2026-10-03', 'sha-c', currentEvent);
+    const jobs = new Map([['900', [publishJob()]], ['901', [{ name: 'prerelease-prepare', steps: [] }]], ['902', []]]);
+    return { current, runs: [published, skipped, current], jobs };
+}
+
+test('scheduled runs compare against the last published SHA and skip ignored-only changes', async () => {
+    const { current, runs, jobs } = pathFilterRuns();
+    const diffs = [];
+    const ignoredOnly = async (base, head) => {
+        diffs.push([base, head]);
+        return ['.github/workflows/main.yml.bak', 'src/test/node/a.test.ts', 'sess/tests/test_a.R'];
+    };
+    assert.deepEqual(await decide(current, runs, jobs, ignoredOnly), {
+        publish: false, date: '2026-10-03', reason: 'no-relevant-changes',
+    });
+    // The skipped run's SHA is not a baseline: changes accumulate from sha-a.
+    assert.deepEqual(diffs, [['sha-a', 'sha-c']]);
+    assert.deepEqual(await decide(current, runs, jobs, async () => []), {
+        publish: false, date: '2026-10-03', reason: 'no-relevant-changes',
+    });
+    assert.deepEqual(await decide(current, runs, jobs, async () => ['src/test/a.ts', 'src/extension.ts']), {
+        publish: true, date: '2026-10-03', reason: 'new-sha',
+    });
+    assert.deepEqual(await decide(current, runs, jobs, async () => ['.github/scripts/extension-version.js']), {
+        publish: true, date: '2026-10-03', reason: 'new-sha',
+    });
+});
+
+test('diff failures publish, while date reservation and unchanged SHA take precedence', async () => {
+    const { current, runs, jobs } = pathFilterRuns();
+    assert.deepEqual(await decide(current, runs, jobs, async () => { throw new Error('fetch failed'); }), {
+        publish: true, date: '2026-10-03', reason: 'diff-unavailable',
+    });
+
+    let diffCalls = 0;
+    const counting = async () => { diffCalls += 1; return ['src/extension.ts']; };
+    const sameDay = run(903, '2026-10-03', 'sha-b', 'workflow_dispatch');
+    const reserved = new Map([...jobs, ['903', [publishJob({ openVsxConclusion: 'failure' })]]]);
+    assert.deepEqual(await decide(current, [...runs, sameDay], reserved, counting), {
+        publish: false, date: '2026-10-03', reason: 'date-reserved',
+    });
+    const unchanged = run(904, '2026-10-04', 'sha-a');
+    assert.deepEqual(await decide(unchanged, [runs[0], unchanged], new Map([['900', [publishJob()]]]), counting), {
+        publish: false, date: '2026-10-04', reason: 'unchanged',
+    });
+    assert.equal(diffCalls, 0);
+});
+
+test('a full rerun after a partial publication bypasses the path filter', async () => {
+    const { current, runs, jobs } = pathFilterRuns();
+    const ignoredOnly = async () => ['src/test/a.ts'];
+    // Attempt 1: the diff fails, so the run publishes, but Open VSX fails.
+    assert.deepEqual(await decide(current, runs, jobs, async () => { throw new Error('fetch failed'); }), {
+        publish: true, date: '2026-10-03', reason: 'diff-unavailable',
+    });
+    const partial = new Map([...jobs, ['902', prereleaseSplitJobs({ openVsxConclusion: 'failure' })]]);
+    // Attempt 2 (re-run all jobs): the diff now succeeds with ignored-only
+    // changes, but the run must stay eligible to complete Open VSX.
+    let diffCalls = 0;
+    const counting = async (...args) => { diffCalls += 1; return ignoredOnly(...args); };
+    assert.deepEqual(await decide(current, runs, partial, counting), {
+        publish: true, date: '2026-10-03', reason: 'retry-after-attempt',
+    });
+    assert.equal(diffCalls, 0);
+    // Another run on the same date stays blocked by the partial attempt.
+    const sameDay = run(905, '2026-10-03', 'sha-c', 'workflow_dispatch');
+    assert.deepEqual(await decide(sameDay, [...runs, sameDay], partial, ignoredOnly), {
+        publish: false, date: '2026-10-03', reason: 'date-reserved',
+    });
+    // Without a prior attempt, the same rerun still skips ignored-only changes.
+    const prepared = new Map([...jobs, ['902', [{ name: 'prerelease-prepare', steps: [] }]]]);
+    assert.deepEqual(await decide(current, runs, prepared, ignoredOnly), {
+        publish: false, date: '2026-10-03', reason: 'no-relevant-changes',
+    });
+});
+
+test('manual runs and runs without a diff source bypass the path filter', async () => {
+    const manual = pathFilterRuns('workflow_dispatch');
+    let diffCalls = 0;
+    const ignoredOnly = async () => { diffCalls += 1; return ['src/test/a.ts']; };
+    assert.deepEqual(await decide(manual.current, manual.runs, manual.jobs, ignoredOnly), {
+        publish: true, date: '2026-10-03', reason: 'new-sha',
+    });
+    assert.equal(diffCalls, 0);
+    const scheduled = pathFilterRuns();
+    assert.deepEqual(await decide(scheduled.current, scheduled.runs, scheduled.jobs), {
+        publish: true, date: '2026-10-03', reason: 'new-sha',
+    });
+});
+
+test('git adapter fetches the baseline and lists NUL-separated changes without rename detection', () => {
+    const calls = [];
+    const listChangedFiles = createGitChangedFiles((command, args, options) => {
+        calls.push({ command, args, options });
+        return args[0] === 'diff' ? 'src/test/a b.ts\0sess/R/new\nline.R\0' : '';
+    });
+    assert.deepEqual(listChangedFiles('sha-a', 'sha-c'), ['src/test/a b.ts', 'sess/R/new\nline.R']);
+    assert.deepEqual(calls.map(({ command, args }) => [command, ...args]), [
+        ['git', 'fetch', '--no-tags', '--depth=1', 'origin', 'sha-a'],
+        ['git', 'diff', '--no-renames', '--name-only', '-z', 'sha-a', 'sha-c', '--'],
+    ]);
+    assert.ok(calls.every(({ options }) => options.timeout > 0));
+
+    const failing = createGitChangedFiles(() => { throw new Error('fatal: remote error'); });
+    assert.throws(() => failing('sha-a', 'sha-c'), /remote error/);
+});
+
+test('only the preparation job enables the pre-release path filter', () => {
+    const workflow = readFileSync(join(__dirname, '../workflows/release.yml'), 'utf8');
+    const matches = workflow.match(/PRERELEASE_PATH_FILTER: 'true'/g) || [];
+    assert.equal(matches.length, 1);
+    const prepare = workflow.indexOf('\n  prerelease-prepare:');
+    const verify = workflow.indexOf('\n  prerelease-verify:');
+    const position = workflow.indexOf("PRERELEASE_PATH_FILTER: 'true'");
+    assert.ok(prepare >= 0 && prepare < position && position < verify);
 });

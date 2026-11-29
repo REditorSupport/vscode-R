@@ -3,9 +3,11 @@ overrides:
   mocha>serialize-javascript: ^7.0.5
 
 # esbuild's postinstall selects the platform-specific binary used by esbuild.js.
-# vsce-sign and keytar are intentionally denied: the repository's package and
-# publish commands do not sign VSIX files or use vsce's credential store.
+# vsce-sign is intentionally denied: the repository's package and publish
+# commands do not sign VSIX files.
 allowBuilds:
   '@vscode/vsce-sign': false
   esbuild: true
-  keytar: false
+  # koffi's install script provides the native library that @microsoft/tui-test
+  # uses for the pseudo-terminal in the interactive arf runtime test.
+  koffi: true

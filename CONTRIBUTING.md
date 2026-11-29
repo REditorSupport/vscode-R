@@ -1,6 +1,6 @@
 # Contributing to vscode-r
 
-If you are interested in writing code to fix issues, please see [How to Contribute](https://github.com/REditorSupport/vscode-R/wiki/Contributing) in the wiki.
+If you are interested in writing code to fix issues, please see [Contributing](https://reditorsupport.github.io/vscode-R/contributing) on the documentation site.
 
 ## Debugging the extension
 
@@ -17,7 +17,7 @@ If a command reports `pnpm: command not found`, ensure pnpm's installation direc
 2. Select **Launch Extension** in Run and Debug, then press **F5**. The pre-launch task runs `pnpm run compile` to build the extension and webviews in `dist`, including source maps for TypeScript breakpoints.
 3. Open an R file or run an R command in the Extension Development Host to activate vscode-R. Ensure the **R Syntax** extension (`REditorSupport.r-syntax`) is installed and enabled there.
 
-For continuous rebuilding, run `pnpm run watch`. `pnpm run build` additionally installs the bundled `sess` R package; this is not required just to launch the extension debugger. **Extension Tests** builds both the bundle and the TypeScript test files before launching.
+For continuous rebuilding, run `pnpm run watch`. `pnpm run build` additionally installs the bundled `sess` R package; this is not required just to launch the extension debugger.
 
 VS Code 1.140.0 bundles [JavaScript Debugger 1.140.0](https://github.com/microsoft/vscode-js-debug/releases/tag/v1.140.0), which fixes the [extension host attach regression in VS Code 1.139](https://github.com/microsoft/vscode-js-debug/issues/2420). Use the built-in **JavaScript Debugger** on VS Code 1.140.0 or newer. If you previously used **JavaScript Debugger Nightly**, disable Nightly, re-enable the built-in debugger (`ms-vscode.js-debug`) in the Extensions view, and run **Developer: Reload Window**.
 
@@ -31,7 +31,8 @@ Run `pnpm run format` to format TypeScript files with Oxfmt, and
 `pnpm run format:check` to check formatting without changing files. CI runs the
 same check for pull requests and pushes to `main`. Formatting currently applies
 to TypeScript files only (`.ts`, `.tsx`, `.mts`, and `.cts`); other file types,
-including JavaScript, JSON, Markdown, YAML, R, C, and EJS files, are not formatted.
+including JavaScript, JSON, Markdown, YAML, C, and EJS files, are not formatted.
+R files are formatted separately, as described below.
 
 The checked-in `.oxfmtrc.jsonc` is shared by the CLI and the recommended Oxc
 VS Code extension, and its `ignorePatterns` restrict both to TypeScript files.
@@ -45,6 +46,14 @@ under `out/` or `dist/` if you open and save them.
 Workspace settings select Oxc as the formatter and enable format on save for
 TypeScript. Run `pnpm run lint` and `pnpm run typecheck` separately to check
 TypeScript code.
+
+R files are formatted and linted with [Arity](https://arity.cc), which
+`pnpm install` provides, so no R installation is needed. Run `pnpm run format:r`
+to format them, `pnpm run format:r:check` to check formatting without changing
+files, and `pnpm run lint:r` to lint them. `pnpm exec arity lint --fix .` applies
+the safe fixes. The configuration is in `arity.toml`. CI runs both checks, and
+also runs lintr with the `.lintr` files in `R/` and `sess/`; layout is left to
+the formatter, so lintr does not check line length or indentation.
 
 ## Building bundled sess
 
@@ -75,19 +84,28 @@ Interactive session. Run the source/bootstrap checks with
 
 ## Testing R Interactive
 
-The [architecture and backend contract](src/interactive/README.md) live beside the implementation. User setup and behavior belong in the [R Interactive wiki page](https://github.com/REditorSupport/vscode-R/wiki/R-Interactive).
+The [architecture and backend contract](src/interactive/README.md) live beside the implementation. User setup and behavior belong in the [R Interactive documentation page](https://reditorsupport.github.io/vscode-R/features/r-interactive).
 
-Use Linux or macOS for Interactive runtime tests, with R and an installed arf 0.5.3 executable. Bundled sess is pure R and needs no compiler when its Imports are already installed; missing Imports are installed from the configured repository. Windows runs the remaining extension checks; persistent Interactive supervision remains limited to Linux/macOS. From the repository root, after installing pnpm dependencies, prepare a test library:
+Use Linux, macOS, or Windows for managed Interactive runtime tests, with R and arf 0.7.2-rc.1 or later. Running `mise install` in `src/test/node` installs the arf version pinned in `src/test/node/mise.toml`, which CI also uses. Bundled sess is pure R and needs no compiler when its Imports are already installed; missing Imports are installed from the configured repository. Windows uses detached supervision for managed Interactive sessions. From the repository root, after installing pnpm dependencies, prepare a test library:
 
 ```sh
 export R_LIBS=/path/to/test-library
 mkdir -p "$R_LIBS"
-Rscript -e 'install.packages(c("remotes", "languageserver", "lintr", "renv"))'
+Rscript -e 'install.packages(c("remotes", "languageserver", "lintr", "styler", "renv"))'
 pnpm run build
 Rscript -e 'tinytest::test_package("sess")'
 ```
 
-`pnpm run build` installs the bundled sess and its dependencies, including suggested packages, into the selected R library. JGD checks need `jgd` and `systemfonts`; standard graphics uses `svglite` or PNG. Runtime suites build private pure R sess installations and use disposable sessions/libraries. Keep `R_LIBS` set for the commands below.
+`pnpm run build` installs the bundled sess and its dependencies, including suggested packages, into the selected R library. jgd checks need the jgd and systemfonts packages; standard graphics uses svglite or PNG. Runtime suites build private pure R sess installations and use disposable sessions/libraries. Keep `R_LIBS` set for the commands below.
+
+To measure sess coverage, install covr 4.0.0 and xml2 in the same test library:
+
+```sh
+Rscript -e 'remotes::install_version("covr", version = "4.0.0", dependencies = NA, upgrade = "never"); install.packages("xml2")'
+pnpm run coverage:sess
+```
+
+The command prepares a disposable sess bundle and runs its tinytest suite under covr. Open `dist/coverage/sess/report.html` to inspect uncovered code; keep the adjacent `lib` directory with the HTML report. The output also includes Cobertura XML, an R coverage object and test logs. The R workflow runs this check on Ubuntu and uploads the full directory as `sess-coverage`, with the line coverage percentage in the job summary. Test or tooling failures fail the check; there is no minimum coverage percentage. Install sess's suggested packages for a comparable local result. This measures the R package tests; separate extension and arf runtime tests do not contribute to this report, and platform-specific paths can remain uncovered.
 
 ```sh
 pnpm run test:interactive
@@ -97,22 +115,53 @@ pnpm run pretest
 VSCR_TEST_TMUX=1 pnpm exec mocha out/test/node/interactiveRuntime.test.js --ui tdd --timeout 60000 --grep "standalone agent survives its launcher process exiting"
 ```
 
+Inspection runs as arf handler calls, whose output is captured. Tests that need to know when inspection code has started should have the R code write a file rather than wait for output.
+
 The provider is arf. `ARF_PATH` selects its executable; `VSCR_TEST_STATIC=1` selects standard graphics. The tmux variant needs tmux and exercises a real supervised agent, as Linux CI does. These variables can be combined. Check skipped tests when assessing coverage: a missing optional runtime or package is not a verified pass for that feature.
 
 `pnpm run test` prepares the bundle and test files, runs `src/test/node/` directly
-in Node/Mocha, then runs the extension-host suites and isolated sess task tests.
+in Node/Mocha, then runs the extension-host suites.
 `pnpm run test:interactive` prepares and runs only the Node suites, including
 supervision. After preparing once with `pnpm run pretest`, use `pnpm run test:node`
-and `pnpm run test:extension` to rerun either layer without rebuilding. The
-**Extension Tests** debugger configuration runs only `src/test/suite/`; use the
-CLI for the isolated multi-folder sess task tests.
+and `pnpm run test:extension` to rerun either layer without rebuilding.
+
+Run `pnpm run test:activation` after compiling to check activation in fresh
+VS Code windows. It verifies that unrelated workspaces and Python Interactive
+windows keep vscode-R inactive, and that R files, commands, terminal profiles,
+tasks, notebooks, and restored native R Interactive inputs activate it. It also
+checks that a persistent R terminal retains its process and workspace across a
+window reload, then reconnects after explicit R activation. This case needs R
+and the `sess` Imports installed, and installs the bundled package into a
+temporary library. Each case uses temporary profiles without the normal suite's
+forced activation.
+`VSCR_ACTIVATION_VSCODE` selects an existing VS Code executable; otherwise the
+runner downloads current stable. `VSCR_ACTIVATION_CASES` selects a comma-separated
+subset of cases from `scripts/test-activation.cjs`. On headless Linux, use
+`xvfb-run -a pnpm run test:activation`.
+
+To debug extension-host tests, select **Extension Tests** in Run and Debug and
+press **F5**. The pre-launch task runs `pnpm run pretest`, and the debugger then
+asks which `.vscode-test.mjs` configuration to run (`provider-tests`,
+`editor-command-tests` or `interactive-integration`). One launch runs only the
+selected configuration, with the same files, Mocha options and launch arguments
+as `pnpm run test:extension`. Unlike the CLI, it runs in the current VS Code and
+does not install extension dependencies, so the **R Syntax** extension must
+already be installed. `interactive-integration` also needs the R and arf setup
+described above, and stops at its first failure, because its tests share R
+sessions that a failed or timed-out test may leave changed.
+
+Alternatively, the optional
+[Extension Test Runner](https://marketplace.visualstudio.com/items?itemName=ms-vscode.extension-test-runner)
+extension (`ms-vscode.extension-test-runner`, in the workspace recommendations)
+lists the same configurations in the Testing view, so individual tests or suites
+can be run or debugged from there after `pnpm run pretest`.
 
 PR CI, main pushes and manual runs execute the full supported suites on every
-OS. Linux and macOS run the same Node, Interactive editor and isolated sess task
-tests, including the actual VS Code Electron runtime check with no Node executable
-on PATH and successful session creation using the default VS Code runtime.
-Windows skips the Interactive runtime/editor suites because persistent
-supervision currently requires Linux/macOS. Linux additionally runs the tmux launcher survival case
+OS. Linux and macOS run the same Node and Interactive editor tests, including
+the actual VS Code Electron runtime check with no Node executable on PATH and
+successful session creation using the default VS Code runtime.
+Windows also runs managed Interactive runtime/editor tests and the tests that
+discover and adopt existing arf sessions; individual Unix shell fixtures remain excluded. Linux additionally runs the tmux launcher survival case
 once with tmux enabled and uses Xvfb for extension-host tests. Source/bootstrap
 checks, installed identity verification and sess package tests run on every OS.
 
@@ -120,10 +169,10 @@ For just the Interactive editor suite, compile the tests and run:
 
 ```sh
 pnpm run pretest
-pnpm exec vscode-test --run out/test/suite/interactiveEditor.test.js
+pnpm exec vscode-test --label interactive-integration
 ```
 
-On headless Linux, run the editor command under `xvfb-run -a`. The test configuration installs R Syntax in the test profile. [runtime-lifecycle.cjs](src/test/examples/README.md#editor-runtime-lifecycle) separately checks persistence across full application exit and different editor versions. Use it with the minimum VS Code version from `package.json` and current stable when changing runtime launch or reconnection.
+On headless Linux, run the editor command under `xvfb-run -a`. When run from the CLI, the test configuration installs R Syntax in the test profile. [runtime-lifecycle.cjs](src/test/examples/README.md#editor-runtime-lifecycle) separately checks persistence across full application exit and different editor versions. Use it with the minimum VS Code version from `package.json` and current stable when changing runtime launch or reconnection.
 
 ### Browser renderer
 
@@ -148,7 +197,7 @@ The release workflow rejects odd minors, non-numeric versions, and tags that do
 not match `package.json`. Stable patch releases remain independent of daily
 pre-releases.
 
-The Marketplace pre-release workflow runs daily at 03:23 UTC. It skips commits
+Daily pre-release publishing in `.github/workflows/release.yml` runs at 03:23 UTC. It skips commits
 already covered by a successful daily run, runs the existing build, lint and
 all-OS tests, and publishes only the verified pre-release VSIX. The GitHub
 `latest` development VSIX continues to update on every verified push.
@@ -161,7 +210,8 @@ Keep the base version in `package.json`; do not commit generated daily versions.
 For development toward `4.0.0`, maintainers can explicitly set the base version
 to `3.999.0`, then change it to `4.0.0` for the stable release.
 
-The workflow reuses `VSCE_TOKEN` and `OPEN_VSX_TOKEN` to publish the same VSIX
+The workflow uses Trusted Publishing (OIDC) via the `vs-marketplace` and `open-vsx`
+GitHub environments to publish the same VSIX
 to the VS Code Marketplace and Open VSX Registry. Both publications must succeed
 for the daily run to count as successful.
 Retries retain the original run's UTC date and tolerate an already-published

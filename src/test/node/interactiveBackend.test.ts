@@ -4,10 +4,29 @@ import * as os from 'os';
 import * as path from 'path';
 import { randomUUID } from 'crypto';
 import { createServer } from 'http';
+import * as net from 'net';
+import { spawn } from 'child_process';
+import { localEndpoint } from '../../interactive/transport';
 import { SessionAgent } from '../../interactive/agent';
 import { AgentClient } from '../../interactive/client';
-import { AgentConfig, ExecutionRecord, SessionEvent, Submission } from '../../interactive/protocol';
-import { BackendEvent, ClientReply, SessionBackend } from '../../interactive/backend';
+import { readSessionManifest } from '../../interactive/launcher';
+import { STOP_REQUEST_TIMEOUT_MS, stopSession } from '../../interactive/sessionLifecycle';
+import {
+    AgentConfig,
+    ExecutionRecord,
+    SessionEvent,
+    SessionManifest,
+    Submission,
+} from '../../interactive/protocol';
+import {
+    BackendEvent,
+    ClientReply,
+    DispatchNotSentError,
+    InspectionRequest,
+    SessionBackend,
+    StopRefusedError,
+} from '../../interactive/backend';
+import { readExecutionRecords } from '../../interactive/journal';
 import {
     backendDescriptor,
     backendDefinition,
@@ -16,6 +35,9 @@ import {
     withBackend,
 } from '../../interactive/backendRegistry';
 import { Arf } from '../../interactive/backends/arf';
+import { ARF_METHOD_NOT_FOUND, ArfRpcError } from '../../interactive/arf';
+import { INSPECTION_SELECTORS, inspectionFailure } from '../../interactive/backends/arfInspection';
+import { SessBackend } from '../../interactive/backends/sessBackend';
 
 class FakeBackend implements SessionBackend {
     readonly ownership = 'managed' as const;
@@ -27,7 +49,8 @@ class FakeBackend implements SessionBackend {
     interrupts = 0;
     disposals = 0;
     dispatchResult: () => Promise<void> = () => Promise.resolve();
-    inspectResult: () => Promise<unknown> = () => Promise.resolve({ marker: 42 });
+    inspectResult: (request: InspectionRequest) => Promise<unknown> = () =>
+        Promise.resolve({ marker: 42 });
     startResult: () => Promise<void> = () => Promise.resolve();
     onEvent(listener: (event: BackendEvent) => void): () => void {
         this.listener = listener;
@@ -46,12 +69,15 @@ class FakeBackend implements SessionBackend {
             capabilities: this.capabilities,
         });
     }
-    dispatch(submission: Submission): Promise<void> {
+    /** The cancellation signal of the latest dispatch. */
+    signal?: AbortSignal;
+    dispatch(submission: Submission, options?: { signal?: AbortSignal }): Promise<void> {
         this.submissions.push(submission);
+        this.signal = options?.signal;
         return this.dispatchResult();
     }
-    inspect(): Promise<unknown> {
-        return this.inspectResult();
+    inspect(request: InspectionRequest): Promise<unknown> {
+        return this.inspectResult(request);
     }
     replyInput(reply: { value: string }): Promise<void> {
         this.inputs.push(reply.value);
@@ -65,9 +91,12 @@ class FakeBackend implements SessionBackend {
         this.interrupts++;
         return Promise.resolve();
     }
-    stop(): Promise<void> {
+    stopResult: () => Promise<void> = () => {
         this.emit({ type: 'exit', code: 0 });
         return Promise.resolve();
+    };
+    stop(): Promise<void> {
+        return this.stopResult();
     }
     dispose(): Promise<void> {
         this.disposals++;
@@ -103,8 +132,17 @@ suite('Interactive backend configuration', () => {
             resources: '/resources',
             arfEndpoint: '/arf.sock',
         };
-        const descriptor = backendDescriptor(legacy);
+        const descriptor = backendDescriptor({ ...legacy, arfSessionId: 'abc', arfPid: 4242 });
         assert.strictEqual(descriptor.options.ownership, 'adopted');
+        const identified = withBackend(legacy, descriptor);
+        assert.strictEqual(identified.arfSessionId, 'abc');
+        assert.strictEqual(identified.arfPid, 4242);
+        for (const identity of [{ arfSessionId: '' }, { arfPid: 0 }, { arfPid: 1.5 }]) {
+            assert.throws(
+                () => withBackend(legacy, backendDescriptor({ ...legacy, ...identity })),
+                /Invalid arf session identity/,
+            );
+        }
         assert.strictEqual(descriptor.options.frontend, 'arf');
         const normalized = withBackend(legacy, descriptor);
         normalized.rPath = '/stale/legacy/R';
@@ -122,8 +160,8 @@ suite('Interactive backend configuration', () => {
     });
 });
 
-// A fake backend still uses the agent's real Unix socket transport.
-(process.platform === 'win32' ? suite.skip : suite)('Interactive backend contract', function () {
+// A fake backend still uses the agent's real local transport.
+suite('Interactive backend contract', function () {
     this.timeout(10000);
     let root: string,
         backend: FakeBackend,
@@ -210,6 +248,210 @@ suite('Interactive backend configuration', () => {
         await client.request('stop');
         assert.strictEqual((await client.snapshot()).manifest.status, 'exited');
     });
+    test('coalesces workspace notifications and discards metadata invalidated during inspection', async () => {
+        let calls = 0;
+        let release!: (value: unknown) => void;
+        backend.inspectResult = () => {
+            calls++;
+            return calls === 1
+                ? new Promise((resolve) => {
+                      release = resolve;
+                  })
+                : Promise.resolve({ revision: 2, globalenv: { latest: {} } });
+        };
+        for (let i = 0; i < 20; i++) {
+            backend.emit({ type: 'workspaceChanged' });
+        }
+        await until(() => calls === 1);
+        for (let i = 0; i < 20; i++) {
+            backend.emit({ type: 'workspaceChanged' });
+        }
+        assert.strictEqual(calls, 1);
+        release({ revision: 1, globalenv: { stale: {} } });
+        await until(() =>
+            events.some((event) => event.type === 'workspace' && event.data.revision === 2),
+        );
+        assert.strictEqual(calls, 2);
+        assert.ok(!events.some((event) => event.type === 'workspace' && event.data.revision === 1));
+        assert.deepStrictEqual(await client.request('inspect', { method: 'workspace' }), {
+            revision: 2,
+            globalenv: { latest: {} },
+        });
+    });
+
+    test('unchanged workspace replies retain the complete cache without publishing another event', async () => {
+        let calls = 0;
+        const previous = (await client.snapshot()).workspace;
+        const published = events.filter((event) => event.type === 'workspace').length;
+        const invalidations = events.filter(
+            (event) => event.type === 'workspaceInvalidated',
+        ).length;
+        backend.inspectResult = () => {
+            calls++;
+            return Promise.resolve({ revision: 1, unchanged: true });
+        };
+        for (let i = 0; i < 20; i++) {
+            backend.emit({ type: 'workspaceChanged' });
+        }
+        await until(() => calls === 1);
+        await until(
+            () =>
+                events.filter((event) => event.type === 'workspaceInvalidated').length ===
+                invalidations + 1,
+        );
+        assert.deepStrictEqual((await client.snapshot()).workspace, previous);
+        assert.strictEqual(events.filter((event) => event.type === 'workspace').length, published);
+        assert.deepStrictEqual(
+            events.find((event) => event.type === 'workspaceInvalidated')!.data,
+            {},
+        );
+    });
+
+    test('equal legacy workspace snapshots still invalidate expanded child values', async () => {
+        const previous = (await client.snapshot()).workspace;
+        const invalidations = events.filter(
+            (event) => event.type === 'workspaceInvalidated',
+        ).length;
+        backend.inspectResult = () => Promise.resolve(previous);
+        backend.emit({ type: 'workspaceChanged' });
+        await until(
+            () =>
+                events.filter((event) => event.type === 'workspaceInvalidated').length ===
+                invalidations + 1,
+        );
+        assert.deepStrictEqual((await client.snapshot()).workspace, previous);
+    });
+
+    test('manual workspace inspection invalidates children when metadata is unchanged', async () => {
+        const previous = (await client.snapshot()).workspace;
+        const published = events.filter((event) => event.type === 'workspace').length;
+        const invalidations = events.filter(
+            (event) => event.type === 'workspaceInvalidated',
+        ).length;
+        let calls = 0;
+        backend.inspectResult = () => {
+            calls++;
+            return Promise.resolve({ revision: 1, unchanged: true });
+        };
+        assert.deepStrictEqual(await client.request('inspect', { method: 'workspace' }), previous);
+        await until(
+            () =>
+                events.filter((event) => event.type === 'workspaceInvalidated').length ===
+                invalidations + 1,
+        );
+        assert.strictEqual(calls, 1);
+        assert.strictEqual(events.filter((event) => event.type === 'workspace').length, published);
+    });
+
+    test('a workspace that could not be written to the journal is published again by the next read', async () => {
+        const latest = { revision: 2, globalenv: { after: {} } };
+        let calls = 0;
+        // Like R, reply unchanged when asked about the revision it has.
+        backend.inspectResult = (request) => {
+            calls++;
+            return Promise.resolve(request.params?.revision === 2 ? { unchanged: true } : latest);
+        };
+        const journal = (agent as unknown as { journal: { append: (type: string) => unknown } })
+            .journal;
+        const append = journal.append.bind(journal);
+        let failures = 0;
+        journal.append = (type: string, ...rest: unknown[]) => {
+            if (type === 'workspace' && failures++ === 0) {
+                throw new Error('journal write failed');
+            }
+            return (append as (...args: unknown[]) => unknown)(type, ...rest);
+        };
+        const before = events.length;
+        const published = () => events.slice(before).filter((event) => event.type === 'workspace');
+        const previous = (await client.snapshot()).workspace;
+        backend.emit({ type: 'workspaceChanged' });
+        await until(() => calls === 1);
+        // The cache keeps the last workspace that was published.
+        assert.deepStrictEqual((await client.snapshot()).workspace, previous);
+        assert.strictEqual(published().length, 0);
+        backend.emit({ type: 'workspaceChanged' });
+        await until(() => published().length > 0);
+        assert.strictEqual(calls, 2);
+        assert.deepStrictEqual(published()[0].data, latest);
+        assert.deepStrictEqual((await client.snapshot()).workspace, latest);
+    });
+
+    const inspectionError = (kind: string) =>
+        Object.assign(new Error(`Inspection ${kind}`), { name: 'InspectionError', kind });
+    // A failure as the arf backend reports an error response with this code.
+    const arfFailure = (code: number) =>
+        inspectionFailure(new ArfRpcError(code, 'failed', undefined, {}), 'workspace', {
+            queue: 2000,
+            execution: 2000,
+            transport: 9000,
+        });
+
+    // R never started these inspections: one waited too long to start, and
+    // the others were not queued by the client or by arf.
+    for (const [name, failure] of [
+        ['timed out waiting to start', () => arfFailure(-32012)],
+        ['not queued by the client', () => inspectionError('overloaded')],
+        ['not queued by arf', () => arfFailure(-32011)],
+    ] as const) {
+        test(`a workspace inspection ${name} after an execution is retried without another demand`, async () => {
+            const id = await submit();
+            backend.emit({ type: 'started', executionId: id });
+            let calls = 0;
+            backend.inspectResult = () =>
+                ++calls === 1
+                    ? Promise.reject(failure())
+                    : Promise.resolve({ revision: 7, globalenv: { after: {} } });
+            backend.emit({ type: 'finished', executionId: id, state: 'success' });
+            await until(() =>
+                events.some((event) => event.type === 'workspace' && event.data.revision === 7),
+            );
+            assert.strictEqual(calls, 2);
+            assert.deepStrictEqual((await client.snapshot()).workspace, {
+                revision: 7,
+                globalenv: { after: {} },
+            });
+        });
+    }
+
+    for (const [name, prepare, failure] of [
+        ['an R error from the workspace inspection', () => {}, () => arfFailure(-32014)],
+        [
+            // The inspection may have forced a promise whose code would run again.
+            'a workspace inspection interrupted at its deadline',
+            () => {},
+            () => arfFailure(-32019),
+        ],
+        [
+            // An error arf does not name may come after R ran the inspection.
+            'a workspace inspection arf rejected for another reason',
+            () => {},
+            () => arfFailure(-32099),
+        ],
+        [
+            'an inspection that can keep running in R after it times out',
+            (backend: FakeBackend) => {
+                (backend.capabilities as Record<string, boolean>).inspectionDeadline = false;
+            },
+            () => inspectionError('queue_timeout'),
+        ],
+    ] as const) {
+        test(`${name} is not retried without another demand`, async () => {
+            prepare(backend);
+            const id = await submit();
+            backend.emit({ type: 'started', executionId: id });
+            let calls = 0;
+            backend.inspectResult = () => {
+                calls++;
+                return Promise.reject(failure());
+            };
+            backend.emit({ type: 'finished', executionId: id, state: 'success' });
+            await until(() => calls === 1);
+            // Longer than the first retry delay.
+            await new Promise((resolve) => setTimeout(resolve, 800));
+            assert.strictEqual(calls, 1);
+        });
+    }
+
     test('handles completion before transport acknowledgement and deduplicates submissions', async () => {
         let acknowledge!: () => void;
         backend.dispatchResult = () =>
@@ -269,6 +511,404 @@ suite('Interactive backend configuration', () => {
         backend.emit({ type: 'ready', metadata: {}, capabilities: {} });
         assert.strictEqual((await client.snapshot()).manifest.status, 'exited');
     });
+    test('a refused Stop leaves the session, its queue and its current status unchanged', async () => {
+        const running = await submit(),
+            queued = await submit();
+        backend.emit({ type: 'started', executionId: running });
+        let refuse!: () => void;
+        backend.stopResult = () =>
+            new Promise<void>((_resolve, reject) => {
+                refuse = () => reject(new StopRefusedError('End R in its terminal'));
+            });
+        const stop = assert.rejects(client.request('stop'), /End R in its terminal/);
+        await until(() => refuse !== undefined);
+        assert.strictEqual((await client.snapshot()).manifest.status, 'stopping');
+        // The status that changes while stopping is the one restored.
+        backend.emit({ type: 'finished', executionId: running, state: 'success' });
+        assert.strictEqual((await client.snapshot()).manifest.status, 'stopping');
+        assert.strictEqual(backend.submissions.length, 1);
+        refuse();
+        await stop;
+        await until(() => backend.submissions.length === 2);
+        assert.strictEqual(backend.submissions[1].id, queued);
+        assert.strictEqual((await record(queued)).state, 'queued');
+        assert.notStrictEqual((await client.snapshot()).manifest.status, 'stopping');
+    });
+    test('a refused Stop resumes a workspace refresh deferred while stopping', async () => {
+        const running = await submit();
+        backend.emit({ type: 'started', executionId: running });
+        let inspections = 0;
+        backend.inspectResult = () => {
+            inspections++;
+            return Promise.resolve({ marker: inspections });
+        };
+        let refuse!: () => void;
+        backend.stopResult = () =>
+            new Promise<void>((_resolve, reject) => {
+                refuse = () => reject(new StopRefusedError('End R in its terminal'));
+            });
+        const stop = assert.rejects(client.request('stop'), /End R in its terminal/);
+        await until(() => refuse !== undefined);
+        backend.emit({ type: 'finished', executionId: running, state: 'success' });
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        const before = inspections;
+        refuse();
+        await stop;
+        await until(() => inspections > before);
+    });
+    test('an adopted session served by an older agent is not asked to stop', async () => {
+        // An agent from an earlier extension version terminated an adopted arf
+        // on Stop and does not advertise that it no longer does.
+        const manifest = (agent as unknown as { manifest: SessionManifest }).manifest;
+        manifest.ownership = 'adopted';
+        manifest.provider = 'arf-existing';
+        delete manifest.capabilities.adoptedStop;
+        let stops = 0;
+        backend.stopResult = () => {
+            stops++;
+            return Promise.resolve();
+        };
+        await assert.rejects(
+            stopSession(manifest, client.clientId),
+            /earlier version of the extension.*End R in the terminal/,
+        );
+        assert.strictEqual(stops, 0);
+        manifest.capabilities.adoptedStop = true;
+        backend.stopResult = () => {
+            stops++;
+            backend.emit({ type: 'exit', code: 0 });
+            return Promise.resolve();
+        };
+        await stopSession(manifest, client.clientId);
+        assert.strictEqual(stops, 1);
+    });
+    test('overlapping Stop requests each receive the outcome of the one in flight', async () => {
+        let refuse!: () => void;
+        let stops = 0;
+        backend.stopResult = () => {
+            stops++;
+            return new Promise<void>((_resolve, reject) => {
+                refuse = () => reject(new StopRefusedError('End R in its terminal'));
+            });
+        };
+        const first = assert.rejects(client.request('stop'), /End R in its terminal/);
+        await until(() => refuse !== undefined);
+        const second = assert.rejects(client.request('stop'), /End R in its terminal/);
+        // The agent has received the second Stop once it answers a later request.
+        await client.request('heartbeat');
+        refuse();
+        await Promise.all([first, second]);
+        assert.strictEqual(stops, 1);
+    });
+    test('a refused Stop reads the workspace before it dispatches the next queued cell', async () => {
+        const running = await submit(),
+            queued = await submit();
+        backend.emit({ type: 'started', executionId: running });
+        const dispatchedAtInspection: number[] = [];
+        backend.inspectResult = () => {
+            dispatchedAtInspection.push(backend.submissions.length);
+            return Promise.resolve({ marker: dispatchedAtInspection.length });
+        };
+        let refuse!: () => void;
+        backend.stopResult = () =>
+            new Promise<void>((_resolve, reject) => {
+                refuse = () => reject(new StopRefusedError('End R in its terminal'));
+            });
+        const stop = assert.rejects(client.request('stop'), /End R in its terminal/);
+        await until(() => refuse !== undefined);
+        backend.emit({ type: 'finished', executionId: running, state: 'success' });
+        // The refusal arrives after the completion has been handled.
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        assert.strictEqual(dispatchedAtInspection.length, 0);
+        refuse();
+        await stop;
+        await until(() => backend.submissions.length === 2);
+        assert.strictEqual(backend.submissions[1].id, queued);
+        assert.ok(dispatchedAtInspection.includes(1), JSON.stringify(dispatchedAtInspection));
+    });
+    test('an agent whose stopped runtime exits after every client left shuts down', async () => {
+        backend.stopResult = () => Promise.reject(new Error('accepted but has not exited yet'));
+        await assert.rejects(client.request('stop'), /has not exited yet/);
+        client.close();
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        backend.emit({ type: 'exit', code: 0 });
+        await until(() => (agent as unknown as { stopped: boolean }).stopped);
+    });
+    test('a Stop that fails without refusing keeps stopping and cancels the queue', async () => {
+        const running = await submit(),
+            queued = await submit();
+        backend.emit({ type: 'started', executionId: running });
+        backend.stopResult = () => Promise.reject(new Error('accepted but has not exited yet'));
+        await assert.rejects(client.request('stop'), /has not exited yet/);
+        assert.strictEqual((await client.snapshot()).manifest.status, 'stopping');
+        assert.strictEqual((await record(queued)).state, 'cancelled');
+        backend.emit({ type: 'exit', code: 0 });
+        assert.strictEqual((await client.snapshot()).manifest.status, 'exited');
+        assert.strictEqual(backend.submissions.length, 1);
+    });
+    test('a later Stop reports that an accepted shutdown has not finished yet', async () => {
+        let stops = 0;
+        backend.stopResult = () => {
+            stops++;
+            return Promise.reject(new Error('accepted but has not exited yet'));
+        };
+        await assert.rejects(client.request('stop'), /has not exited yet/);
+        await assert.rejects(client.request('stop'), /has not exited yet/);
+        assert.strictEqual(stops, 1);
+        backend.emit({ type: 'exit', code: 0 });
+        await client.request('stop');
+        assert.strictEqual(stops, 1);
+    });
+    test('a cell whose dispatch could not reach R stays queued and is sent once R is reached', async () => {
+        let attempts = 0;
+        backend.dispatchResult = () =>
+            ++attempts === 1
+                ? Promise.reject(new DispatchNotSentError('arf could not be reached'))
+                : Promise.resolve();
+        const id = await submit();
+        await until(() => attempts === 1);
+        assert.strictEqual((await record(id)).state, 'queued');
+        assert.notStrictEqual((await client.snapshot()).manifest.status, 'unknown');
+        await until(() => attempts === 2);
+        assert.deepStrictEqual(
+            backend.submissions.map((item) => item.id),
+            [id, id],
+        );
+        backend.emit({ type: 'started', executionId: id });
+        backend.emit({ type: 'finished', executionId: id, state: 'success' });
+        assert.strictEqual((await record(id)).state, 'success');
+    });
+    test('a cell found unsent after Stop cancelled the queue is cancelled, not queued again', async () => {
+        let fail!: () => void;
+        backend.dispatchResult = () =>
+            new Promise<void>((_resolve, reject) => {
+                fail = () => reject(new DispatchNotSentError('arf could not be reached'));
+            });
+        const id = await submit();
+        await until(() => fail !== undefined);
+        backend.stopResult = () => Promise.reject(new Error('accepted but has not exited yet'));
+        await assert.rejects(client.request('stop'), /has not exited yet/);
+        fail();
+        await until(() =>
+            events.some((event) => event.executionId === id && event.type === 'finished'),
+        );
+        assert.strictEqual((await record(id)).state, 'cancelled');
+        assert.strictEqual(backend.submissions.length, 1);
+    });
+    /** A dispatch that settles when the test decides. */
+    function heldDispatch(): { settle(error?: Error): void } {
+        let held: ((error?: Error) => void) | undefined;
+        backend.dispatchResult = () =>
+            new Promise<void>((resolve, reject) => {
+                held = (error) => (error ? reject(error) : resolve());
+            });
+        return {
+            settle: (error) => {
+                assert.ok(held, 'no dispatch is in flight');
+                held(error);
+            },
+        };
+    }
+    const finished = (id: string): boolean =>
+        events.some((event) => event.executionId === id && event.type === 'finished');
+    test('a cell cancelled while it was being sent, and found unsent, is not sent again', async () => {
+        const dispatch = heldDispatch();
+        const id = await submit();
+        await until(() => backend.submissions.length === 1);
+        await client.request('cancelQueued');
+        dispatch.settle(new DispatchNotSentError('arf could not be reached'));
+        await until(() => finished(id));
+        assert.strictEqual((await record(id)).state, 'cancelled');
+        // Longer than the first retry delay.
+        await new Promise((resolve) => setTimeout(resolve, 800));
+        assert.strictEqual(backend.submissions.length, 1);
+    });
+    for (const [name, outcome, state] of [
+        ['found unsent', new DispatchNotSentError('arf could not be reached'), 'cancelled'],
+        ['whose send is uncertain', new Error('Lost reply'), 'unknown'],
+    ] as const) {
+        test(`a cell that R exited while it was being sent, ${name}, is ${state}`, async () => {
+            const dispatch = heldDispatch();
+            const id = await submit();
+            await until(() => backend.submissions.length === 1);
+            backend.emit({ type: 'exit', code: 0 });
+            assert.ok(!finished(id));
+            dispatch.settle(outcome);
+            await until(() => finished(id));
+            assert.strictEqual((await record(id)).state, state);
+            assert.strictEqual((await client.snapshot()).manifest.status, 'exited');
+        });
+    }
+    test('an agent left by its last client after R exited records an unsent cell before closing', async () => {
+        const dispatch = heldDispatch();
+        const id = await submit();
+        await until(() => backend.submissions.length === 1);
+        backend.emit({ type: 'exit', code: 0 });
+        await until(() => events.some((event) => event.type === 'exit'));
+        client.close();
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        assert.ok(!(agent as unknown as { stopped: boolean }).stopped);
+        dispatch.settle(new DispatchNotSentError('arf could not be reached'));
+        await until(() => (agent as unknown as { stopped: boolean }).stopped);
+        const records = readExecutionRecords(path.join(config.storage, config.generation));
+        assert.strictEqual(records.find((item) => item.id === id)?.state, 'cancelled');
+    });
+    test('Cancel Queued Cells cancels a dispatch that has not written its cell yet', async () => {
+        const dispatch = heldDispatch();
+        const id = await submit();
+        await until(() => backend.submissions.length === 1);
+        await client.request('cancelQueued');
+        assert.ok(backend.signal?.aborted);
+        // The backend checks the signal before it writes, and reports the cell unsent.
+        dispatch.settle(new DispatchNotSentError('The code was cancelled before it was sent'));
+        await until(() => finished(id));
+        assert.strictEqual((await record(id)).state, 'cancelled');
+    });
+    test('Cancel Queued Cells after a cell was sent does not cancel a cell submitted later', async () => {
+        const first = await submit();
+        await until(
+            () => !(agent as unknown as { dispatching: boolean }).dispatching && !!backend.signal,
+        );
+        // The cell was sent, and R has not reported that it started.
+        await client.request('cancelQueued');
+        const dispatch = heldDispatch();
+        const second = await submit();
+        backend.emit({ type: 'started', executionId: first });
+        backend.emit({ type: 'finished', executionId: first, state: 'success' });
+        await until(() => backend.submissions.length === 2);
+        dispatch.settle(new DispatchNotSentError('arf could not be reached'));
+        backend.dispatchResult = () => Promise.resolve();
+        await until(() => backend.submissions.length === 3);
+        assert.strictEqual(backend.submissions[2].id, second);
+        assert.strictEqual((await record(second)).state, 'queued');
+    });
+    for (const [name, outcome, state] of [
+        ['refused', () => Promise.reject(new StopRefusedError('End R in its terminal')), 'queued'],
+        [
+            'accepted',
+            () => Promise.reject(new Error('accepted but has not exited yet')),
+            'cancelled',
+        ],
+    ] as const) {
+        test(`a cell being sent when Stop starts is held, and is ${state} once Stop is ${name}`, async () => {
+            const dispatch = heldDispatch();
+            const id = await submit();
+            await until(() => backend.submissions.length === 1);
+            let answer!: () => void;
+            backend.stopResult = () =>
+                new Promise<void>((resolve, reject) => {
+                    answer = () => void outcome().then(resolve, reject);
+                });
+            const stop = client.request('stop').catch((error: unknown) => error);
+            await until(() => answer !== undefined);
+            assert.ok(backend.signal?.aborted);
+            // The backend then finds the signal aborted before it writes.
+            dispatch.settle(new DispatchNotSentError('The code was cancelled before it was sent'));
+            await new Promise((resolve) => setTimeout(resolve, 50));
+            assert.strictEqual((await record(id)).state, 'queued');
+            backend.dispatchResult = () => Promise.resolve();
+            answer();
+            await stop;
+            if (state === 'queued') {
+                // The held cell runs once Stop is refused.
+                await until(() => backend.submissions.length === 2);
+                assert.strictEqual(backend.submissions[1].id, id);
+            } else {
+                await until(() => finished(id));
+                assert.strictEqual((await record(id)).state, 'cancelled');
+                assert.strictEqual(backend.submissions.length, 1);
+            }
+        });
+    }
+    test('late events of a cell sent as R exited settle the cell, and the session stays exited', async () => {
+        const dispatch = heldDispatch();
+        const id = await submit();
+        await until(() => backend.submissions.length === 1);
+        backend.emit({ type: 'exit', code: 0 });
+        backend.emit({ type: 'started', executionId: id });
+        assert.strictEqual((await client.snapshot()).manifest.status, 'exited');
+        backend.emit({ type: 'finished', executionId: id, state: 'success' });
+        dispatch.settle();
+        await until(() => finished(id));
+        assert.strictEqual((await record(id)).state, 'success');
+        assert.strictEqual(
+            (await client.request<{ status: string }>('heartbeat')).status,
+            'exited',
+        );
+    });
+    test('a cell that R exited while running is unknown, and its late completion keeps the session exited', async () => {
+        const dispatch = heldDispatch();
+        const id = await submit();
+        await until(() => backend.submissions.length === 1);
+        backend.emit({ type: 'started', executionId: id });
+        backend.emit({ type: 'exit', code: 0 });
+        backend.emit({ type: 'finished', executionId: id, state: 'success' });
+        dispatch.settle();
+        await until(() => finished(id));
+        assert.strictEqual((await record(id)).state, 'unknown');
+        assert.strictEqual(
+            (await client.request<{ status: string }>('heartbeat')).status,
+            'exited',
+        );
+    });
+    test('a Stop whose R exits as a cell is sent leaves the session exited, not stopping', async () => {
+        const dispatch = heldDispatch();
+        const id = await submit();
+        await until(() => backend.submissions.length === 1);
+        backend.stopResult = () => {
+            backend.emit({ type: 'exit', code: 0 });
+            return Promise.resolve();
+        };
+        await client.request('stop');
+        backend.emit({ type: 'started', executionId: id });
+        dispatch.settle();
+        await until(() => finished(id));
+        assert.strictEqual((await client.snapshot()).manifest.status, 'exited');
+        await client.request('stop');
+    });
+    test('a client that connects while the agent waits to close keeps it open', async () => {
+        const dispatch = heldDispatch();
+        await submit();
+        await until(() => backend.submissions.length === 1);
+        backend.emit({ type: 'exit', code: 0 });
+        await until(() => events.some((event) => event.type === 'exit'));
+        const next = new AgentClient(client.manifest);
+        client.close();
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        await next.connect();
+        try {
+            dispatch.settle(new DispatchNotSentError('arf could not be reached'));
+            await new Promise((resolve) => setTimeout(resolve, 100));
+            assert.ok(!(agent as unknown as { stopped: boolean }).stopped);
+            assert.strictEqual((await next.snapshot()).manifest.status, 'exited');
+        } finally {
+            next.close();
+        }
+        await until(() => (agent as unknown as { stopped: boolean }).stopped);
+    });
+    test('a client that reconnects before the close deadline leaves the cell to its dispatch', async () => {
+        const dispatch = heldDispatch();
+        const id = await submit();
+        await until(() => backend.submissions.length === 1);
+        backend.emit({ type: 'exit', code: 0 });
+        await until(() => events.some((event) => event.type === 'exit'));
+        const next = new AgentClient(client.manifest);
+        client.close();
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        await next.connect();
+        try {
+            // Past the deadline for a dispatch to record whether its cell was sent.
+            await new Promise((resolve) => setTimeout(resolve, 5200));
+            dispatch.settle(new DispatchNotSentError('arf could not be reached'));
+            await new Promise((resolve) => setTimeout(resolve, 100));
+            assert.strictEqual(
+                (await next.request<ExecutionRecord>('execution', { id })).state,
+                'cancelled',
+            );
+        } finally {
+            next.close();
+        }
+    });
     test('observer requests and stale generations cannot invoke the backend', async () => {
         const observer = new AgentClient(client.manifest);
         await observer.connect();
@@ -326,15 +966,32 @@ suite('Interactive backend configuration', () => {
         assert.strictEqual(backend.disposals, 1);
         stale({ type: 'finished', executionId: id, state: 'success' });
         const failing = new FakeBackend();
-        failing.startResult = () => Promise.reject(new Error('Partial start'));
-        const another = new SessionAgent(
-            { ...config, storage: path.join(root, 'failed') },
-            () => failing,
+        let fail: (() => void) | undefined;
+        failing.startResult = () =>
+            new Promise((_, reject) => {
+                fail = () => reject(new Error('Partial start'));
+            });
+        config = { ...config, storage: path.join(root, 'failed') };
+        agent = new SessionAgent(config, () => failing);
+        const startup = assert.rejects(agent.start(), /Partial start/);
+        await until(() => !!fail);
+        const initial = readSessionManifest(config.storage, config.id, config.generation);
+        assert.ok(initial && !initial.startupError);
+        client.close();
+        client = new AgentClient(initial);
+        await client.connect();
+        const disconnected = new Promise<void>((resolve) => client.once('disconnect', resolve));
+        fail!();
+        await disconnected;
+        assert.strictEqual(
+            readSessionManifest(config.storage, config.id, config.generation)?.startupError,
+            'Partial start',
         );
-        await assert.rejects(another.start(), /Partial start/);
+        assert.strictEqual(readSessionManifest(config.storage, config.id, 'other'), undefined);
+        await startup;
         assert.strictEqual(failing.disposals, 1);
     });
-    test('disposing an arf adapter cancels its pending HTTP request without another evaluation', async () => {
+    test('disposing an arf adapter cancels its pending evaluation without another one', async () => {
         let dispatched!: () => void;
         const received = new Promise<void>((resolve) => {
             dispatched = resolve;
@@ -354,11 +1011,67 @@ suite('Interactive backend configuration', () => {
                         return;
                     }
                 }
-                response.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: {} }));
+                response.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { status: 'ok' } }));
             });
         });
-        const endpoint = path.join(root, 'arf.sock');
-        await new Promise<void>((resolve) => server.listen(endpoint, resolve));
+        // arf serves attach (newline-delimited JSON) and HTTP on one endpoint.
+        const listener = net.createServer((socket) => {
+            socket.once('data', (chunk: Buffer) => {
+                if (chunk[0] === '{'.charCodeAt(0)) {
+                    const attach = JSON.parse(chunk.toString().split('\n')[0]) as { id: number };
+                    // An adopted session evaluates on its attach connection,
+                    // which receives the dispatch and does not answer it.
+                    socket.on('data', (data: Buffer) => {
+                        for (const line of data.toString().split('\n').filter(Boolean)) {
+                            const message = JSON.parse(line) as {
+                                id: number;
+                                method: string;
+                                params: { code?: string };
+                            };
+                            if (message.method !== 'evaluate') {
+                                continue;
+                            }
+                            evaluations++;
+                            if (message.params.code === 'bootstrap') {
+                                socket.write(
+                                    JSON.stringify({
+                                        jsonrpc: '2.0',
+                                        id: message.id,
+                                        result: { status: 'ok' },
+                                    }) + '\n',
+                                );
+                            } else {
+                                dispatched();
+                            }
+                        }
+                    });
+                    socket.write(
+                        JSON.stringify({
+                            jsonrpc: '2.0',
+                            id: attach.id,
+                            result: {
+                                connection_id: 1,
+                                api_version: 1,
+                                capabilities: ['events', 'call_execution_timeout'],
+                                session_id: 'fake',
+                                session: {
+                                    arf_version: '0.7.2-rc.1',
+                                    capabilities: ['call_execution_timeout'],
+                                },
+                            },
+                        }) + '\n',
+                    );
+                } else {
+                    socket.pause();
+                    socket.unshift(chunk);
+                    server.emit('connection', socket);
+                    socket.resume();
+                }
+            });
+            socket.on('error', () => undefined);
+        });
+        const endpoint = localEndpoint(root, 'arf.sock');
+        await new Promise<void>((resolve) => listener.listen(endpoint, resolve));
         const adapter = new Arf(
             'unused',
             root,
@@ -369,17 +1082,1061 @@ suite('Interactive backend configuration', () => {
             () => undefined,
         );
         try {
-            await adapter.start('bootstrap', {});
+            await adapter.start({});
+            await adapter.bootstrap('bootstrap');
             const pending = adapter.dispatch({ id: randomUUID(), code: 'side_effect()' });
             const rejected = assert.rejects(pending, /aborted/i);
             await received;
-            adapter.dispose();
+            await adapter.dispose();
             await rejected;
             assert.strictEqual(evaluations, 2);
         } finally {
-            adapter.dispose();
+            await adapter.dispose();
             server.closeAllConnections();
-            await new Promise<void>((resolve) => server.close(() => resolve()));
+            await new Promise<void>((resolve) => listener.close(() => resolve()));
         }
+    });
+});
+
+(process.platform === 'win32' ? suite.skip : suite)('Interactive inspection routing', function () {
+    this.timeout(10000);
+    let root: string;
+    let endpoints = 0;
+    setup(() => {
+        root = fs.mkdtempSync(path.join(os.tmpdir(), 'r-inspection-routing-'));
+    });
+    teardown(() => fs.rmSync(root, { recursive: true, force: true }));
+
+    /**
+     * An arf that serves attach and handler calls on the attach connection and
+     * evaluate over HTTP, as the real one does on one endpoint.
+     */
+    async function fakeAttachedArf(
+        handlerApi: Record<string, unknown>,
+        sessionMetadata?: () => unknown,
+        answer?: (method: string) => Record<string, unknown> | undefined,
+        /** The PID that attach reports, as the arf process serving the socket. */
+        pid: () => number | undefined = () => process.pid,
+    ): Promise<{
+        endpoint: string;
+        calls: Record<string, unknown>[];
+        /** Methods requested over HTTP and, prefixed with `attach:`, over attach connections. */
+        methods: string[];
+        /**
+         * Serve another arf from now on, as a socket path reused by a new
+         * session would. Open connections close unless `keepConnections`.
+         */
+        replace(sessionId: string, keepConnections?: boolean): void;
+        /** How many connections have been opened. */
+        connections(): number;
+        /**
+         * Restart IPC at a new socket path, as `:ipc stop` and `:ipc start`
+         * do, keeping the session ID; returns the new path.
+         */
+        move(): Promise<string>;
+        close(): Promise<void>;
+    }> {
+        const calls: Record<string, unknown>[] = [];
+        const methods: string[] = [];
+        let sessionId = 'fake';
+        const http = createServer((request, response) => {
+            let body = '';
+            request.on('data', (chunk: Buffer) => {
+                body += chunk.toString();
+            });
+            request.on('end', () => {
+                const { id, method } = JSON.parse(body) as { id: number; method: string };
+                methods.push(method);
+                const result = method === 'session' ? sessionMetadata?.() : { status: 'ok' };
+                response.end(
+                    JSON.stringify({ jsonrpc: '2.0', id, ...(answer?.(method) ?? { result }) }),
+                );
+            });
+        });
+        const sockets = new Set<net.Socket>();
+        let accepted = 0;
+        const listener = net.createServer((socket) => {
+            accepted++;
+            sockets.add(socket);
+            socket.on('error', () => undefined);
+            socket.once('data', (chunk: Buffer) => {
+                if (chunk[0] !== '{'.charCodeAt(0)) {
+                    socket.pause();
+                    socket.unshift(chunk);
+                    http.emit('connection', socket);
+                    socket.resume();
+                    return;
+                }
+                const reply = (message: Record<string, unknown>): void => {
+                    if (message.method === 'attach') {
+                        socket.write(
+                            JSON.stringify({
+                                jsonrpc: '2.0',
+                                id: message.id,
+                                result: {
+                                    connection_id: 1,
+                                    api_version: 1,
+                                    capabilities: ['events', 'call_execution_timeout'],
+                                    session_id: sessionId,
+                                    session: {
+                                        arf_version: '0.7.2',
+                                        capabilities: ['call_execution_timeout'],
+                                        handler_api: handlerApi,
+                                        pid: pid(),
+                                    },
+                                },
+                            }) + '\n',
+                        );
+                    } else if (message.method === 'call') {
+                        calls.push(message.params as Record<string, unknown>);
+                        socket.write(
+                            JSON.stringify({
+                                jsonrpc: '2.0',
+                                id: message.id,
+                                result: {
+                                    value: JSON.stringify({ version: 1, result: { str: 'fake' } }),
+                                    stdout: '',
+                                    stderr: '',
+                                    execution_id: 1,
+                                },
+                            }) + '\n',
+                        );
+                    } else {
+                        const method = String(message.method);
+                        methods.push(`attach:${method}`);
+                        const result =
+                            method === 'session' ? sessionMetadata?.() : { status: 'ok' };
+                        socket.write(
+                            JSON.stringify({
+                                jsonrpc: '2.0',
+                                id: message.id,
+                                ...(answer?.(method) ?? { result }),
+                            }) + '\n',
+                        );
+                    }
+                };
+                let buffer = '';
+                const read = (data: Buffer): void => {
+                    buffer += data.toString();
+                    let newline: number;
+                    while ((newline = buffer.indexOf('\n')) >= 0) {
+                        reply(JSON.parse(buffer.slice(0, newline)) as Record<string, unknown>);
+                        buffer = buffer.slice(newline + 1);
+                    }
+                };
+                read(chunk);
+                socket.on('data', read);
+            });
+        });
+        // macOS limits Unix socket paths to 104 bytes, and its temporary
+        // directory is already long.
+        const endpoint = path.join(root, `arf-${++endpoints}.sock`);
+        await new Promise<void>((resolve) => listener.listen(endpoint, resolve));
+        return {
+            endpoint,
+            calls,
+            methods,
+            replace: (id, keepConnections = false) => {
+                sessionId = id;
+                if (!keepConnections) {
+                    sockets.forEach((socket) => socket.destroy());
+                }
+            },
+            connections: () => accepted,
+            move: async () => {
+                sockets.forEach((socket) => socket.destroy());
+                await new Promise<void>((resolve) => listener.close(() => resolve()));
+                const moved = path.join(root, `arf-${++endpoints}.sock`);
+                await new Promise<void>((resolve) => listener.listen(moved, resolve));
+                return moved;
+            },
+            close: async () => {
+                sockets.forEach((socket) => socket.destroy());
+                http.closeAllConnections();
+                await new Promise<void>((resolve) => listener.close(() => resolve()));
+            },
+        };
+    }
+
+    async function adopt(
+        handlerApi: Record<string, unknown>,
+        sessionMetadata?: () => unknown,
+        answer?: (method: string) => Record<string, unknown> | undefined,
+    ): Promise<{
+        adapter: Arf;
+        arf: Awaited<ReturnType<typeof fakeAttachedArf>>;
+        calls: Record<string, unknown>[];
+        methods: string[];
+        close(): Promise<void>;
+    }> {
+        const arf = await fakeAttachedArf(handlerApi, sessionMetadata, answer);
+        const adapter = new Arf(
+            'unused',
+            root,
+            arf.endpoint,
+            true,
+            () => undefined,
+            'token',
+            () => undefined,
+        );
+        await adapter.start({});
+        await adapter.bootstrap('bootstrap');
+        return {
+            adapter,
+            arf,
+            calls: arf.calls,
+            methods: arf.methods,
+            close: async () => {
+                await adapter.dispose();
+                await arf.close();
+            },
+        };
+    }
+
+    test('reads the active R environment after an adopted arf becomes available', async () => {
+        let requests = 0;
+        const session = await adopt({}, () =>
+            ++requests === 1
+                ? { r: null, r_unavailable_reason: 'R is busy evaluating another expression' }
+                : { r_home: '/target', r: { lib_paths: ['/project', '/personal'] } },
+        );
+        try {
+            assert.deepStrictEqual(await session.adapter.rEnvironment(), {
+                rHome: '/target',
+                libraryPaths: ['/project', '/personal'],
+            });
+            assert.strictEqual(requests, 2);
+        } finally {
+            await session.close();
+        }
+    });
+
+    test('rejects malformed R library metadata without retrying', async () => {
+        let requests = 0;
+        const session = await adopt({}, () => ({
+            r: { lib_paths: ++requests === 1 ? [42] : ['/unexpected'] },
+        }));
+        try {
+            await assert.rejects(session.adapter.rEnvironment(), /library paths/i);
+            assert.strictEqual(requests, 1);
+        } finally {
+            await session.close();
+        }
+    });
+
+    test('an adopted arf with every selector locked runs inspection as a handler call', async () => {
+        const session = await adopt({ state: 'locked', handlers: [...INSPECTION_SELECTORS] });
+        try {
+            assert.ok(session.adapter.callsInspection());
+            assert.deepStrictEqual(
+                await session.adapter.inspect({
+                    method: 'hover',
+                    params: { expr: 'x' },
+                    timeout: 2000,
+                }),
+                { str: 'fake' },
+            );
+            assert.strictEqual(session.calls.length, 1);
+            const { queue_timeout_ms: queue, ...sent } = session.calls[0];
+            assert.deepStrictEqual(sent, {
+                handler: 'vscode-r.inspect.json/hover',
+                args: '{"expr":"x"}',
+                execution_timeout_ms: 2000,
+            });
+            // What is left of the wait to start, measured from the request, so
+            // it can be less than the timeout by the time the call is sent.
+            assert.ok(
+                Number.isInteger(queue) && Number(queue) > 0 && Number(queue) <= 2000,
+                String(queue),
+            );
+        } finally {
+            await session.close();
+        }
+    });
+
+    test('an adopted arf without the locked selectors keeps the socket and says so', async () => {
+        for (const handlerApi of [
+            { state: 'unexposed', handlers: [] },
+            { state: 'locked', handlers: INSPECTION_SELECTORS.slice(1) },
+            { state: 'revoked', handlers: [...INSPECTION_SELECTORS] },
+        ]) {
+            const session = await adopt(handlerApi);
+            try {
+                assert.ok(!session.adapter.callsInspection(), JSON.stringify(handlerApi));
+            } finally {
+                await session.close();
+            }
+        }
+    });
+
+    test('a managed arf that does not publish every selector fails to start', async () => {
+        let adapter: Arf | undefined;
+        const arf = await fakeAttachedArf(
+            { state: 'locked', handlers: INSPECTION_SELECTORS.slice(1) },
+            undefined,
+            undefined,
+            () => adapter && childPid(adapter),
+        );
+        // Stands in for `arf headless --json`: it reports the fake's endpoint.
+        const command = path.join(root, 'arf');
+        fs.writeFileSync(
+            command,
+            `#!/bin/sh\necho '{"pid":'$$',"socket_path":${JSON.stringify(arf.endpoint)}}'\nexec sleep 30\n`,
+            { mode: 0o755 },
+        );
+        adapter = managedArf(command);
+        try {
+            await assert.rejects(
+                adapter.start({}),
+                /did not publish the R Interactive inspection handlers/,
+            );
+        } finally {
+            await adapter.dispose();
+            await arf.close();
+        }
+    });
+
+    /** Stands in for `arf headless --json`, reporting `endpoint` after `delay` seconds. */
+    function managedArfScript(trap: string, endpoint: string, delay = 0): string {
+        const command = path.join(root, 'arf');
+        fs.writeFileSync(
+            command,
+            `#!/bin/sh\n${trap}\nsleep ${delay}\necho '{"pid":'$$',"socket_path":${JSON.stringify(endpoint)}}'\nwhile :; do sleep 0.1; done\n`,
+            { mode: 0o755 },
+        );
+        return command;
+    }
+    const managedArf = (command: string): Arf =>
+        new Arf(
+            command,
+            root,
+            undefined,
+            false,
+            () => undefined,
+            'token',
+            () => undefined,
+        );
+    const childPid = (adapter: Arf): number | undefined =>
+        (adapter.process as unknown as { pid?: number }).pid;
+
+    for (const [name, exits] of [
+        ['ends on SIGTERM', true],
+        ['is killed after the grace period when it ignores SIGTERM', false],
+    ] as const) {
+        test(`disposing a managed arf whose IPC cannot be reached ${name}`, async function () {
+            if (process.platform === 'win32') {
+                this.skip();
+            }
+            const marker = path.join(root, 'terminated');
+            const command = managedArfScript(
+                `trap 'echo > ${JSON.stringify(marker)}${exits ? '; exit 0' : ''}' TERM`,
+                path.join(root, 'gone.sock'),
+            );
+            const adapter = managedArf(command);
+            try {
+                await assert.rejects(adapter.start({}));
+                const pid = childPid(adapter);
+                assert.ok(pid);
+                const started = Date.now();
+                await adapter.dispose();
+                const elapsed = Date.now() - started;
+                assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+                assert.ok(fs.existsSync(marker), 'SIGTERM was not sent');
+                if (exits) {
+                    assert.ok(elapsed < 2000, `took ${elapsed} ms`);
+                } else {
+                    assert.ok(elapsed >= 2500, `killed after only ${elapsed} ms`);
+                }
+            } finally {
+                await adapter.dispose();
+            }
+        });
+    }
+    test('disposing a managed arf that is still starting asks its IPC once it is ready', async function () {
+        if (process.platform === 'win32') {
+            this.skip();
+        }
+        const endpoint = path.join(root, 'late.sock');
+        let connections = 0;
+        const server = net.createServer((socket) => {
+            connections++;
+            socket.destroy();
+        });
+        await new Promise<void>((resolve) => server.listen(endpoint, resolve));
+        const adapter = managedArf(managedArfScript(`trap 'exit 0' TERM`, endpoint, 0.3));
+        try {
+            const starting = adapter.start({});
+            void starting.catch(() => undefined);
+            assert.ok(childPid(adapter));
+            await adapter.dispose();
+            await assert.rejects(starting);
+            assert.ok(connections > 0, 'the endpoint reported during dispose was not tried');
+        } finally {
+            await adapter.dispose();
+            await new Promise((resolve) => server.close(resolve));
+        }
+    });
+
+    test('a managed arf is not attached through a socket that another arf serves', async function () {
+        if (process.platform === 'win32') {
+            this.skip();
+        }
+        // The fake reports the test's PID, not that of the started process.
+        const arf = await fakeAttachedArf({ state: 'locked', handlers: [...INSPECTION_SELECTORS] });
+        const adapter = managedArf(managedArfScript(`trap 'exit 0' TERM`, arf.endpoint));
+        try {
+            await assert.rejects(adapter.start({}), /belongs to a different session/);
+            await adapter.dispose();
+            assert.strictEqual((adapter as unknown as { sessionId?: string }).sessionId, undefined);
+            assert.ok(!arf.methods.includes('attach:shutdown'), arf.methods.join(', '));
+        } finally {
+            await adapter.dispose();
+            await arf.close();
+        }
+    });
+    /**
+     * A configured executable that runs the arf stand-in `inner` as its child
+     * and waits for it; the stand-in records its PID in `inner.pid`.
+     */
+    function launcherScript(inner: string): { command: string; pidFile: string } {
+        const command = path.join(root, 'launcher');
+        const pidFile = path.join(root, 'inner.pid');
+        fs.writeFileSync(command, `#!/bin/sh\n${JSON.stringify(inner)} &\nwait\n`, {
+            mode: 0o755,
+        });
+        return { command, pidFile };
+    }
+    const innerPid = (pidFile: string): number | undefined =>
+        fs.existsSync(pidFile) ? Number(fs.readFileSync(pidFile, 'utf8')) : undefined;
+    function killStandIn(pidFile: string): void {
+        const pid = innerPid(pidFile);
+        try {
+            if (pid) {
+                process.kill(pid, 'SIGKILL');
+            }
+        } catch {
+            // It has already exited.
+        }
+    }
+    test('an executable that starts arf as another process is refused, and its disposal is unconfirmed', async function () {
+        if (process.platform === 'win32') {
+            this.skip();
+        }
+        const inner = path.join(root, 'inner');
+        const { command, pidFile } = launcherScript(inner);
+        fs.writeFileSync(
+            inner,
+            `#!/bin/sh\necho $$ > ${JSON.stringify(pidFile)}\necho '{"pid":'$$',"socket_path":${JSON.stringify(path.join(root, 'gone.sock'))}}'\nwhile :; do sleep 0.1; done\n`,
+            { mode: 0o755 },
+        );
+        const adapter = managedArf(command);
+        try {
+            await assert.rejects(adapter.start({}), /replaces itself with arf using exec/);
+            // Its exit cannot be confirmed, so the backend keeps its runtime files.
+            await assert.rejects(adapter.dispose(), /may still be running/);
+        } finally {
+            killStandIn(pidFile);
+        }
+    });
+    test('a managed backend keeps its runtime files while the exit of R is unconfirmed', async () => {
+        const backend = sessBackend('managed');
+        const internals = backend as unknown as {
+            runtime: string;
+            frontend: { dispose(): Promise<void> };
+        };
+        const marker = path.join(internals.runtime, 'in-use');
+        fs.writeFileSync(marker, '');
+        internals.frontend.dispose = () =>
+            Promise.reject(new Error('Managed arf has not exited after forced termination'));
+        try {
+            await assert.rejects(backend.dispose(), /has not exited/);
+            assert.ok(fs.existsSync(marker), 'the runtime files were removed');
+        } finally {
+            fs.rmSync(internals.runtime, { recursive: true, force: true });
+        }
+    });
+
+    function sessBackend(ownership: 'managed' | 'adopted'): SessBackend {
+        return new SessBackend(
+            {
+                id: 'id',
+                generation: 'generation',
+                label: 'Routing',
+                directory: root,
+                storage: root,
+                provider: ownership === 'managed' ? 'arf' : 'arf-existing',
+                supervision: 'test',
+                historyLimit: 50,
+                maxOutputBytes: 1024,
+                maxJournalBytes: 1024,
+            },
+            {
+                frontend: 'arf',
+                ownership,
+                rPath: 'R',
+                library: path.join(root, 'library'),
+                resources: path.join(root, 'resources'),
+                plotBackend: 'standard',
+            },
+        );
+    }
+
+    test('inspection goes to arf handler calls when available and to the socket otherwise', async () => {
+        const requests: unknown[] = [];
+        for (const [ownership, calls] of [
+            ['managed', true],
+            ['adopted', true],
+            ['adopted', false],
+        ] as const) {
+            const backend = sessBackend(ownership);
+            try {
+                (backend as unknown as { frontend: unknown }).frontend = {
+                    callsInspection: () => calls,
+                    inspect: (request: unknown) => {
+                        requests.push(request);
+                        return Promise.resolve('call');
+                    },
+                    dispose: () => undefined,
+                };
+                if (calls) {
+                    assert.strictEqual(
+                        await backend.inspect({ method: 'workspace', params: {} }),
+                        'call',
+                    );
+                } else {
+                    // The socket bridge is not connected here, so it rejects.
+                    await assert.rejects(
+                        backend.inspect({ method: 'workspace', params: {} }),
+                        /R session is disconnected/,
+                    );
+                }
+            } finally {
+                await backend.dispose();
+            }
+        }
+        assert.strictEqual(requests.length, 2);
+    });
+
+    /** Stands in for the adopted R process, which Stop must never terminate. */
+    async function standIn(): Promise<{ pid: number; alive(): boolean; end(): void }> {
+        const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], {
+            stdio: 'ignore',
+        });
+        await new Promise<void>((resolve, reject) => {
+            child.once('spawn', resolve);
+            child.once('error', reject);
+        });
+        return {
+            pid: child.pid!,
+            alive: () => child.exitCode === null && child.signalCode === null,
+            end: () => child.kill('SIGKILL'),
+        };
+    }
+    test('an adopted arf that rejects shutdown refuses Stop and keeps running', async () => {
+        const runtime = await standIn();
+        let session: Awaited<ReturnType<typeof adopt>> | undefined;
+        try {
+            session = await adopt({}, undefined, (method) =>
+                method === 'shutdown'
+                    ? { error: { code: ARF_METHOD_NOT_FOUND, message: 'Method not found' } }
+                    : undefined,
+            );
+            session.adapter.process.setPid(runtime.pid);
+            await assert.rejects(
+                session.adapter.stop(),
+                (error: unknown) =>
+                    error instanceof StopRefusedError &&
+                    /terminal that started arf/.test(error.message),
+            );
+            await assert.rejects(session.adapter.stop(true), StopRefusedError);
+            assert.strictEqual(
+                session.methods.filter((method) => method === 'attach:shutdown').length,
+                1,
+            );
+            assert.ok(runtime.alive());
+            // The same connection still evaluates after the refusal.
+            await session.adapter.dispatch({ id: randomUUID(), code: 'still_running()' });
+            assert.ok(runtime.alive());
+        } finally {
+            runtime.end();
+            await session?.close();
+        }
+    });
+    test('Stop does not shut down another arf that now serves the adopted socket path', async () => {
+        const runtime = await standIn();
+        let session: Awaited<ReturnType<typeof adopt>> | undefined;
+        try {
+            session = await adopt({});
+            session.adapter.process.setPid(runtime.pid);
+            session.arf.replace('another arf');
+            await assert.rejects(
+                session.adapter.stop(),
+                (error: unknown) =>
+                    error instanceof StopRefusedError && /different session/.test(error.message),
+            );
+            assert.ok(!session.methods.includes('attach:shutdown'));
+            assert.ok(runtime.alive());
+            // Code queued behind the refused Stop is not sent to the other arf,
+            // so the agent keeps it queued.
+            const evaluations = session.methods.filter((method) => method === 'evaluate').length;
+            await assert.rejects(
+                session.adapter.dispatch({ id: randomUUID(), code: 'queued()' }),
+                (error: unknown) =>
+                    error instanceof DispatchNotSentError &&
+                    /different session/.test(error.message),
+            );
+            assert.strictEqual(
+                session.methods.filter((method) => method === 'evaluate').length,
+                evaluations,
+            );
+        } finally {
+            runtime.end();
+            await session?.close();
+        }
+    });
+    test('code is sent after a Stop refused for another session only once arf is verified again', async () => {
+        const runtime = await standIn();
+        let session: Awaited<ReturnType<typeof adopt>> | undefined;
+        try {
+            session = await adopt({});
+            session.adapter.process.setPid(runtime.pid);
+            const evaluations = (): number =>
+                session!.methods.filter((method) => method.endsWith('evaluate')).length;
+            // The attach connection to the adopted arf stays open.
+            session.arf.replace('another arf', true);
+            await assert.rejects(session.adapter.stop(), StopRefusedError);
+            const before = evaluations();
+            await assert.rejects(
+                session.adapter.dispatch({ id: randomUUID(), code: 'queued()' }),
+                (error: unknown) =>
+                    error instanceof DispatchNotSentError &&
+                    /different session/.test(error.message),
+            );
+            assert.strictEqual(evaluations(), before);
+            session.arf.replace('fake', true);
+            await session.adapter.dispatch({ id: randomUUID(), code: 'queued()' });
+            assert.strictEqual(evaluations(), before + 1);
+            assert.strictEqual(session.methods.at(-1), 'attach:evaluate');
+        } finally {
+            runtime.end();
+            await session?.close();
+        }
+    });
+    test('code cancelled while arf is being reached again is not sent', async () => {
+        const session = await adopt({});
+        try {
+            const evaluations = (): number =>
+                session.methods.filter((method) => method.endsWith('evaluate')).length;
+            // The connection closes, and the next dispatch attaches again.
+            session.arf.replace('fake');
+            const attach = (): { closed?: Error } | undefined =>
+                (session.adapter as unknown as { attach?: { closed?: Error } }).attach;
+            for (let i = 0; !attach()?.closed; i++) {
+                assert.ok(i < 200, 'the attach connection did not close');
+                await new Promise((resolve) => setTimeout(resolve, 5));
+            }
+            const before = evaluations();
+            const cancel = new AbortController();
+            const dispatch = session.adapter.dispatch(
+                { id: randomUUID(), code: 'cancelled()' },
+                cancel.signal,
+            );
+            // Cancelled while the attach handshake is in progress, which succeeds.
+            cancel.abort();
+            await assert.rejects(dispatch, DispatchNotSentError);
+            assert.ok(!attach()?.closed);
+            assert.strictEqual(evaluations(), before);
+        } finally {
+            await session.close();
+        }
+    });
+    test('an adopted execution is interrupted on the connection that started it', async () => {
+        const session = await adopt({}, undefined, (method) =>
+            method === 'evaluate' ? { result: { status: 'ok', execution_id: 7 } } : undefined,
+        );
+        try {
+            // Another arf now serves the socket path, but the attach
+            // connection still reaches the adopted one.
+            session.arf.replace('another arf', true);
+            await session.adapter.dispatch({ id: randomUUID(), code: 'running()' });
+            await session.adapter.interrupt();
+            assert.strictEqual(session.methods.at(-1), 'attach:interrupt');
+            assert.ok(!session.methods.includes('interrupt'));
+        } finally {
+            await session.close();
+        }
+    });
+    test('queued code reaches an adopted session at the socket path it lists after its IPC restarts', async () => {
+        const arf = await fakeAttachedArf({});
+        // The arf CLI: Node runs `ipc` from the directory where the session
+        // was listed, which need not be R's working directory, nor exist.
+        const adapter = new Arf(
+            process.execPath,
+            path.join(root, 'removed R working directory'),
+            arf.endpoint,
+            true,
+            () => undefined,
+            'token',
+            () => undefined,
+            { sessionId: 'fake', pid: process.pid },
+            root,
+        );
+        try {
+            await adapter.start({});
+            await adapter.bootstrap('bootstrap');
+            const moved = await arf.move();
+            // As after `:ipc stop`, the adapter has seen its connection close.
+            const attach = (): { closed?: Error } | undefined =>
+                (adapter as unknown as { attach?: { closed?: Error } }).attach;
+            for (let i = 0; !attach()?.closed; i++) {
+                assert.ok(i < 200, 'the attach connection did not close');
+                await new Promise((resolve) => setTimeout(resolve, 5));
+            }
+            fs.writeFileSync(
+                path.join(root, 'ipc'),
+                `console.log(JSON.stringify({ sessions: [{ pid: ${process.pid}, socket_path: ${JSON.stringify(moved)} }] }));`,
+            );
+            await adapter.dispatch({ id: randomUUID(), code: 'after_restart()' });
+            assert.strictEqual(arf.methods.at(-1), 'attach:evaluate');
+        } finally {
+            await adapter.dispose();
+            await arf.close();
+        }
+    });
+    for (const [name, recorded, own] of [
+        [
+            'a custom registry the agent does not have',
+            { ARF_IPC_SESSIONS_DIR: 'listed-registry' },
+            {},
+        ],
+        [
+            'the default registry while the agent has a custom one',
+            {},
+            { ARF_IPC_SESSIONS_DIR: 'stale-registry' },
+        ],
+        [
+            'a default registry in another cache directory than the agent has',
+            { XDG_CACHE_HOME: 'listed-cache' },
+            { XDG_CACHE_HOME: 'agent-cache' },
+        ],
+    ] as const) {
+        test(`queued code is found again after an IPC restart in ${name}`, async () => {
+            const arf = await fakeAttachedArf({});
+            const names = ['ARF_IPC_SESSIONS_DIR', 'XDG_CACHE_HOME'] as const;
+            const previous = names.map((variable) => process.env[variable]);
+            // As in an agent that tmux started with its server's environment.
+            const ownValues: Partial<Record<(typeof names)[number], string>> = own;
+            for (const variable of names) {
+                const value = ownValues[variable];
+                if (value === undefined) {
+                    delete process.env[variable];
+                } else {
+                    process.env[variable] = path.join(root, value);
+                }
+            }
+            const registry = Object.fromEntries(
+                Object.entries(recorded).map(([variable, value]) => [
+                    variable,
+                    path.join(root, value),
+                ]),
+            );
+            const adapter = new Arf(
+                process.execPath,
+                root,
+                arf.endpoint,
+                true,
+                () => undefined,
+                'token',
+                () => undefined,
+                { sessionId: 'fake', pid: process.pid },
+                root,
+                registry,
+            );
+            try {
+                await adapter.start({});
+                await adapter.bootstrap('bootstrap');
+                const moved = await arf.move();
+                const attach = (): { closed?: Error } | undefined =>
+                    (adapter as unknown as { attach?: { closed?: Error } }).attach;
+                for (let i = 0; !attach()?.closed; i++) {
+                    assert.ok(i < 200, 'the attach connection did not close');
+                    await new Promise((resolve) => setTimeout(resolve, 5));
+                }
+                // The CLI lists the session only from the registry that listed it.
+                fs.writeFileSync(
+                    path.join(root, 'ipc'),
+                    `const registry = ${JSON.stringify(registry)};
+const listed = ${JSON.stringify(names)}.every((name) => process.env[name] === registry[name]);
+console.log(JSON.stringify({ sessions: listed ? [{ pid: ${process.pid}, socket_path: ${JSON.stringify(moved)} }] : [] }));`,
+                );
+                await adapter.dispatch({ id: randomUUID(), code: 'after_restart()' });
+                assert.strictEqual(arf.methods.at(-1), 'attach:evaluate');
+            } finally {
+                names.forEach((variable, i) => {
+                    const value = previous[i];
+                    if (value === undefined) {
+                        delete process.env[variable];
+                    } else {
+                        process.env[variable] = value;
+                    }
+                });
+                await adapter.dispose();
+                await arf.close();
+            }
+        });
+    }
+    test('Stop reaches an adopted session at the socket path it lists after its IPC restarts', async () => {
+        const runtime = await standIn();
+        const arf = await fakeAttachedArf({}, undefined, (method) =>
+            method === 'shutdown'
+                ? { error: { code: ARF_METHOD_NOT_FOUND, message: 'Method not found' } }
+                : undefined,
+        );
+        // The arf CLI: Node runs `ipc` from the directory where the session was listed.
+        const adapter = new Arf(
+            process.execPath,
+            root,
+            arf.endpoint,
+            true,
+            () => undefined,
+            'token',
+            () => undefined,
+            { sessionId: 'fake', pid: process.pid },
+        );
+        try {
+            await adapter.start({});
+            await adapter.bootstrap('bootstrap');
+            adapter.process.setPid(runtime.pid);
+            const moved = await arf.move();
+            const attach = (): { closed?: Error } | undefined =>
+                (adapter as unknown as { attach?: { closed?: Error } }).attach;
+            for (let i = 0; !attach()?.closed; i++) {
+                assert.ok(i < 200, 'the attach connection did not close');
+                await new Promise((resolve) => setTimeout(resolve, 5));
+            }
+            fs.writeFileSync(
+                path.join(root, 'ipc'),
+                `console.log(JSON.stringify({ sessions: [{ pid: ${process.pid}, socket_path: ${JSON.stringify(moved)} }] }));`,
+            );
+            // The terminal arf at the new path declines shutdown, so it was asked.
+            await assert.rejects(adapter.stop(), /terminal that started arf/);
+            assert.ok(arf.methods.includes('attach:shutdown'));
+            // Stop used its own connection; dispatch still owns reattaching.
+            assert.ok(attach()?.closed);
+            assert.ok(runtime.alive());
+        } finally {
+            runtime.end();
+            await adapter.dispose();
+            await arf.close();
+        }
+    });
+    test('Stop that can neither reach nor find a moved session is refused within its client timeout', async function () {
+        this.timeout(30000);
+        const runtime = await standIn();
+        const arf = await fakeAttachedArf({});
+        const adapter = new Arf(
+            process.execPath,
+            root,
+            arf.endpoint,
+            true,
+            () => undefined,
+            'token',
+            () => undefined,
+            { sessionId: 'fake', pid: process.pid },
+        );
+        // The old path accepts connections but never answers.
+        const held = new Set<net.Socket>();
+        const silent = net.createServer((socket) => held.add(socket));
+        try {
+            await adapter.start({});
+            await adapter.bootstrap('bootstrap');
+            adapter.process.setPid(runtime.pid);
+            await arf.move();
+            const attach = (): { closed?: Error } | undefined =>
+                (adapter as unknown as { attach?: { closed?: Error } }).attach;
+            for (let i = 0; !attach()?.closed; i++) {
+                assert.ok(i < 200, 'the attach connection did not close');
+                await new Promise((resolve) => setTimeout(resolve, 5));
+            }
+            await new Promise<void>((resolve) => silent.listen(arf.endpoint, resolve));
+            // Listing does not finish either.
+            fs.writeFileSync(path.join(root, 'ipc'), 'setTimeout(() => {}, 60000);');
+            const started = Date.now();
+            await assert.rejects(adapter.stop(), StopRefusedError);
+            const elapsed = Date.now() - started;
+            assert.ok(elapsed < STOP_REQUEST_TIMEOUT_MS - 10000, `took ${elapsed} ms`);
+        } finally {
+            runtime.end();
+            await adapter.dispose();
+            held.forEach((socket) => socket.destroy());
+            await new Promise<void>((resolve) => silent.close(() => resolve()));
+            await arf.close();
+        }
+    });
+    test('an adopted session evaluates on the verified attach connection, not on its socket path', async () => {
+        const session = await adopt({});
+        try {
+            const connections = session.arf.connections();
+            const http = session.methods.filter((method) => method === 'evaluate').length;
+            // Another arf now serves the socket path, but the attach
+            // connection still reaches the adopted one.
+            session.arf.replace('another arf', true);
+            await session.adapter.dispatch({ id: randomUUID(), code: 'adopted()' });
+            assert.strictEqual(session.methods.at(-1), 'attach:evaluate');
+            assert.strictEqual(
+                session.methods.filter((method) => method === 'evaluate').length,
+                http,
+            );
+            assert.strictEqual(session.arf.connections(), connections);
+        } finally {
+            await session.close();
+        }
+    });
+    test('Stop that cannot reach arf is refused, as nothing was sent', async () => {
+        const runtime = await standIn();
+        let session: Awaited<ReturnType<typeof adopt>> | undefined;
+        try {
+            session = await adopt({});
+            session.adapter.process.setPid(runtime.pid);
+            // As after `:ipc stop`: R keeps running without an IPC server.
+            await session.arf.close();
+            await assert.rejects(session.adapter.stop(), StopRefusedError);
+            assert.ok(runtime.alive());
+        } finally {
+            runtime.end();
+            await session?.close();
+        }
+    });
+    test('an adopted arf that answers shutdown with another error refuses Stop', async () => {
+        const runtime = await standIn();
+        let session: Awaited<ReturnType<typeof adopt>> | undefined;
+        try {
+            session = await adopt({}, undefined, (method) =>
+                method === 'shutdown'
+                    ? { error: { code: -32000, message: 'shutdown is not allowed' } }
+                    : undefined,
+            );
+            session.adapter.process.setPid(runtime.pid);
+            await assert.rejects(session.adapter.stop(), /did not accept.*not allowed/);
+            assert.ok(runtime.alive());
+        } finally {
+            runtime.end();
+            await session?.close();
+        }
+    });
+    test('an adopted arf that accepts shutdown but stays alive is not killed, and its later exit is reported', async function () {
+        this.timeout(15000);
+        const runtime = await standIn();
+        const exits: BackendEvent[] = [];
+        const arf = await fakeAttachedArf({}).catch((error: unknown) => {
+            runtime.end();
+            throw error;
+        });
+        const adapter = new Arf(
+            'unused',
+            root,
+            arf.endpoint,
+            true,
+            (event) => {
+                if (event.type === 'exit') {
+                    exits.push(event);
+                }
+            },
+            'token',
+            () => undefined,
+        );
+        try {
+            await adapter.start({});
+            await adapter.bootstrap('bootstrap');
+            adapter.process.setPid(runtime.pid);
+            await assert.rejects(
+                adapter.stop(),
+                /accepted the shutdown request but has not exited/,
+            );
+            assert.ok(runtime.alive());
+            assert.strictEqual(exits.length, 0);
+            runtime.end();
+            const deadline = Date.now() + 5000;
+            while (!exits.length && Date.now() < deadline) {
+                await new Promise((resolve) => setTimeout(resolve, 25));
+            }
+            assert.strictEqual(exits.length, 1);
+        } finally {
+            runtime.end();
+            await adapter.dispose();
+            await arf.close();
+        }
+    });
+    test('the bootstrap is not evaluated in an arf that replaced the attached one', async () => {
+        const arf = await fakeAttachedArf({});
+        const adapter = new Arf(
+            'unused',
+            root,
+            arf.endpoint,
+            true,
+            () => undefined,
+            'token',
+            () => undefined,
+            { sessionId: 'fake' },
+        );
+        try {
+            await adapter.start({});
+            // The attach succeeded; then arf is restarted on the same path.
+            arf.replace('restarted arf');
+            // The closed attach cannot reach the new arf, and reattaching finds another session.
+            await assert.rejects(adapter.bootstrap('bootstrap'));
+            assert.ok(!arf.methods.includes('evaluate'));
+            assert.ok(!arf.methods.includes('attach:evaluate'));
+        } finally {
+            await adapter.dispose();
+            await arf.close();
+        }
+    });
+    test('an adopted endpoint that now serves another arf fails to start, before any bootstrap', async () => {
+        const arf = await fakeAttachedArf({});
+        try {
+            for (const expected of [
+                { sessionId: 'other' },
+                { sessionId: 'fake', pid: 4242 },
+                { pid: 4242 },
+            ]) {
+                const adapter = new Arf(
+                    'unused',
+                    root,
+                    arf.endpoint,
+                    true,
+                    () => undefined,
+                    'token',
+                    () => undefined,
+                    expected,
+                );
+                try {
+                    await assert.rejects(adapter.start({}), /belongs to a different session/);
+                } finally {
+                    await adapter.dispose();
+                }
+            }
+            const adapter = new Arf(
+                'unused',
+                root,
+                arf.endpoint,
+                true,
+                () => undefined,
+                'token',
+                () => undefined,
+                { sessionId: 'fake' },
+            );
+            try {
+                await adapter.start({});
+            } finally {
+                await adapter.dispose();
+            }
+        } finally {
+            await arf.close();
+        }
+    });
+    test('only a managed session promises interruptible inspection before it is ready', () => {
+        assert.strictEqual(sessBackend('managed').capabilities.inspectionDeadline, true);
+        assert.strictEqual(sessBackend('adopted').capabilities.inspectionDeadline, false);
     });
 });

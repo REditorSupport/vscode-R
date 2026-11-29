@@ -1,3 +1,4 @@
+import { TOOL_MINIMUM_VERSIONS } from '../../toolVersions';
 import * as vscode from 'vscode';
 import * as sinon from 'sinon';
 import * as assert from 'assert';
@@ -18,6 +19,7 @@ import * as processTree from '../../processTree';
 import * as extension from '../../extension';
 import * as plotViewer from '../../plotViewer';
 import { SessConsentService } from '../../sessConsent';
+import { ToolConsentService } from '../../toolConsent';
 import { initializeHtmlWidgetViewers, shutdownHtmlWidgetViewers } from '../../webViewer';
 import type { RSessionApi } from '../../api';
 
@@ -50,7 +52,7 @@ suite('Session Communication', () => {
     let commandMarkerPath: string | undefined;
     let plotPanelCleanup: (() => void) | undefined;
 
-    setup(() => {
+    setup(async () => {
         sandbox = sinon.createSandbox();
         sandbox.stub(processTree, 'getProcessAncestors').resolves([]);
         sandbox.stub(vscode.commands, 'registerCommand'); // prevent "command already exists" error
@@ -63,7 +65,9 @@ suite('Session Communication', () => {
             getActiveSessionId: () => session.activeSession?.sessionId,
         });
         session.deploySessionWatcher(extension_root);
-        sandbox.stub(extension, 'globalPlotManager').value(plotViewer.initializePlotManager());
+        sandbox
+            .stub(extension, 'globalPlotManager')
+            .value(await plotViewer.initializePlotManager());
     });
 
     teardown(async () => {
@@ -71,7 +75,7 @@ suite('Session Communication', () => {
         plotPanelCleanup?.();
         plotPanelCleanup = undefined;
         const plotManager = extension.globalPlotManager as plotViewer.CommonPlotManager | undefined;
-        plotManager?.standardPlotViewer.dispose();
+        await plotManager?.dispose();
         const attachedSessionId = session.activeSession?.sessionId;
         if (rTerminal.rTerm) {
             rTerminal.rTerm.dispose();
@@ -651,7 +655,11 @@ suite('Session Communication', () => {
         // observer before issuing the R command so an earlier/stale panel response
         // cannot satisfy this phase.
         const plotManager = extension.globalPlotManager as plotViewer.CommonPlotManager;
-        plotManager.standardPlotViewer.dispose();
+        for (const viewer of plotManager.viewers) {
+            if (viewer.id === 'standard') {
+                viewer.dispose();
+            }
+        }
         let resolvePlotUpdate!: (
             message: { type: string; data?: string; format?: string },
             delivered: boolean,
@@ -989,6 +997,27 @@ suite('Session Communication', () => {
             assert.match(source, /tryCatch\(/);
             assert.match(source, /use_rstudioapi = (TRUE|FALSE)/);
             assert.match(source, /track_variables = (TRUE|FALSE)/);
+            assert.match(source, /tool_consent_dir <- "[^"]+"/);
+            assert.match(source, /tool_root <- "[^"]+"/);
+            assert.match(source, /tool_consent_directory = tool_consent_dir/);
+            assert.match(source, /tool_library_helper = tool_library_helper/);
+            assert.match(source, /tool_consent_helper = tool_consent_helper/);
+            assert.match(source, /prepare-tools\.R/);
+            assert.match(source, /jgd_can_prompt <- (?:TRUE|FALSE)/);
+            assert.match(source, /rstudioapi_can_prompt <- (?:TRUE|FALSE)/);
+            assert.match(source, /tool_prepare_helper = tool_prepare_helper/);
+            assert.match(source, /jgd_can_prompt = jgd_can_prompt/);
+            assert.match(source, /rstudioapi_can_prompt = rstudioapi_can_prompt/);
+            assert.ok(
+                source.includes(
+                    `jgd_minimum_version = ${JSON.stringify(TOOL_MINIMUM_VERSIONS.jgd)}`,
+                ),
+            );
+            assert.ok(
+                source.includes(
+                    `rstudioapi_minimum_version = ${JSON.stringify(TOOL_MINIMUM_VERSIONS.rstudioapi)}`,
+                ),
+            );
             const backgroundSource = await fsp.readFile(backgroundPreparation.scriptPath, 'utf8');
             assert.ok(
                 backgroundSource.includes(
@@ -1244,6 +1273,7 @@ suite('Session Communication', () => {
         if (!oldPreparation) {
             return;
         }
+        const oldToolDirectory = await session.getToolConsentDirectory();
 
         let enterStop!: () => void;
         let releaseStop!: () => void;
@@ -1280,8 +1310,12 @@ suite('Session Communication', () => {
             await oldShutdown;
             return;
         }
+        const newToolDirectory = await session.getToolConsentDirectory();
+        assert.notStrictEqual(newToolDirectory, oldToolDirectory);
         releaseStop();
         await oldShutdown;
+        assert.ok(await pathExists(newToolDirectory));
+        assert.strictEqual(await pathExists(oldToolDirectory), false);
         assert.ok(
             await pathExists(newPreparation.scriptPath),
             'old shutdown must not remove a later preparation',
@@ -1352,6 +1386,47 @@ suite('Session Communication', () => {
         ]);
     });
 
+    test('a failed optional tool consent service does not prevent sess attachment preparation', async () => {
+        sandbox.stub(extension, 'enableSessionWatcher').value(true);
+        sandbox
+            .stub(ToolConsentService.prototype, 'start')
+            .rejects(new Error('tool directory unavailable'));
+        const preparation = await session.prepareAttachment({
+            connection: { transport: 'sess', endpoint: localSessEndpoint('tool-unavailable') },
+        });
+        assert.ok(preparation);
+        const source = await fsp.readFile(preparation!.scriptPath, 'utf8');
+        assert.match(source, /tool_consent_dir <- ""/);
+        assert.match(source, /jgd_can_prompt <- FALSE/);
+        assert.match(source, /rstudioapi_can_prompt <- FALSE/);
+        assert.match(source, /vscode_r_attach_sess\(/);
+        preparation!.dispose();
+    });
+
+    test('jgd install offers are limited to the jgd and auto plot backends', async () => {
+        await session.getToolConsentDirectory();
+        // An explicit jgd backend is offered every time, so it does not depend on prior prompts.
+        assert.strictEqual(session.canPromptForJgdInstall('jgd'), true);
+        for (const backend of ['httpgd', 'standard', 'native']) {
+            assert.strictEqual(session.canPromptForJgdInstall(backend), false);
+        }
+    });
+
+    test('sess and tool consent use separate directories and both are cleaned up on shutdown', async () => {
+        const sessDirectory = await session.getSessConsentDirectory();
+        const toolDirectory = await session.getToolConsentDirectory();
+        assert.ok(sessDirectory);
+        assert.ok(toolDirectory);
+        assert.notStrictEqual(sessDirectory, toolDirectory);
+        assert.ok(await pathExists(sessDirectory));
+        assert.ok(await pathExists(toolDirectory));
+
+        await session.shutdownSessionWatcher();
+
+        assert.strictEqual(await pathExists(sessDirectory), false);
+        assert.strictEqual(await pathExists(toolDirectory), false);
+    });
+
     test('reconnecting terminals preserve the selected terminal in either attach order', async () => {
         const endpoint = await session.getGlobalPipePath();
         const selected = { processId: Promise.resolve(46240) };
@@ -1396,6 +1471,7 @@ suite('Session Communication', () => {
                         })}\n`,
                     );
                     await waitFor(() => socket._sessionId === id);
+                    await socket._terminalLookup;
                     if (terminalPid === 46241 && order[0] === 46240) {
                         assert.strictEqual(session.activeSession?.sessionId, 'reconnected-46240');
                     }
@@ -1422,7 +1498,7 @@ suite('Session Communication', () => {
         const scriptContent = await fsp.readFile(scriptPath, 'utf8');
         assert.match(
             scriptContent,
-            /vscode_r_attach_sess\(endpoint, sess_src, managed_root, consent_dir, source_helper, installer_helper, "native", use_rstudioapi = (?:TRUE|FALSE), track_variables = (?:TRUE|FALSE)\)/,
+            /vscode_r_attach_sess\(endpoint, sess_src, managed_root, consent_dir, source_helper, installer_helper, "native", .*use_rstudioapi = (?:TRUE|FALSE), track_variables = (?:TRUE|FALSE)\)/,
         );
         assert.doesNotMatch(scriptContent, /Sys\.(?:setenv|unsetenv)\(JGD_SOCKET/);
     });

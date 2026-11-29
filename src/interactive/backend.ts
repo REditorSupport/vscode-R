@@ -9,23 +9,34 @@ export interface RuntimeMetadata {
     rPath?: string;
     libraryPaths?: string[];
 }
+export const INSPECTION_METHODS = [
+    'workspace',
+    'workspace_children',
+    'workspace_view',
+    'listview_navigate',
+    'listview_view',
+    'hover',
+    'completion',
+    'dataview_init',
+    'dataview_page',
+    'dataview_dispose',
+] as const;
+/** Inspection methods that are not published to arf and always use the sess socket. */
+export const SOCKET_INSPECTION_METHODS = [
+    'jdv_handle_request',
+    'jdv_handle_close',
+    'jdv_open_viewer',
+] as const;
 export type InspectionMethod =
-    | 'workspace'
-    | 'workspace_children'
-    | 'workspace_view'
-    | 'listview_navigate'
-    | 'listview_view'
-    | 'hover'
-    | 'completion'
-    | 'dataview_init'
-    | 'dataview_page'
-    | 'dataview_dispose'
-    | 'jdv_handle_request'
-    | 'jdv_handle_close'
-    | 'jdv_open_viewer';
+    | (typeof INSPECTION_METHODS)[number]
+    | (typeof SOCKET_INSPECTION_METHODS)[number];
 export interface InspectionRequest {
     method: InspectionMethod;
     params: Record<string, unknown>;
+    /**
+     * Milliseconds. Over arf this is the execution deadline: R interrupts the
+     * request when it passes. A request waits at most as long again to start.
+     */
     timeout?: number;
 }
 export interface InputReply {
@@ -66,13 +77,21 @@ export interface SessionBackend {
     readonly capabilities: BackendCapabilities;
     onEvent(listener: (event: BackendEvent) => void): () => void;
     start(): Promise<void>;
-    /** Acknowledges transport only. Started/finished events establish evaluation outcome. */
-    dispatch(submission: Submission): Promise<void>;
+    /**
+     * Acknowledges transport only. Started/finished events establish evaluation
+     * outcome. `signal` cancels the dispatch until the code is written, which
+     * then rejects with {@link DispatchNotSentError}; it has no effect after.
+     */
+    dispatch(submission: Submission, options?: { signal?: AbortSignal }): Promise<void>;
     inspect(request: InspectionRequest): Promise<unknown>;
     replyInput(reply: InputReply): Promise<void>;
     replyClientRequest(id: string, reply: ClientReply): Promise<void>;
     interrupt(): Promise<void>;
-    /** Explicit user Stop, including for an adopted runtime. Resolves after confirmed exit. */
+    /**
+     * Explicit user Stop. Resolves after confirmed exit. An adopted runtime is
+     * only asked to end and its process is never terminated; a runtime that
+     * declines throws {@link StopRefusedError}.
+     */
     stop(options?: { force?: boolean }): Promise<void>;
     resizePlot?(request: ResizePlotRequest): Promise<void>;
     /** Bounded, idempotent cleanup. Must not kill an adopted runtime. */
@@ -81,23 +100,30 @@ export interface SessionBackend {
 
 export type BackendFactory = (settings: AgentSettings) => SessionBackend;
 
+/** Stop was declined before it had any effect, so the session keeps running. */
+export class StopRefusedError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = 'StopRefusedError';
+    }
+}
+
+/** A dispatch failed before the code was sent, so R has not received it. */
+export class DispatchNotSentError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = 'DispatchNotSentError';
+    }
+}
+
+export function socketInspectionMethod(method: InspectionMethod): boolean {
+    return (SOCKET_INSPECTION_METHODS as readonly string[]).includes(method);
+}
+
 export function inspectionMethod(value: unknown): InspectionMethod {
     if (
-        ![
-            'workspace',
-            'workspace_children',
-            'workspace_view',
-            'listview_navigate',
-            'listview_view',
-            'hover',
-            'completion',
-            'dataview_init',
-            'dataview_page',
-            'dataview_dispose',
-            'jdv_handle_request',
-            'jdv_handle_close',
-            'jdv_open_viewer',
-        ].includes(String(value))
+        !(INSPECTION_METHODS as readonly string[]).includes(String(value)) &&
+        !(SOCKET_INSPECTION_METHODS as readonly string[]).includes(String(value))
     ) {
         throw new Error('Unsupported inspection method');
     }

@@ -1,4 +1,5 @@
 import * as assert from 'assert';
+import { createHash } from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as net from 'net';
@@ -12,18 +13,203 @@ import {
     restoreHtmlViewer,
     runHtmlViewerCommand,
     showWebView,
-    shutdownHtmlWidgetViewers,
 } from '../../webViewer';
 import { extensionContext } from '../../extension';
 import { mockExtensionContext } from '../common/mockvscode';
 import { waitForValue } from '../common/sessionConnections';
+import { FailureDiagnostics } from '../common/failureDiagnostics';
+
+const fixtureSandboxes = new Set<sinon.SinonSandbox>();
+const fixtureViewers = new Map<
+    sinon.SinonSandbox,
+    ReturnType<typeof initializeHtmlWidgetViewers>
+>();
+
+let widgetDiagnostics: FailureDiagnostics;
+let diagnosticPanels: vscode.WebviewPanel[];
+let diagnosticMessages: Array<{
+    panel: number;
+    message: string;
+    generation?: number;
+    href?: string;
+}>;
+
+/** Each panel's details as read just before it was disposed, since a failure is reported after that. */
+let diagnosticPanelDetails: Map<vscode.WebviewPanel, unknown>;
+
+/**
+ * A fixture script expression for the report of what the page received: the
+ * generation of the injected script, the theme colors of VS Code's default
+ * styles for text and code, and, for each stylesheet link, the response status
+ * of its request, whether it produced a stylesheet, and the colors its body and
+ * code rules declare. Chromium creates a stylesheet even for a failed request,
+ * so a stylesheet does not mean the request succeeded. The status comes from
+ * the page's resource timing, which issues no new request; it is the response
+ * the page received, and is null or 0 when resource timing does not expose it.
+ * A stylesheet from another origin cannot be read, so only its presence is
+ * known.
+ */
+const pageStylesheetReport = `JSON.stringify({
+    generation: document.querySelector('script[data-generation]')?.dataset.generation ?? null,
+    themeText: getComputedStyle(document.documentElement).getPropertyValue('--vscode-editor-foreground').trim(),
+    themeCode: getComputedStyle(document.documentElement).getPropertyValue('--vscode-textPreformat-foreground').trim(),
+    links: [...document.querySelectorAll('link[rel="stylesheet"]')].map((link) => {
+        let colors = null;
+        try {
+            colors = link.sheet && Object.fromEntries([...link.sheet.cssRules]
+                .filter((rule) => rule.selectorText === 'body' || rule.selectorText === 'code')
+                .map((rule) => [rule.selectorText, rule.style.color]));
+        } catch { colors = 'unreadable'; }
+        return { file: (link.getAttribute('href') ?? '').split(/[?#]/)[0].split('/').pop(),
+            status: performance.getEntriesByName(link.href).at(-1)?.responseStatus ?? null, sheet: !!link.sheet, colors };
+    }),
+})`;
+
+function fileDetails(file: string): unknown {
+    try {
+        const content = fs.readFileSync(file);
+        return {
+            file,
+            bytes: content.length,
+            sha256: createHash('sha256').update(content).digest('hex').slice(0, 16),
+        };
+    } catch (error) {
+        return { file, error: String(error) };
+    }
+}
+
+function panelDetails(panel: vscode.WebviewPanel, index: number): unknown {
+    const html = panel.webview.html;
+    const injectedScript = html.match(/<script\b[^>]*data-generation=[^>]*>/i)?.[0];
+    const entry = [...fixtureViewers.values()]
+        .flatMap((manager) => [...manager.viewers.values()])
+        .find((entry) => entry.panel === panel);
+    return {
+        index,
+        title: panel.title,
+        active: panel.active,
+        visible: panel.visible,
+        injectedScript: injectedScript ?? null,
+        stylesheets: [...html.matchAll(/<link\b[^>]*rel="stylesheet"[^>]*>/gi)].map(
+            ([link]) => link,
+        ),
+        enableScripts: panel.webview.options.enableScripts,
+        localResourceRoots: panel.webview.options.localResourceRoots?.map((uri) => uri.toString()),
+        revision: entry?.revision ?? injectedScript?.match(/data-generation="(\d+)"/)?.[1] ?? null,
+        loading: entry?.loading,
+        loadStatus: entry?.loadStatus,
+    };
+}
+
+function observeWidgetPanel(panel: vscode.WebviewPanel): void {
+    const index = diagnosticPanels.push(panel) - 1;
+    const messages = diagnosticMessages;
+    const details = diagnosticPanelDetails;
+    const listener = panel.webview.onDidReceiveMessage((value: unknown) => {
+        const message = value as { message?: unknown; generation?: unknown; href?: unknown } | null;
+        if (
+            !message ||
+            (message.message !== 'widget/loaded' && message.message !== 'linkClicked')
+        ) {
+            return;
+        }
+        messages.push({
+            panel: index,
+            message: message.message,
+            generation: typeof message.generation === 'number' ? message.generation : undefined,
+            href: typeof message.href === 'string' ? message.href.slice(0, 1500) : undefined,
+        });
+
+        if (messages.length > 16) {
+            messages.shift();
+        }
+    });
+    const dispose = panel.dispose.bind(panel);
+    try {
+        panel.dispose = () => {
+            try {
+                if (!details.has(panel)) {
+                    details.set(panel, panelDetails(panel, index));
+                }
+            } catch {
+                // A panel that VS Code already disposed has nothing left to read.
+            }
+            dispose();
+        };
+    } catch {
+        // Without a replaceable dispose, the report has only the live details.
+    }
+    panel.onDidDispose(() => {
+        listener.dispose();
+    });
+}
+
+function widgetSnapshot(
+    panels: vscode.WebviewPanel[],
+    messages: typeof diagnosticMessages,
+    details: typeof diagnosticPanelDetails,
+): unknown {
+    const webviewDirectory = path.resolve(__dirname, '../../../dist/webviews/webview');
+    return {
+        script: fileDetails(path.join(webviewDirectory, 'index.js')),
+        style: fileDetails(path.join(webviewDirectory, 'style.css')),
+        fixtureExtensionPath: extensionContext?.extensionPath ?? null,
+        activeTab: vscode.window.tabGroups.activeTabGroup.activeTab?.label,
+        messages,
+        panels: panels.map((panel, index) => {
+            try {
+                return panelDetails(panel, index);
+            } catch (error) {
+                return {
+                    index,
+                    unavailable: String(error),
+                    beforeDisposal: details.get(panel) ?? null,
+                };
+            }
+        }),
+    };
+}
+
+function waitForWidget<T>(
+    name: string,
+    condition: () => T | undefined,
+    timeout = 10000,
+): PromiseLike<T> {
+    return widgetDiagnostics.trace(name, () => waitForValue(condition, timeout));
+}
+
+function createFixtureSandbox(): sinon.SinonSandbox {
+    const sandbox = sinon.createSandbox();
+    fixtureSandboxes.add(sandbox);
+    return sandbox;
+}
+
+function initializeFixtureViewers(
+    sandbox: sinon.SinonSandbox,
+    sessions: Parameters<typeof initializeHtmlWidgetViewers>[1],
+): ReturnType<typeof initializeHtmlWidgetViewers> {
+    const manager = initializeHtmlWidgetViewers(extensionContext, sessions);
+    fixtureViewers.set(sandbox, manager);
+    return manager;
+}
+
+async function shutdownFixtureViewers(sandbox: sinon.SinonSandbox): Promise<void> {
+    const manager = fixtureViewers.get(sandbox);
+    fixtureViewers.delete(sandbox);
+    if (manager) {
+        manager.dispose();
+        await manager.flush();
+    }
+}
 
 async function focusHtmlViewer(panel: vscode.WebviewPanel): Promise<void> {
     panel.reveal(panel.viewColumn, false);
     // reveal() queues a workbench request. Await editor focus before running
     // commands, rather than relying on a possibly stale panel.active value.
-    await vscode.commands.executeCommand('workbench.action.focusActiveEditorGroup');
-    await waitForValue(() =>
+    await widgetDiagnostics.trace('focus active editor group', () =>
+        vscode.commands.executeCommand('workbench.action.focusActiveEditorGroup'),
+    );
+    await waitForWidget('HTML Viewer focus', () =>
         panel.active && vscode.window.tabGroups.activeTabGroup.activeTab?.label === panel.title
             ? true
             : undefined,
@@ -31,9 +217,33 @@ async function focusHtmlViewer(panel: vscode.WebviewPanel): Promise<void> {
 }
 
 suite('HTML widget browser rendering', () => {
+    setup(function () {
+        const panels: vscode.WebviewPanel[] = [];
+        const messages: typeof diagnosticMessages = [];
+        const details: typeof diagnosticPanelDetails = new Map();
+        diagnosticPanels = panels;
+        diagnosticMessages = messages;
+        diagnosticPanelDetails = details;
+        widgetDiagnostics = new FailureDiagnostics(this.currentTest!.fullTitle(), () =>
+            widgetSnapshot(panels, messages, details),
+        );
+    });
+    teardown(async function () {
+        if (this.currentTest?.state === 'failed') {
+            widgetDiagnostics.report();
+        }
+        // Mocha timeouts do not cancel an async test body. Release its own
+        // manager and mocks here, even if the body's finally block runs later.
+        try {
+            await Promise.all([...fixtureViewers.keys()].map(shutdownFixtureViewers));
+        } finally {
+            fixtureSandboxes.forEach((sandbox) => sandbox.restore());
+            fixtureSandboxes.clear();
+        }
+    });
     test('CSP-blocked acknowledgements unlock navigation and stop the spinner after ten seconds in a real webview', async function () {
         this.timeout(30000);
-        const sandbox = sinon.createSandbox();
+        const sandbox = createFixtureSandbox();
         const statusItems = sandbox.spy(vscode.window, 'createStatusBarItem');
         sandbox
             .stub(vscode.window, 'registerWebviewPanelSerializer')
@@ -51,7 +261,7 @@ suite('HTML widget browser rendering', () => {
         source.rVer = '4.6.1';
         try {
             mockExtensionContext(path.resolve(__dirname, '../../..'), sandbox);
-            const manager = initializeHtmlWidgetViewers(extensionContext, {
+            const manager = initializeFixtureViewers(sandbox, {
                 resolveSession: (source) =>
                     session.getViewerSessionContext(source.sessionId, source)!,
                 getActiveSessionId: () => session.activeSession?.sessionId,
@@ -61,6 +271,7 @@ suite('HTML widget browser rendering', () => {
             sandbox.stub(vscode.window, 'createWebviewPanel').callsFake((...args) => {
                 const panel = createPanel(...args);
                 panels.push(panel);
+                observeWidgetPanel(panel);
                 panel.webview.onDidReceiveMessage(
                     (message: { message?: string; generation?: number }) => {
                         if (
@@ -83,18 +294,21 @@ suite('HTML widget browser rendering', () => {
             const context = session.getViewerSessionContext(source.sessionId);
             await showWebView(first, 'First', 'Two', context);
             const entry = [...manager.viewers.values()][0];
-            await waitForValue(() =>
+            await focusHtmlViewer(entry.panel);
+            await waitForWidget('initial widget/loaded acknowledgement', () =>
                 acknowledgements.includes(entry.revision) ? true : undefined,
             );
             await showWebView(blocked, 'Blocked', 'Two', context);
             const blockedGeneration = entry.revision;
             const html = entry.panel.webview.html;
             assert.strictEqual(entry.loading, true);
-            await waitForValue(() => (!entry.loading ? true : undefined));
-            await waitForValue(() => (entry.loadStatus === 'unconfirmed' ? true : undefined));
+            await waitForWidget('CSP navigation unlock', () => (!entry.loading ? true : undefined));
+            await waitForWidget('CSP load status', () =>
+                entry.loadStatus === 'unconfirmed' ? true : undefined,
+            );
             // Only the active viewer updates the status item; hidden items retain their text.
             await focusHtmlViewer(entry.panel);
-            await waitForValue(() =>
+            await waitForWidget('CSP loading status text', () =>
                 loadingStatus.text === 'HTML Viewer: Load not confirmed. Please wait or retry.'
                     ? true
                     : undefined,
@@ -115,25 +329,27 @@ suite('HTML widget browser rendering', () => {
             );
             await runHtmlViewerCommand('back');
             assert.strictEqual(entry.state.index, 0);
-            await waitForValue(() =>
+            await waitForWidget('back navigation acknowledgement', () =>
                 acknowledgements.includes(entry.revision) ? true : undefined,
             );
             assert.ok(entry.panel.webview.html.includes('First output'));
             await focusHtmlViewer(entry.panel);
             await runHtmlViewerCommand('forward');
             assert.strictEqual(entry.state.index, 1);
-            await waitForValue(() => (!entry.loading ? true : undefined));
+            await waitForWidget('forward navigation unlock', () =>
+                !entry.loading ? true : undefined,
+            );
             await focusHtmlViewer(entry.panel);
             await runHtmlViewerCommand('remove');
             assert.strictEqual(entry.state.history.length, 1);
-            await waitForValue(() =>
+            await waitForWidget('remove navigation acknowledgement', () =>
                 acknowledgements.includes(entry.revision) ? true : undefined,
             );
         } finally {
             panels.forEach((panel) => {
                 panel.dispose();
             });
-            await shutdownHtmlWidgetViewers();
+            await shutdownFixtureViewers(sandbox);
             session.unregisterSessionTransport(source);
             sandbox.restore();
             fs.rmSync(directory, { recursive: true, force: true });
@@ -141,7 +357,7 @@ suite('HTML widget browser rendering', () => {
     });
 
     test('document edits preserve authored titles, SVG accessibility, and tag-shaped script text', async () => {
-        const sandbox = sinon.createSandbox();
+        const sandbox = createFixtureSandbox();
         sandbox
             .stub(vscode.window, 'registerWebviewPanelSerializer')
             .returns({ dispose: sandbox.stub() });
@@ -150,7 +366,7 @@ suite('HTML widget browser rendering', () => {
         let result: vscode.Uri | undefined;
         try {
             mockExtensionContext(path.resolve(__dirname, '../../..'), sandbox);
-            initializeHtmlWidgetViewers(extensionContext, {
+            initializeFixtureViewers(sandbox, {
                 resolveSession: (source) =>
                     session.getViewerSessionContext(source.sessionId, source)!,
                 getActiveSessionId: () => session.activeSession?.sessionId,
@@ -159,6 +375,7 @@ suite('HTML widget browser rendering', () => {
             sandbox.stub(vscode.window, 'createWebviewPanel').callsFake((...args) => {
                 const panel = createPanel(...args);
                 panels.push(panel);
+                observeWidgetPanel(panel);
                 return panel;
             });
             sandbox.stub(vscode.env, 'openExternal').callsFake((uri) => {
@@ -196,7 +413,10 @@ suite('HTML widget browser rendering', () => {
                 const file = path.join(directory, `${structure}.html`);
                 fs.writeFileSync(file, html);
                 await showWebView(file, 'History entry title', 'Two');
-                const response = await waitForValue(() => result);
+                const response = await waitForWidget(
+                    `document report (${structure})`,
+                    () => result,
+                );
                 assert.strictEqual(response.path, '/document');
                 const observations = new URLSearchParams(response.query);
                 assert.strictEqual(observations.get('title'), 'Authored R output', structure);
@@ -216,14 +436,14 @@ suite('HTML widget browser rendering', () => {
             panels.forEach((panel) => {
                 panel.dispose();
             });
-            await shutdownHtmlWidgetViewers();
+            await shutdownFixtureViewers(sandbox);
             sandbox.restore();
             fs.rmSync(directory, { recursive: true, force: true });
         }
     });
 
     test('authored local bases load relative resources from their own directories', async () => {
-        const sandbox = sinon.createSandbox();
+        const sandbox = createFixtureSandbox();
         sandbox
             .stub(vscode.window, 'registerWebviewPanelSerializer')
             .returns({ dispose: sandbox.stub() });
@@ -240,7 +460,7 @@ suite('HTML widget browser rendering', () => {
         let result: vscode.Uri | undefined;
         try {
             mockExtensionContext(path.resolve(__dirname, '../../..'), sandbox);
-            initializeHtmlWidgetViewers(extensionContext, {
+            initializeFixtureViewers(sandbox, {
                 resolveSession: (source) =>
                     session.getViewerSessionContext(source.sessionId, source)!,
                 getActiveSessionId: () => session.activeSession?.sessionId,
@@ -249,6 +469,7 @@ suite('HTML widget browser rendering', () => {
             sandbox.stub(vscode.window, 'createWebviewPanel').callsFake((...args) => {
                 const panel = createPanel(...args);
                 panels.push(panel);
+                observeWidgetPanel(panel);
                 return panel;
             });
             sandbox.stub(vscode.env, 'openExternal').callsFake((uri) => {
@@ -302,7 +523,7 @@ suite('HTML widget browser rendering', () => {
                     </script></body></html>`,
                 );
                 await showWebView(file, 'Authored base', 'Two');
-                const response = await waitForValue(() => result);
+                const response = await waitForWidget('authored base resource report', () => result);
                 assert.strictEqual(response.path, '/base');
                 const observations = new URLSearchParams(response.query);
                 assert.strictEqual(observations.get('value'), 'authored base', fixture.href);
@@ -330,14 +551,14 @@ suite('HTML widget browser rendering', () => {
             panels.forEach((panel) => {
                 panel.dispose();
             });
-            await shutdownHtmlWidgetViewers();
+            await shutdownFixtureViewers(sandbox);
             sandbox.restore();
             fs.rmSync(directory, { recursive: true, force: true });
         }
     });
 
     test('authored bases cannot read files outside the output and trusted workspace', async () => {
-        const sandbox = sinon.createSandbox();
+        const sandbox = createFixtureSandbox();
         sandbox
             .stub(vscode.window, 'registerWebviewPanelSerializer')
             .returns({ dispose: sandbox.stub() });
@@ -376,7 +597,7 @@ suite('HTML widget browser rendering', () => {
                 },
             ]);
             mockExtensionContext(path.resolve(__dirname, '../../..'), sandbox);
-            initializeHtmlWidgetViewers(extensionContext, {
+            initializeFixtureViewers(sandbox, {
                 resolveSession: (source) =>
                     session.getViewerSessionContext(source.sessionId, source)!,
                 getActiveSessionId: () => session.activeSession?.sessionId,
@@ -385,6 +606,7 @@ suite('HTML widget browser rendering', () => {
             sandbox.stub(vscode.window, 'createWebviewPanel').callsFake((...args) => {
                 const panel = createPanel(...args);
                 panels.push(panel);
+                observeWidgetPanel(panel);
                 return panel;
             });
             sandbox.stub(vscode.env, 'openExternal').callsFake((uri) => {
@@ -427,7 +649,7 @@ suite('HTML widget browser rendering', () => {
                     'Two',
                     session.getViewerSessionContext(source.sessionId),
                 );
-                const response = await waitForValue(() => result);
+                const response = await waitForWidget('resource scope report', () => result);
                 assert.strictEqual(
                     new URLSearchParams(response.query).get('access'),
                     'blocked',
@@ -444,7 +666,7 @@ suite('HTML widget browser rendering', () => {
             panels.forEach((panel) => {
                 panel.dispose();
             });
-            await shutdownHtmlWidgetViewers();
+            await shutdownFixtureViewers(sandbox);
             session.unregisterSessionTransport(source);
             sandbox.restore();
             fs.rmSync(directory, { recursive: true, force: true });
@@ -452,7 +674,7 @@ suite('HTML widget browser rendering', () => {
     });
 
     test('Cmd/Ctrl+F inside the widget opens native Find while other keys stay with the widget', async () => {
-        const sandbox = sinon.createSandbox();
+        const sandbox = createFixtureSandbox();
         sandbox
             .stub(vscode.window, 'registerWebviewPanelSerializer')
             .returns({ dispose: sandbox.stub() });
@@ -470,7 +692,7 @@ suite('HTML widget browser rendering', () => {
         source.rVer = '4.6.1';
         try {
             mockExtensionContext(path.resolve(__dirname, '../../..'), sandbox);
-            initializeHtmlWidgetViewers(extensionContext, {
+            initializeFixtureViewers(sandbox, {
                 resolveSession: (source) =>
                     session.getViewerSessionContext(source.sessionId, source)!,
                 getActiveSessionId: () => session.activeSession?.sessionId,
@@ -479,6 +701,7 @@ suite('HTML widget browser rendering', () => {
             sandbox.stub(vscode.window, 'createWebviewPanel').callsFake((...args) => {
                 const panel = createPanel(...args);
                 panels.push(panel);
+                observeWidgetPanel(panel);
                 return panel;
             });
             const executeCommand = vscode.commands.executeCommand.bind(vscode.commands);
@@ -524,7 +747,7 @@ suite('HTML widget browser rendering', () => {
                 'Two',
                 session.getViewerSessionContext(source.sessionId),
             );
-            const response = await waitForValue(() => result);
+            const response = await waitForWidget('Find key report', () => result);
             assert.strictEqual(response.path, '/find');
             const observations = new URLSearchParams(response.query);
             for (const name of ['ctrl', 'cmd', 'handled']) {
@@ -533,7 +756,9 @@ suite('HTML widget browser rendering', () => {
             for (const name of ['plain', 'shift', 'alt']) {
                 assert.strictEqual(observations.get(name), 'false', name);
             }
-            await waitForValue(() => (findCommands === 2 ? true : undefined));
+            await waitForWidget('native Find commands', () =>
+                findCommands === 2 ? true : undefined,
+            );
             assert.strictEqual(
                 command.withArgs('editor.action.webvieweditor.showFind').callCount,
                 2,
@@ -548,7 +773,7 @@ suite('HTML widget browser rendering', () => {
             panels.forEach((panel) => {
                 panel.dispose();
             });
-            await shutdownHtmlWidgetViewers();
+            await shutdownFixtureViewers(sandbox);
             session.unregisterSessionTransport(source);
             sandbox.restore();
             fs.rmSync(directory, { recursive: true, force: true });
@@ -556,7 +781,7 @@ suite('HTML widget browser rendering', () => {
     });
 
     test('fragment links scroll to IDs and named anchors inside the widget without leaving its document', async () => {
-        const sandbox = sinon.createSandbox();
+        const sandbox = createFixtureSandbox();
         sandbox
             .stub(vscode.window, 'registerWebviewPanelSerializer')
             .returns({ dispose: sandbox.stub() });
@@ -573,7 +798,7 @@ suite('HTML widget browser rendering', () => {
         source.rVer = '4.6.1';
         try {
             mockExtensionContext(path.resolve(__dirname, '../../..'), sandbox);
-            initializeHtmlWidgetViewers(extensionContext, {
+            initializeFixtureViewers(sandbox, {
                 resolveSession: (source) =>
                     session.getViewerSessionContext(source.sessionId, source)!,
                 getActiveSessionId: () => session.activeSession?.sessionId,
@@ -582,6 +807,7 @@ suite('HTML widget browser rendering', () => {
             sandbox.stub(vscode.window, 'createWebviewPanel').callsFake((...args) => {
                 const panel = createPanel(...args);
                 panels.push(panel);
+                observeWidgetPanel(panel);
                 return panel;
             });
             sandbox.stub(vscode.env, 'openExternal').callsFake((uri) => {
@@ -637,7 +863,7 @@ suite('HTML widget browser rendering', () => {
                 'Two',
                 session.getViewerSessionContext(source.sessionId),
             );
-            const response = await waitForValue(() => result);
+            const response = await waitForWidget('fragment navigation report', () => result);
             assert.strictEqual(response.path, '/fragments');
             const observations = new URLSearchParams(response.query);
             for (const key of [
@@ -664,15 +890,16 @@ suite('HTML widget browser rendering', () => {
             panels.forEach((panel) => {
                 panel.dispose();
             });
-            await shutdownHtmlWidgetViewers();
+            await shutdownFixtureViewers(sandbox);
             session.unregisterSessionTransport(source);
             sandbox.restore();
             fs.rmSync(directory, { recursive: true, force: true });
         }
     });
 
-    test('history navigation keeps the previous HTML visible without rerunning it', async () => {
-        const sandbox = sinon.createSandbox();
+    test('history navigation keeps the previous HTML visible without rerunning it', async function () {
+        this.timeout(45000);
+        const sandbox = createFixtureSandbox();
         sandbox
             .stub(vscode.window, 'registerWebviewPanelSerializer')
             .returns({ dispose: sandbox.stub() });
@@ -692,7 +919,7 @@ suite('HTML widget browser rendering', () => {
         source.rVer = '4.6.1';
         try {
             mockExtensionContext(path.resolve(__dirname, '../../..'), sandbox);
-            const viewerManager = initializeHtmlWidgetViewers(extensionContext, {
+            const viewerManager = initializeFixtureViewers(sandbox, {
                 resolveSession: (source) =>
                     session.getViewerSessionContext(source.sessionId, source)!,
                 getActiveSessionId: () => session.activeSession?.sessionId,
@@ -710,9 +937,14 @@ suite('HTML widget browser rendering', () => {
             sandbox.stub(vscode.window, 'createWebviewPanel').callsFake((...args) => {
                 const panel = createPanel(...args);
                 panels.push(panel);
+                observeWidgetPanel(panel);
                 // Delay replacement delivery to exercise the interval between the
                 // options and HTML workbench messages, without delaying a clear.
                 const webview = panel.webview;
+                let disposed = false;
+                panel.onDidDispose(() => {
+                    disposed = true;
+                });
                 const descriptor = Object.getOwnPropertyDescriptor(
                     Object.getPrototypeOf(webview),
                     'html',
@@ -729,7 +961,9 @@ suite('HTML widget browser rendering', () => {
                         writes.push(
                             new Promise((resolve) =>
                                 setTimeout(() => {
-                                    descriptor.set!.call(webview, html);
+                                    if (!disposed) {
+                                        descriptor.set!.call(webview, html);
+                                    }
                                     resolve();
                                 }, 500),
                             ),
@@ -767,7 +1001,8 @@ suite('HTML widget browser rendering', () => {
             const html = fixture('html');
             const loaded = async (count: number) => {
                 await Promise.all(writes);
-                await waitForValue(() =>
+                await focusHtmlViewer(panels[0]);
+                await waitForWidget(`history report ${count} and loading completion`, () =>
                     reports.length >= count &&
                     [...viewerManager.viewers.values()].some(
                         (entry) => entry.panel === panels[0] && !entry.loading,
@@ -851,15 +1086,16 @@ suite('HTML widget browser rendering', () => {
             panels.forEach((panel) => {
                 panel.dispose();
             });
-            await shutdownHtmlWidgetViewers();
+            await shutdownFixtureViewers(sandbox);
             session.unregisterSessionTransport(source);
             sandbox.restore();
             fs.rmSync(directory, { recursive: true, force: true });
         }
     });
 
-    test('native actions navigate, remove, and restore full documents with relative resources', async () => {
-        const sandbox = sinon.createSandbox();
+    test('native actions navigate, remove, and restore full documents with relative resources', async function () {
+        this.timeout(45000);
+        const sandbox = createFixtureSandbox();
         sandbox
             .stub(vscode.window, 'registerWebviewPanelSerializer')
             .returns({ dispose: sandbox.stub() });
@@ -876,7 +1112,7 @@ suite('HTML widget browser rendering', () => {
         source.rVer = '4.6.1';
         try {
             mockExtensionContext(path.resolve(__dirname, '../../..'), sandbox);
-            const viewerManager = initializeHtmlWidgetViewers(extensionContext, {
+            const viewerManager = initializeFixtureViewers(sandbox, {
                 resolveSession: (source) =>
                     session.getViewerSessionContext(source.sessionId, source)!,
                 getActiveSessionId: () => session.activeSession?.sessionId,
@@ -885,6 +1121,7 @@ suite('HTML widget browser rendering', () => {
             sandbox.stub(vscode.window, 'createWebviewPanel').callsFake((...args) => {
                 const panel = createPanel(...args);
                 panels.push(panel);
+                observeWidgetPanel(panel);
                 return panel;
             });
             sandbox.stub(vscode.env, 'openExternal').callsFake((uri) => {
@@ -917,7 +1154,8 @@ suite('HTML widget browser rendering', () => {
                             image: String(document.getElementById('widget-image').naturalWidth === 1), fetch: String(fetched),
                             direct: String(!document.getElementById('widget-frame') && !document.getElementById('widget-toolbar')),
                             textColor: getComputedStyle(document.getElementById('markdown-text')).color,
-                            codeColor: getComputedStyle(document.getElementById('markdown-code')).color });
+                            codeColor: getComputedStyle(document.getElementById('markdown-code')).color,
+                            page: ${pageStylesheetReport} });
                         report.href = 'https://widget-test.invalid/${name}?' + params; report.click();
                         if (++reports === 30) clearInterval(timer);
                     }, 100);`,
@@ -933,20 +1171,24 @@ suite('HTML widget browser rendering', () => {
             const second = fixture('second');
             const count = (name: string) => urls.filter((uri) => uri.path === `/${name}`).length;
             const loaded = async (name: string, previous: number) => {
-                const uri = await waitForValue(() => {
-                    const reports = urls.filter((uri) => uri.path === `/${name}`);
-                    const latest = reports.at(-1);
-                    const params = new URLSearchParams(latest?.query);
-                    return reports.length > previous &&
-                        ['css', 'image', 'fetch', 'direct'].every(
-                            (key) => params.get(key) === 'true',
-                        ) &&
-                        [...viewerManager.viewers.values()].some(
-                            (entry) => entry.panel === panels.at(-1) && !entry.loading,
-                        )
-                        ? latest
-                        : undefined;
-                });
+                await focusHtmlViewer(panels.at(-1)!);
+                const uri = await waitForWidget(
+                    `resource report for ${name} and loading completion`,
+                    () => {
+                        const reports = urls.filter((uri) => uri.path === `/${name}`);
+                        const latest = reports.at(-1);
+                        const params = new URLSearchParams(latest?.query);
+                        return reports.length > previous &&
+                            ['css', 'image', 'fetch', 'direct'].every(
+                                (key) => params.get(key) === 'true',
+                            ) &&
+                            [...viewerManager.viewers.values()].some(
+                                (entry) => entry.panel === panels.at(-1) && !entry.loading,
+                            )
+                            ? latest
+                            : undefined;
+                    },
+                );
                 const dimensions = new URLSearchParams(uri.query);
                 assert.ok(
                     Number(dimensions.get('width')) > 0 && Number(dimensions.get('height')) > 0,
@@ -1012,14 +1254,15 @@ suite('HTML widget browser rendering', () => {
             panels.forEach((panel) => {
                 panel.dispose();
             });
-            await shutdownHtmlWidgetViewers();
+            await shutdownFixtureViewers(sandbox);
             session.unregisterSessionTransport(source);
             sandbox.restore();
             fs.rmSync(directory, { recursive: true, force: true });
         }
     });
-    test('registered native commands operate on HTML outputs received by the activated extension', async () => {
-        const sandbox = sinon.createSandbox();
+    test('registered native commands operate on HTML outputs received by the activated extension', async function () {
+        this.timeout(45000);
+        const sandbox = createFixtureSandbox();
         sandbox
             .stub(vscode.window, 'registerWebviewPanelSerializer')
             .returns({ dispose: sandbox.stub() });
@@ -1049,6 +1292,7 @@ suite('HTML widget browser rendering', () => {
                 const panel = createPanel(...args);
                 if (panel.viewType === 'r.htmlViewer') {
                     panels.push(panel);
+                    observeWidgetPanel(panel);
                     panel.webview.onDidReceiveMessage(
                         (message: { message?: string; generation?: number }) => {
                             if (
@@ -1111,7 +1355,7 @@ suite('HTML widget browser rendering', () => {
                 tempdir: directory,
                 wd: directory,
             });
-            await waitForValue(() => (attached ? true : undefined));
+            await waitForWidget('native session attachment', () => (attached ? true : undefined));
             const first = path.join(directory, 'first.html');
             const second = path.join(directory, 'second.html');
             fs.writeFileSync(
@@ -1123,7 +1367,7 @@ suite('HTML widget browser rendering', () => {
                 '<!doctype html><html><head></head><body>Native second</body></html>',
             );
             notify('webview', { url: first, title: 'First' });
-            const panel = await waitForValue(() =>
+            const panel = await waitForWidget('native first output panel', () =>
                 panels[0]?.webview.html.includes('Native first') ? panels[0] : undefined,
             );
             const run = async (
@@ -1133,8 +1377,10 @@ suite('HTML widget browser rendering', () => {
                 const generation = () =>
                     Number(/data-generation="(\d+)"/.exec(viewer.webview.html)?.[1]);
                 const ready = () => loaded.get(viewer) === generation();
-                await waitForValue(() => (ready() ? true : undefined));
                 await focusHtmlViewer(viewer);
+                await waitForWidget(`native ${action} readiness`, () =>
+                    ready() ? true : undefined,
+                );
                 const key = {
                     back: 'canGoBack',
                     forward: 'canGoForward',
@@ -1143,7 +1389,7 @@ suite('HTML widget browser rendering', () => {
                 }[action];
                 // A browser acknowledgement can precede the workbench's toolbar
                 // update. Wait for the native command to be enabled as well.
-                await waitForValue(() =>
+                await waitForWidget(`native ${action} toolbar context`, () =>
                     ready() && viewer.active && contexts.get(`r.htmlViewer.${key}`) === true
                         ? true
                         : undefined,
@@ -1152,7 +1398,7 @@ suite('HTML widget browser rendering', () => {
                 await vscode.commands.executeCommand(`r.htmlViewer.${action}`);
                 // Navigation must load a new document, rather than accepting the
                 // previous page's acknowledgement if the command was ignored.
-                await waitForValue(() =>
+                await waitForWidget(`native ${action} generation transition`, () =>
                     ready() && (action === 'info' || generation() > previousGeneration)
                         ? true
                         : undefined,
@@ -1160,7 +1406,7 @@ suite('HTML widget browser rendering', () => {
                 // Title changes reach the workbench asynchronously. Navigation
                 // preserves focus, so check the viewer's group even if another
                 // group becomes active before the next action refocuses it.
-                await waitForValue(() =>
+                await waitForWidget('native viewer focus', () =>
                     vscode.window.tabGroups.all.find(
                         (group) => group.viewColumn === viewer.viewColumn,
                     )?.activeTab?.label === viewer.title
@@ -1169,7 +1415,7 @@ suite('HTML widget browser rendering', () => {
                 );
             };
             notify('webview', { url: second, title: 'Second' });
-            await waitForValue(() =>
+            await waitForWidget('native second output', () =>
                 panel.webview.html.includes('Native second') ? true : undefined,
             );
             await run(panel, 'back');

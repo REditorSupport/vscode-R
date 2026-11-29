@@ -3,6 +3,7 @@
 import * as path from 'path';
 import * as crypto from 'node:crypto';
 import { getMigratedSetting } from './configuration';
+import { TOOL_MINIMUM_VERSIONS } from './toolVersions';
 import { isDeepStrictEqual } from 'util';
 
 import * as vscode from 'vscode';
@@ -17,6 +18,9 @@ import {
     deferWorkspaceRefresh,
     getGlobalPipePath,
     getSessConsentDirectory,
+    getToolConsentDirectory,
+    canPromptForJgdInstall,
+    canPromptForRStudioApiInstall,
     isTerminalClosed,
     removeTerminalDiscoveryFile,
     updateTerminalSessionDiscoveryFile,
@@ -26,7 +30,7 @@ import { config, delay, getRterm, getCurrentWorkspaceFolder, getRPathConfigEntry
 import { resolveBackend, jgdEnabled, CommonPlotManager } from './plotViewer';
 import { tryInteractiveExecution } from './interactive/executionTarget';
 import * as fs from 'fs';
-import * as yaml from 'js-yaml';
+import { loadRMarkdownYaml } from './rmarkdown/yaml';
 
 export let rTerm: vscode.Terminal | undefined = undefined;
 let rTermResource: vscode.Uri | undefined;
@@ -92,12 +96,6 @@ const terminalSends = new WeakMap<vscode.Terminal, Promise<void>>();
 let lastParamsRmdPath: string | undefined;
 let lastParamsRmdVersion: number | undefined;
 
-const rExprType = new yaml.Type('!r', {
-    kind: 'scalar',
-    construct: (data: string) => ({ __rExpr: data }),
-});
-const RMARKDOWN_SCHEMA = yaml.DEFAULT_SCHEMA.extend([rExprType]);
-
 function valueToR(val: unknown): string {
     if (val === null || val === undefined) {
         return 'NULL';
@@ -113,6 +111,12 @@ function valueToR(val: unknown): string {
     }
     if (typeof val === 'object' && val !== null && '__rExpr' in (val as Record<string, unknown>)) {
         return (val as { __rExpr: string }).__rExpr;
+    }
+    if (val instanceof Set) {
+        // js-yaml 5 represents !!set with Set instead of an object of nulls.
+        return valueToR(
+            Object.fromEntries(Array.from(val as Set<unknown>, (key) => [String(key), null])),
+        );
     }
     if (Array.isArray(val)) {
         return `c(${val.map(valueToR).join(', ')})`;
@@ -141,10 +145,7 @@ export function getRmdParamsCommand(document: vscode.TextDocument): string | und
     lastParamsRmdPath = filePath;
     lastParamsRmdVersion = document.version;
     try {
-        const frontmatter = yaml.load(match[1], { schema: RMARKDOWN_SCHEMA }) as Record<
-            string,
-            unknown
-        >;
+        const frontmatter = loadRMarkdownYaml(match[1]) as Record<string, unknown>;
         const params = frontmatter?.['params'] as Record<string, unknown> | undefined;
         if (!params || typeof params !== 'object') {
             return undefined;
@@ -312,12 +313,15 @@ export async function makeTerminalOptions(resource?: vscode.Uri): Promise<vscode
                 : {};
             const pipePath = await getGlobalPipePath();
             const consentDirectory = await getSessConsentDirectory();
+            const toolConsentDirectory = await getToolConsentDirectory();
+            const jgdCanPrompt = canPromptForJgdInstall(backend);
+            const rstudioapiCanPrompt = canPromptForRStudioApiInstall();
             discoveryFile = await createSessionDiscoveryFile(pipePath);
             const startupFile = `${discoveryFile}.startup`;
             const startupToken = crypto.randomBytes(16).toString('hex');
             const newRprofile = extensionContext.asAbsolutePath(path.join('R', 'profile.R'));
             const env: Record<string, string | null | undefined> = {
-                R_PROFILE_USER_OLD: process.env.R_PROFILE_USER,
+                R_PROFILE_USER_OLD: process.env.R_PROFILE_USER ?? null,
                 R_PROFILE_USER: newRprofile,
                 VSCODE_R_SESS_PKG_PATH: extensionContext.asAbsolutePath(
                     path.join('dist', 'resources', 'sess'),
@@ -339,6 +343,21 @@ export async function makeTerminalOptions(resource?: vscode.Uri): Promise<vscode
                 VSCODE_R_SESS_STARTUP_HELPER: extensionContext.asAbsolutePath(
                     path.join('R', 'terminal-startup.R'),
                 ),
+                VSCODE_R_TOOL_ROOT: extensionContext.globalStorageUri.fsPath,
+                VSCODE_R_TOOL_CONSENT_DIRECTORY: toolConsentDirectory,
+                VSCODE_R_TOOL_LIBRARY_HELPER: extensionContext.asAbsolutePath(
+                    path.join('R', 'tool-library.R'),
+                ),
+                VSCODE_R_TOOL_CONSENT_HELPER: extensionContext.asAbsolutePath(
+                    path.join('R', 'tool-consent.R'),
+                ),
+                VSCODE_R_TOOL_PREPARE_HELPER: extensionContext.asAbsolutePath(
+                    path.join('R', 'prepare-tools.R'),
+                ),
+                VSCODE_R_JGD_MINIMUM_VERSION: TOOL_MINIMUM_VERSIONS.jgd,
+                VSCODE_R_JGD_CAN_PROMPT: jgdCanPrompt ? 'TRUE' : 'FALSE',
+                VSCODE_R_RSTUDIOAPI_MINIMUM_VERSION: TOOL_MINIMUM_VERSIONS.rstudioapi,
+                VSCODE_R_RSTUDIOAPI_CAN_PROMPT: rstudioapiCanPrompt ? 'TRUE' : 'FALSE',
                 // Remove inherited endpoint overrides so the per-terminal discovery file
                 // remains authoritative, including after a VS Code window reload.
                 SESS_ENDPOINT: null,
@@ -680,7 +699,7 @@ async function sendToTerminal(
     validate?: () => void,
 ): Promise<void> {
     validate?.();
-    deferWorkspaceRefresh();
+    deferWorkspaceRefresh(term);
     if (config().get<boolean>('bracketedPaste')) {
         // Surround with ANSI control characters for bracketed paste mode
         text = `\x1b[200~${text}\x1b[201~`;

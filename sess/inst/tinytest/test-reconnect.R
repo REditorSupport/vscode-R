@@ -7,7 +7,7 @@ local({
   environment(env$.schedule_reconnect) <- env
   env$.reconnect_with_startup <- sess:::.reconnect_with_startup
   environment(env$.reconnect_with_startup) <- env
-  env$.transport_disconnect <- function(silent) {
+  env$.transport_disconnect <- function(silent, ...) {
     env$.sess_env$con <- NULL
     env$.sess_env$transport_generation <- env$.sess_env$transport_generation + 1L
   }
@@ -22,10 +22,12 @@ local({
     callback()
   }
   original_jgd <- Sys.getenv("JGD_SOCKET", unset = NA_character_)
-  on.exit({
-    if (is.na(original_jgd)) Sys.unsetenv("JGD_SOCKET") else
-      Sys.setenv(JGD_SOCKET = original_jgd)
-  }, add = TRUE)
+  on.exit(
+    {
+      if (is.na(original_jgd)) Sys.unsetenv("JGD_SOCKET") else Sys.setenv(JGD_SOCKET = original_jgd)
+    },
+    add = TRUE
+  )
   seen_jgd <- character()
   attempts <- list()
   succeed <- FALSE
@@ -42,10 +44,16 @@ local({
   }
   path <- tempfile()
   on.exit(unlink(path), add = TRUE)
-  settings <- list(path = path, endpoint = "old", options = list(
-    use_rstudioapi = FALSE, plot_backend = "httpgd",
-    attachment_id = "console_retry_1", auto_activate = FALSE
-  ))
+  settings <- list(
+    path = path,
+    endpoint = "old",
+    options = list(
+      use_rstudioapi = FALSE,
+      plot_backend = "httpgd",
+      attachment_id = "console_retry_1",
+      auto_activate = FALSE
+    )
+  )
   env$.schedule_reconnect(settings, schedule = schedule)
   tick() # Missing discovery file.
   writeLines("{", path)
@@ -85,8 +93,10 @@ local({
   for (socket in c("replacement-jgd", "")) {
     env$.sess_env$con <- NULL
     Sys.setenv(JGD_SOCKET = "dead-jgd")
-    writeLines(jsonlite::toJSON(list(version = 1L, endpoint = "new", jgdSocket = socket),
-                                auto_unbox = TRUE), path)
+    writeLines(
+      jsonlite::toJSON(list(version = 1L, endpoint = "new", jgdSocket = socket), auto_unbox = TRUE),
+      path
+    )
     env$.schedule_reconnect(settings, schedule = schedule)
     tick()
     expect_equal(tail(seen_jgd, 1L), if (nzchar(socket)) socket else "<unset>")
@@ -127,10 +137,33 @@ local({
   writeLines('{"version":1,"endpoint":"new","jgdSocket":"unused"}', path)
   env$.schedule_reconnect(native_settings, schedule = schedule)
   tick()
-  expect_equal(tail(attempts, 1L)[[1L]],
-               c(list(endpoint = "new"), native_options))
+  expect_equal(tail(attempts, 1L)[[1L]], c(list(endpoint = "new"), native_options))
   expect_equal(Sys.getenv("JGD_SOCKET"), "external-jgd")
   expect_equal(length(callbacks), 0L)
+
+  # A failed optional jgd preparation remains disabled for discovery retries.
+  denied_options <- list(
+    use_rstudioapi = FALSE,
+    plot_backend = "jgd",
+    attachment_id = "console_no_jgd",
+    auto_activate = FALSE,
+    allow_jgd = FALSE
+  )
+  denied_settings <- list(path = path, endpoint = "old", options = denied_options)
+  env$.sess_env$con <- NULL
+  Sys.setenv(JGD_SOCKET = "keep-this-socket")
+  writeLines(
+    jsonlite::toJSON(
+      list(version = 1L, endpoint = "new", jgdSocket = "replacement-jgd"),
+      auto_unbox = TRUE
+    ),
+    path
+  )
+  env$.schedule_reconnect(denied_settings, schedule = schedule)
+  tick()
+  expect_equal(tail(attempts, 1L)[[1L]], c(list(endpoint = "new"), denied_options))
+  expect_equal(Sys.getenv("JGD_SOCKET"), "keep-this-socket")
+  expect_identical(env$.sess_env$reconnect$options$allow_jgd, FALSE)
 
   # A registered notifier receives the replacement endpoint and owns the
   # setup callback. A same-process registration without a notifier fails closed.
@@ -165,5 +198,110 @@ local({
   env$.sess_env$transport_generation <- env$.sess_env$transport_generation + 1L
   tick() # Invalidate the retry without invoking setup.
   expect_equal(length(callbacks), 0L)
+})
 
+# Initial discovery retries belong only to a managed profile in this process.
+local({
+  env <- new.env(parent = asNamespace("sess"))
+  env$connect <- sess::connect
+  environment(env$connect) <- env
+  scheduled <- list()
+  env$.schedule_reconnect <- function(settings) {
+    scheduled[[length(scheduled) + 1L]] <<- settings
+  }
+  directory <- tempfile("revive-")
+  dir.create(directory)
+  discovery <- file.path(directory, "terminal.json")
+  socket <- if (.Platform$OS.type == "windows") {
+    paste0("\\\\?\\pipe\\vscode-r-", basename(directory))
+  } else {
+    file.path(directory, "r.sock")
+  }
+  original <- Sys.getenv(c("SESS_DISCOVERY_FILE", "SESS_ENDPOINT"), unset = NA_character_)
+  registration <- list(
+    file = paste0(discovery, ".startup"),
+    pid = Sys.getpid(),
+    endpoint = socket,
+    run = function(endpoint, setup) setup()
+  )
+  old <- options(vscodeR.terminalStartup = registration, warn = 2)
+  on.exit(
+    {
+      options(old)
+      for (key in names(original)) {
+        if (is.na(original[[key]])) {
+          Sys.unsetenv(key)
+        } else {
+          do.call(Sys.setenv, as.list(original[key]))
+        }
+      }
+      sess:::.transport_disconnect(silent = TRUE)
+      unlink(directory, recursive = TRUE)
+    },
+    add = TRUE
+  )
+  Sys.setenv(SESS_DISCOVERY_FILE = discovery)
+  Sys.unsetenv("SESS_ENDPOINT")
+  attempt <- function(...) {
+    capture.output(result <- env$connect(..., use_rstudioapi = FALSE, plot_backend = "native"))
+    expect_false(result)
+  }
+  attempt()
+  expect_length(scheduled, 1L)
+  expect_identical(scheduled[[1L]]$path, discovery)
+  expect_null(scheduled[[1L]]$endpoint)
+  expect_identical(scheduled[[1L]]$options$use_rstudioapi, FALSE)
+  expect_identical(scheduled[[1L]]$options$plot_backend, "native")
+  writeLines(jsonlite::toJSON(list(version = 1L, endpoint = socket), auto_unbox = TRUE), discovery)
+  attempt()
+  expect_length(scheduled, 2L)
+  expect_null(scheduled[[2L]]$endpoint)
+
+  # The current endpoint can be published before this profile even starts.
+  registration$endpoint <- "saved-endpoint"
+  notified <- NULL
+  registration$run <- function(endpoint, setup) {
+    notified <<- endpoint
+    setup()
+  }
+  options(vscodeR.terminalStartup = registration)
+  attempt()
+  expect_identical(notified, socket)
+  expect_length(scheduled, 3L)
+  # A direct attach, environment override, or inherited registration stays one-shot.
+  attempt(endpoint = socket)
+  Sys.setenv(SESS_ENDPOINT = socket)
+  attempt()
+  Sys.unsetenv("SESS_ENDPOINT")
+  registration$pid <- Sys.getpid() + 1L
+  options(vscodeR.terminalStartup = registration)
+  attempt()
+  expect_length(scheduled, 3L)
+
+  # If the first connection is lost during its attach write, it has never
+  # been ready. The same endpoint must still be eligible for exactly one retry.
+  registration$pid <- Sys.getpid()
+  registration$endpoint <- socket
+  options(vscodeR.terminalStartup = registration)
+  env$.transport_disconnect <- sess:::.transport_disconnect
+  environment(env$.transport_disconnect) <- env
+  env$notify_client <- function(...) {
+    env$.transport_disconnect(silent = TRUE, reconnect = TRUE)
+  }
+  server <- processx::conn_create_unix_socket(socket, encoding = "")
+  on.exit(try(close(server), silent = TRUE), add = TRUE)
+  attempt()
+  expect_length(scheduled, 4L)
+  expect_null(scheduled[[4L]]$endpoint)
+  expect_identical(scheduled[[4L]]$startup_run, registration$run)
+
+  # Replacing the managed registration cancels the original process's retry.
+  callbacks <- list()
+  retry <- sess:::.schedule_reconnect
+  environment(retry) <- env
+  retry(scheduled[[4L]], schedule = function(f, delay) callbacks[[length(callbacks) + 1L]] <<- f)
+  options(vscodeR.terminalStartup = NULL)
+  callbacks[[1L]]()
+  expect_length(callbacks, 1L)
+  expect_null(sess:::.sess_env$con)
 })
