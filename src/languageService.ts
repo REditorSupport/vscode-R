@@ -436,7 +436,7 @@ export class LanguageService implements Disposable {
                     const session = await createWebRLanguageSession({
                         baseUrl,
                         signal: client.startupSignal,
-                        loadAsset: cachedWebRAssets(extensionContext.globalStorageUri),
+                        loadAsset: cachedWebRAssets(extensionContext),
                     });
                     client.ownResource(() => session.close());
                     return createWebRMessageTransports(session);

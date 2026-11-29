@@ -44,9 +44,7 @@ export async function createWebRLanguageSession(options: {
             }
         }
         await runtime.FS.unlink('/tmp/pkg.tgz');
-        await runtime.evalRVoid(
-            '.libPaths(c("/language-library", .libPaths())); loadNamespace("collections")',
-        );
+        await runtime.evalRVoid('.libPaths(c("/language-library", .libPaths()))');
         if (
             await runtime.evalRBoolean('"run_embedded" %in% getNamespaceExports("languageserver")')
         ) {

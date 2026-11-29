@@ -2,6 +2,7 @@ export interface WebRAsset {
     name: string;
     url: string;
     sha256: string;
+    bundledPath?: string;
 }
 
 export type LoadWebRAsset = (

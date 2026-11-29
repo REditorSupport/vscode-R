@@ -12,8 +12,9 @@ one server and the first workspace folder supplies its runtime preference. With
 `r.lsp.multiServer = true`, each workspace folder uses its own preference. If an initialized webR worker
 stops, choose **Retry** to reopen the current documents with a new worker.
 
-The first webR session requires internet access to download the pinned runtime,
-language server and packages. Downloads are cached in extension storage. The
+The VSIX includes the Wasm languageserver package. The first webR session
+downloads its pinned runtime, supporting packages and development R modules.
+Downloads are cached in extension storage. The
 language worker analyzes the open editor buffers locally, including unsaved
 changes. Cross-file navigation and rename cover open documents in the same
 workspace. Package information reflects the packages installed in the worker.
