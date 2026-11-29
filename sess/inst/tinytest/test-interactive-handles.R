@@ -98,7 +98,7 @@ empty_errors <- vapply(
   logical(1L)
 )
 expect_identical(factor_values, length(wide_rows))
-expect_identical(missing_values, rep(c(TRUE, FALSE), length.out = length(wide_rows)))
+expect_identical(missing_values, rep_len(c(TRUE, FALSE), length(wide_rows)))
 expect_identical(row_labels, paste0("row-", wide_rows))
 expect_true(all(empty_errors))
 

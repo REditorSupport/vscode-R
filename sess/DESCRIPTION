@@ -38,6 +38,7 @@ Suggests:
     httpgd,
     jdv,
     jgd,
+    nanoarrow,
     R6,
     rstudioapi,
     S7,
