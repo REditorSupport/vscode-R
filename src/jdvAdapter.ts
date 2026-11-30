@@ -272,6 +272,7 @@ const ORDER_FILTER_OPTIONS = [
 ];
 // jdv implements only exact equality and inclusive ranges for integer64.
 const INT64_FILTER_OPTIONS = ['equals', 'inRange'];
+const BOOLEAN_FILTER_OPTIONS = ['true', 'false'];
 export const NA_FILTER_OPTION = 'jdvIsNa';
 export const NOT_NA_FILTER_OPTION = 'jdvNotNa';
 
@@ -451,9 +452,11 @@ export function gridColumnDefs(descriptor: JdvDescriptor): GridColumnDef[] {
                 filterOptions = ORDER_FILTER_OPTIONS;
                 break;
             case 'boolean':
-                // AG Grid's boolean data type supplies its own True/False filter.
+                // R logicals are TRUE, FALSE or NA; AG Grid's own boolean filter
+                // offers "blank" instead of NA, so the jdv operators are listed.
                 type = 'booleanColumn';
-                filter = true;
+                filter = 'agTextColumnFilter';
+                filterOptions = BOOLEAN_FILTER_OPTIONS;
                 break;
             case 'string':
             case 'categorical':
@@ -490,10 +493,6 @@ export function gridColumnDefs(descriptor: JdvDescriptor): GridColumnDef[] {
         }
         if (column.type === 'boolean') {
             def.cellDataType = 'boolean';
-            delete def.jdv;
-            if (!column.filterable) {
-                def.filter = false;
-            }
         }
         if (!filterEnabled) {
             delete def.jdv;

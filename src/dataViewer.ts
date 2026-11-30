@@ -210,14 +210,17 @@ export function getDataViewerScript(): string {
                 // jdv cells hold R-formatted display text, and R evaluates filters.
                 // Offer only the operators jdv implements for this column.
                 const customOption = (displayKey, displayName) => ({ displayKey, displayName, predicate: () => true, numberOfInputs: 0 });
+                const customOptionNames = { jdvIsEmpty: 'Is empty', jdvNotEmpty: 'Is not empty', true: 'True', false: 'False' };
                 const textOptions = column.jdv.filterOptions.map(option =>
-                    option === 'jdvIsEmpty' ? customOption(option, 'Is empty') :
-                    option === 'jdvNotEmpty' ? customOption(option, 'Is not empty') : option);
+                    Object.hasOwn(customOptionNames, option) ? customOption(option, customOptionNames[option]) : option);
                 const naOptions = column.jdv.naOptions ? [
                     { displayKey: 'jdvIsNa', displayName: 'Is NA', predicate: () => true, numberOfInputs: 0 },
                     { displayKey: 'jdvNotNa', displayName: 'Is not NA', predicate: () => true, numberOfInputs: 0 }
                 ] : [];
-                delete column.cellDataType;
+                // Logical cells hold true/false rather than display text.
+                if (column.type !== 'booleanColumn') {
+                    delete column.cellDataType;
+                }
                 if (column.type === 'bigintColumn') {
                     bigintFields.pop();
                 }

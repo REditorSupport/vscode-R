@@ -85,12 +85,7 @@ export function normalizeJdvDisplay(data: Record<string, unknown>): Record<strin
             ...rest,
             descriptor,
             ...(Object.keys(formattedColumns).length ? { formattedColumns } : {}),
-            // AG Grid supplies boolean filters itself; inline tables need explicit operators.
-            columns: gridColumnDefs(descriptor).map((column) =>
-                column.type === 'booleanColumn' && column.filter !== false
-                    ? { ...column, jdv: { filterOptions: ['true', 'false'] } }
-                    : column,
-            ),
+            columns: gridColumnDefs(descriptor),
             rows,
             totalRows,
             previewPartial: rows.length < Math.min(TABLE_PAGE_SIZE, totalRows),

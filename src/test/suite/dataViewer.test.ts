@@ -428,6 +428,14 @@ suite('Data viewer', () => {
                 filter: 'agTextColumnFilter',
                 jdv: { filterOptions: ['contains', 'jdvIsEmpty', 'jdvNotEmpty'], naOptions: true },
             },
+            {
+                field: '6',
+                headerName: 'flag',
+                type: 'booleanColumn',
+                cellDataType: 'boolean',
+                filter: 'agTextColumnFilter',
+                jdv: { filterOptions: ['true', 'false'], naOptions: true },
+            },
         ] as (ColDef & { jdv?: unknown })[];
         const bigintFields = viewer.script.prepareViewerColumns(jdvColumns);
         assert.strictEqual(bigintFields.length, 0);
@@ -453,6 +461,30 @@ suite('Data viewer', () => {
             'jdvIsNa',
             'jdvNotNa',
         ]);
+        // Logical columns use R's TRUE, FALSE and NA rather than AG Grid's "blank".
+        assert.deepStrictEqual(options(jdvColumns[5]), ['true', 'false', 'jdvIsNa', 'jdvNotNa']);
+        assert.strictEqual(jdvColumns[5].cellDataType, 'boolean');
+        // The vm context's arrays are copied before comparison, as in options().
+        const booleanOptions = (
+            jdvColumns[5].filterParams as {
+                filterOptions: {
+                    displayKey: string;
+                    displayName: string;
+                    numberOfInputs: number;
+                }[];
+            }
+        ).filterOptions.slice(0, 2);
+        assert.deepStrictEqual(
+            Array.from(booleanOptions, (option) => [
+                option.displayKey,
+                option.displayName,
+                option.numberOfInputs,
+            ]),
+            [
+                ['true', 'True', 0],
+                ['false', 'False', 0],
+            ],
+        );
         assert.strictEqual(
             (jdvColumns[0].filterParams as { inRangeInclusive: boolean }).inRangeInclusive,
             true,
@@ -473,8 +505,10 @@ suite('Data viewer', () => {
             (jdvColumns[3].filterParams as { includeTime: boolean }).includeTime,
             true,
         );
-        for (const column of jdvColumns) {
+        for (const column of jdvColumns.slice(0, 5)) {
             assert.strictEqual(column.cellDataType, undefined);
+        }
+        for (const column of jdvColumns) {
             assert.strictEqual(column.jdv, undefined);
         }
     });

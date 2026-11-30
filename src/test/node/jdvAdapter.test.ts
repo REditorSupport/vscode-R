@@ -508,6 +508,27 @@ suite('jdv adapter', () => {
         });
     });
 
+    test('offers TRUE, FALSE and NA, not blank, for logical columns', () => {
+        const column = {
+            position: 0,
+            name: 'flag',
+            type: 'boolean',
+            native_type: ['logical'],
+            sortable: true,
+            filterable: true,
+        };
+        const def = gridColumnDefs(parseDescriptor({ ...grid, ncol: 1, columns: [column] }))[1];
+        assert.equal(def.filter, 'agTextColumnFilter');
+        assert.equal(def.cellDataType, 'boolean');
+        assert.deepEqual(def.jdv, { filterOptions: ['true', 'false'], naOptions: true });
+        // As for other types, a column without value filters keeps the NA operators.
+        const unfilterable = gridColumnDefs(
+            parseDescriptor({ ...grid, ncol: 1, columns: [{ ...column, filterable: false }] }),
+        )[1];
+        assert.equal(unfilterable.filter, 'agTextColumnFilter');
+        assert.deepEqual(unfilterable.jdv, { filterOptions: [], naOptions: true });
+    });
+
     test('converts date, datetime and integer64 operands', () => {
         assert.deepEqual(
             toJdvFilter(
