@@ -186,9 +186,7 @@ export async function createWebRLanguageSession(
                 }
             }
             await runtime.FS.unlink('/tmp/pkg.tgz');
-            await runtime.evalRVoid(
-                '.libPaths(c("/language-library", .libPaths())); loadNamespace("collections")',
-            );
+            await runtime.evalRVoid('.libPaths(c("/language-library", .libPaths()))');
             if (packageSource) {
                 // Additional dependencies such as jsonlite and withr can first be
                 // used after initialization. Resolve them all against our pinned
