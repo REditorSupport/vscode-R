@@ -612,6 +612,9 @@ export class LanguageService implements Disposable {
                         folder?.uri ?? document.uri,
                         target,
                     );
+                    if (this.clients.has(key)) {
+                        clientTargets.set(key, target);
+                    }
                 }
                 return;
             }
@@ -636,6 +639,9 @@ export class LanguageService implements Disposable {
                         folder?.uri ?? document.uri,
                         target,
                     );
+                    if (this.clients.has(key)) {
+                        clientTargets.set(key, target);
+                    }
                 }
                 return;
             }
@@ -777,10 +783,9 @@ export class LanguageService implements Disposable {
                             await this.stopClient(client);
                         }
                     }
+                    // A reused client still belongs to its original owner. Only
+                    // creating the client above establishes a new binding.
                     await didOpenTextDocument(document);
-                    if (this.clients.has(key)) {
-                        clientTargets.set(key, target);
-                    }
                 } catch (error) {
                     this.outputChannel.appendLine(
                         `Failed to start language server: ${String(error)}`,
