@@ -63,6 +63,13 @@ export class SessionAgent {
     private unsubscribe: () => void;
     private servers: net.Server[] = [];
     private frontendRequests = new Map<number, string>();
+    /**
+     * jdv handles whose release a controller requested while R was busy, with
+     * the number of failed attempts to release each.
+     */
+    private readonly pendingHandleCloses = new Map<string, number>();
+    private closingHandles = false;
+    private handleCloseTimer?: NodeJS.Timeout;
     private nextRequest = 1;
     private queue: string[] = [];
     private current?: string;
@@ -289,6 +296,9 @@ export class SessionAgent {
             this.manifest.ended ??= Date.now();
             this.cancelQueued();
             this.input = undefined;
+            // The handles ended with R.
+            this.pendingHandleCloses.clear();
+            clearTimeout(this.handleCloseTimer);
         }
         this.saveManifest();
         this.event('state', {
@@ -635,6 +645,14 @@ export class SessionAgent {
                     this.requireControl(client);
                 }
                 if (this.current) {
+                    // A cleared output must not keep its value alive. R releases
+                    // the handle once it is idle, before the next cell runs.
+                    const handle = object(params.params ?? {}).handle_id;
+                    if (method === 'jdv_handle_close' && typeof handle === 'string') {
+                        this.pendingHandleCloses.set(handle, 0);
+                        result = true;
+                        break;
+                    }
                     throw new Error('R is busy; cached data remains available. Retry when idle.');
                 }
                 result = await this.backend.inspect({
@@ -1027,24 +1045,46 @@ export class SessionAgent {
         }
     }
 
-    private async pump(): Promise<void> {
+    private async pump(closeHandles = true): Promise<void> {
         if (
             this.stopped ||
             this.stopping ||
             !this.backendReady ||
             this.dispatching ||
+            this.closingHandles ||
             this.redispatchTimer ||
             this.current ||
-            !this.queue.length ||
             this.manifest.status === 'exited' ||
             this.manifest.status === 'unknown'
         ) {
             return;
         }
+        if (closeHandles && this.pendingHandleCloses.size) {
+            this.closingHandles = true;
+            try {
+                await this.closePendingHandles();
+            } finally {
+                this.closingHandles = false;
+            }
+            // A release that failed is retried shortly, or before the next cell,
+            // but not at once, so that it cannot hold up the queue.
+            if (this.pendingHandleCloses.size && !this.stopped && !this.exited()) {
+                clearTimeout(this.handleCloseTimer);
+                this.handleCloseTimer = setTimeout(() => {
+                    this.handleCloseTimer = undefined;
+                    void this.pump();
+                }, 1000);
+            }
+            void this.pump(false);
+            return;
+        }
+        if (!this.queue.length) {
+            return;
+        }
         const id = this.queue.shift()!;
         const record = this.journal.executions.get(id)!;
         if (record.state !== 'queued') {
-            void this.pump();
+            void this.pump(closeHandles);
             return;
         }
         this.current = id;
@@ -1099,6 +1139,30 @@ export class SessionAgent {
             settled();
             if (!this.current) {
                 void this.pump();
+            }
+        }
+    }
+
+    private async closePendingHandles(): Promise<void> {
+        for (const [handle, failures] of Array.from(this.pendingHandleCloses)) {
+            if (this.stopped || this.exited()) {
+                return;
+            }
+            try {
+                await this.backend.inspect({
+                    method: 'jdv_handle_close',
+                    params: { handle_id: handle },
+                    timeout: 5000,
+                });
+                this.pendingHandleCloses.delete(handle);
+            } catch {
+                // Closing is idempotent. A handle that keeps failing is left to
+                // the bounded handle registry in R and to the end of the session.
+                if (failures + 1 >= 3) {
+                    this.pendingHandleCloses.delete(handle);
+                } else if (this.pendingHandleCloses.has(handle)) {
+                    this.pendingHandleCloses.set(handle, failures + 1);
+                }
             }
         }
     }
@@ -1205,6 +1269,7 @@ export class SessionAgent {
         this.unsubscribe();
         clearTimeout(this.externalTimer);
         clearTimeout(this.redispatchTimer);
+        clearTimeout(this.handleCloseTimer);
         this.assets.close();
         for (const client of this.clients) {
             client.socket.destroy();

@@ -969,6 +969,115 @@ suite('Interactive backend contract', function () {
             observer.close();
         }
     });
+    test('releases jdv handles closed while R is busy before the next cell runs', async () => {
+        const requests: InspectionRequest[] = [];
+        backend.inspectResult = (request) => {
+            requests.push(request);
+            return Promise.resolve(true);
+        };
+        const running = await submit();
+        backend.emit({ type: 'started', executionId: running });
+        const closed = () => requests.filter((request) => request.method === 'jdv_handle_close');
+        let closedAtDispatch: number | undefined;
+        backend.dispatchResult = () => {
+            closedAtDispatch = closed().length;
+            return Promise.resolve();
+        };
+        const queued = await submit();
+        // Reading a page still waits for R; only the release is accepted.
+        await assert.rejects(
+            client.request('inspect', {
+                method: 'jdv_handle_request',
+                params: { handle_id: 'h1', method: 'grid/rows', params: {} },
+            }),
+            /R is busy/,
+        );
+        assert.strictEqual(
+            await client.request('inspect', {
+                method: 'jdv_handle_close',
+                params: { handle_id: 'h1' },
+            }),
+            true,
+        );
+        assert.deepStrictEqual(requests, []);
+        backend.emit({ type: 'finished', executionId: running, state: 'success' });
+        await until(() => backend.submissions.length === 2);
+        assert.strictEqual(backend.submissions[1].id, queued);
+        assert.deepStrictEqual(
+            closed().map((request) => request.params),
+            [{ handle_id: 'h1' }],
+        );
+        // The release reached R before the queued cell was sent.
+        assert.strictEqual(closedAtDispatch, 1);
+    });
+    test('retries a failed release at the next opportunity and waits for each release', async () => {
+        const closes: string[] = [];
+        let failNext = true;
+        let held: (() => void) | undefined;
+        backend.inspectResult = (request) => {
+            if (request.method !== 'jdv_handle_close') {
+                return Promise.resolve({});
+            }
+            closes.push(String(request.params.handle_id));
+            if (failNext) {
+                failNext = false;
+                return Promise.reject(new Error('socket timed out'));
+            }
+            return new Promise((resolve) => {
+                held = () => resolve(true);
+            });
+        };
+        const busy = async (): Promise<string> => {
+            const id = await submit();
+            await until(() => backend.submissions.some((submission) => submission.id === id));
+            backend.emit({ type: 'started', executionId: id });
+            return id;
+        };
+        const close = () =>
+            client.request('inspect', { method: 'jdv_handle_close', params: { handle_id: 'h1' } });
+        const running = await busy();
+        assert.strictEqual(await close(), true);
+        backend.emit({ type: 'finished', executionId: running, state: 'success' });
+        await until(() => closes.length === 1);
+        // The failed release is retried before the next cell, which waits until
+        // R has answered it.
+        const queued = await submit();
+        await until(() => closes.length === 2);
+        assert.deepStrictEqual(closes, ['h1', 'h1']);
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        assert.strictEqual(backend.submissions.length, 1);
+        held!();
+        await until(() => backend.submissions.length === 2);
+        assert.strictEqual(backend.submissions[1].id, queued);
+    });
+    test('retries a failed release while R stays idle', async () => {
+        let closes = 0;
+        backend.inspectResult = (request) => {
+            if (request.method !== 'jdv_handle_close') {
+                return Promise.resolve({});
+            }
+            closes++;
+            return closes === 1
+                ? Promise.reject(new Error('socket timed out'))
+                : Promise.resolve(true);
+        };
+        const running = await submit();
+        await until(() => backend.submissions.length === 1);
+        backend.emit({ type: 'started', executionId: running });
+        assert.strictEqual(
+            await client.request('inspect', {
+                method: 'jdv_handle_close',
+                params: { handle_id: 'h1' },
+            }),
+            true,
+        );
+        backend.emit({ type: 'finished', executionId: running, state: 'success' });
+        await until(() => closes === 1);
+        await until(() => closes === 2);
+        // A release that succeeded is not sent again.
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        assert.strictEqual(closes, 2);
+    });
     test('expires runtime requests in replay and translates opaque reply IDs', async () => {
         backend.emit({ type: 'clientRequest', id: 'backend-opaque', method: 'choose', params: {} });
         await until(() => events.some((event) => event.type === 'clientRequest'));
