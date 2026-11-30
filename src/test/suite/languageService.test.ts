@@ -582,7 +582,12 @@ suite('Language service for bound Interactive documents', () => {
                 );
             const wasm = session('lsp-test-webr', 'webr');
             const native = session('lsp-test-arf', 'arf');
-            updateSessionLanguageEnvironment(native, process.execPath, [
+            // Older Windows sessions already on disk omitted .exe in their ready metadata.
+            const reportedPath =
+                process.platform === 'win32'
+                    ? process.execPath.replace(/\.exe$/i, '')
+                    : process.execPath;
+            updateSessionLanguageEnvironment(native, reportedPath, [
                 path.join(os.tmpdir(), 'first-library'),
             ]);
             const languageService = new LanguageService();
@@ -680,7 +685,6 @@ suite('Language service for bound Interactive documents', () => {
                 opened.dispose();
                 unregisterSessionTransport(wasm);
                 unregisterSessionTransport(native);
-                opened.dispose();
                 sandbox.restore();
             }
         });

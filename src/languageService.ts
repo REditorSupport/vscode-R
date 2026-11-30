@@ -822,8 +822,6 @@ export class LanguageService implements Disposable {
                             await this.stopClient(client);
                         }
                     }
-                    // A reused client still belongs to its original owner. Only
-                    // creating the client above establishes a new binding.
                     await didOpenTextDocument(document);
                 } catch (error) {
                     this.outputChannel.appendLine(
