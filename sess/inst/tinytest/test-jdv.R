@@ -53,12 +53,8 @@ local({
     messages <- strsplit(processx::conn_read_chars(pipe[[1L]]), "\n", fixed = TRUE)[[1L]]
     lapply(messages[nzchar(messages)], jsonlite::fromJSON, simplifyVector = FALSE)
   }
-  used_sess_viewer <- function() {
-    any(vapply(
-      read_messages(),
-      function(message) identical(message$method, "dataview"),
-      logical(1L)
-    ))
+  used_sess_viewer <- function(messages = read_messages()) {
+    any(vapply(messages, function(message) identical(message$method, "dataview"), logical(1L)))
   }
 
   sample <- data.frame(x = c(2, 1, NA), y = c("b", "a", "c"))
@@ -134,7 +130,8 @@ local({
   unlockBinding("request_client", ns)
   assign("request_client", original_request_client, envir = ns)
   lockBinding("request_client", ns)
-  messages <- local({
+  # Open `sample` through a workspace_view socket request; return what sess sent.
+  view_from_workspace <- function() {
     workspace_name <- basename(tempfile("jdv_workspace_"))
     assign(workspace_name, sample, envir = .GlobalEnv)
     # connect() sets the directory that request IDs are made in.
@@ -159,7 +156,8 @@ local({
       auto_unbox = TRUE
     )))
     read_messages()
-  })
+  }
+  messages <- view_from_workspace()
   reply <- Filter(function(message) identical(message$id, "workspace-view"), messages)
   expect_identical(length(reply), 1L)
   expect_true(isTRUE(reply[[1L]]$result))
@@ -419,6 +417,32 @@ local({
     tail(vapply(opens(), function(message) message$params$title, ""), 1L),
     "interactive explicit"
   )
+
+  # While sess answers a socket request, a session that only this client
+  # controls keeps its connection. An Interactive session falls back to the sess
+  # viewer instead: another client may have taken control, and the reply that
+  # names its viewer host could not be read.
+  unlockBinding("request_client", ns)
+  assign("request_client", original_request_client, envir = ns)
+  lockBinding("request_client", ns)
+  read_messages()
+  opened_before <- length(opens())
+  lines_before <- length(host_messages(0L))
+  expect_false(used_sess_viewer(view_from_workspace()))
+  host_messages(lines_before + 1L)
+  expect_identical(length(opens()), opened_before + 1L)
+  local({
+    # Interactive notifications do not use this pipe, so the decision is checked.
+    on.exit({
+      runtime$interactive_connected <- FALSE
+      runtime$answering_request <- NULL
+    })
+    runtime$interactive_connected <- TRUE
+    runtime$answering_request <- TRUE
+    expect_false(sess:::.jdv_connect())
+  })
+  expect_identical(jdv::jdv_connection()$address, address)
+  stub_address(address)
 
   # Releasing the runtime closes the connection that sess opened.
   sess:::.jdv_release()

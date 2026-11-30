@@ -1152,6 +1152,87 @@ huge`);
         }
     });
 
+    test('opens jdv views at the viewer host of the client that took control', async function () {
+        if (!(await jdvAvailable())) {
+            this.skip();
+            return;
+        }
+        const opened: { host: string; title: unknown }[] = [];
+        const createHost = (name: string) =>
+            JdvHost.create({
+                viewOpen: (_peer, params) => {
+                    opened.push({ host: name, title: params.title });
+                },
+                viewClosed: () => undefined,
+                viewUpdateFailed: () => undefined,
+                viewTracking: () => undefined,
+                disconnected: () => undefined,
+            });
+        const openedAt = async (title: string): Promise<string | undefined> => {
+            await until(() => opened.some((open) => open.title === title));
+            return opened.find((open) => open.title === title)?.host;
+        };
+        const first = await createHost('first');
+        const second = await createHost('second');
+        // Each client answers `jdv/address` with its own listener; the agent accepts
+        // only the controller's reply.
+        const answer =
+            (agentClient: AgentClient, host: JdvHost) =>
+            (event: SessionEvent): void => {
+                if (event.type === 'clientRequest' && event.data.method === 'jdv/address') {
+                    void agentClient
+                        .request('clientReply', {
+                            id: event.data.id,
+                            result: { address: host.address },
+                        })
+                        .catch(() => undefined);
+                }
+            };
+        client.on('event', answer(client, first));
+        const observer = new AgentClient(manifest);
+        try {
+            await observer.connect();
+            observer.on('event', answer(observer, second));
+            await observer.subscribe(0);
+            const id = await submit(
+                'controlled <- list(df = data.frame(z = 1:3)); utils::View(controlled$df, "before handoff"); controlled',
+            );
+            assert.strictEqual((await finished(id)).state, 'success');
+            assert.strictEqual(await openedAt('before handoff'), 'first');
+            const output = events.find(
+                (event) => event.executionId === id && event.data.kind === 'list',
+            );
+            assert.ok(output);
+
+            // The first view after each handoff goes to the new controller, both
+            // from View() in a cell and from an inline output.
+            assert.strictEqual(await observer.request('claim', { force: true }), true);
+            const viewed = randomUUID();
+            await observer.request('submit', {
+                submission: { id: viewed, code: 'utils::View(controlled$df, "after handoff")' },
+            });
+            assert.strictEqual((await finished(viewed)).state, 'success');
+            assert.strictEqual(await openedAt('after handoff'), 'second');
+
+            assert.strictEqual(await client.request('claim', { force: true }), true);
+            const reopened = await inspect({
+                method: 'jdv_open_viewer',
+                params: {
+                    handle_id: output.data.handleId,
+                    path: [{ type: 'index', index: 1 }],
+                    title: 'after handing back',
+                    address: first.address,
+                },
+            });
+            assert.strictEqual(reopened as unknown, true);
+            assert.strictEqual(await openedAt('after handing back'), 'first');
+        } finally {
+            observer.close();
+            first.dispose();
+            second.dispose();
+        }
+    });
+
     test('opens nested and root jdv handles without dispatching list subsetting methods', async function () {
         if (!(await jdvAvailable())) {
             this.skip();

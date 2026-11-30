@@ -1494,7 +1494,10 @@ handle_dataview_dispose <- function(params) {
     package_version(getNamespaceVersion("jdv")) >= .jdv_min_version
 }
 
-# Make sure jdv has a persistent connection to this session's viewer host.
+# Make sure jdv has a persistent connection to the viewer host of the client
+# that controls this session now. Control can move to another client, so the
+# host is resolved for every view, and a connection that sess opened to another
+# host is replaced.
 # Returns FALSE, leaving the user's own jdv state untouched, when the sess data
 # viewer should be used instead: jdv is missing, too old or opted out, VS Code
 # offers no transport, or jdv is already connected elsewhere or owned by an
@@ -1509,21 +1512,30 @@ handle_dataview_dispose <- function(params) {
   tryCatch(
     {
       connection <- jdv::jdv_connection()
-      if (identical(connection$state, "connected")) {
-        return(
-          is.character(.sess_env$jdv_address) &&
-            identical(connection$address, .sess_env$jdv_address)
-        )
-      }
-      if (!identical(connection$state, "disconnected")) {
+      owned <- identical(connection$state, "connected") &&
+        is.character(.sess_env$jdv_address) &&
+        identical(connection$address, .sess_env$jdv_address)
+      if (!owned && !identical(connection$state, "disconnected")) {
         return(FALSE)
       }
       # Callers that cannot wait for a reply (an inspection being answered) pass it in.
       if (is.null(address)) {
+        # While R answers a VS Code request, the reply could not be read. Only a
+        # session that no other client can take control of keeps the connection
+        # that sess already has.
+        if (isTRUE(.sess_env$answering_request)) {
+          return(owned && !isTRUE(.sess_env$interactive_connected))
+        }
         address <- request_client("jdv/address")$address
       }
       if (!is.character(address) || length(address) != 1L || is.na(address) || !nzchar(address)) {
         return(FALSE)
+      }
+      if (owned) {
+        if (identical(address, connection$address)) {
+          return(TRUE)
+        }
+        .jdv_release()
       }
       # An explicit address leaves discovery.json and the `jdv.address` option of
       # other jdv hosts the user may run alone.
