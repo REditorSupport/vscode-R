@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import { load } from 'cheerio/slim';
 import { AssetStore } from '../../interactive/assets';
 import { maxHtmlBytes, validateHtmlBundle, type HtmlBundle } from '../../interactive/htmlBundle';
+import { prepareNodeWebR } from '../../webr/nodeRuntime';
 import { webRWidgetHtml } from '../../webr/widgetHtml';
 import { widgetRunner } from '../../webr/widget';
 
@@ -72,11 +73,18 @@ suite('webR HTML widgets', () => {
     test('worker capture rejects mounted or linked content and enforces its per-cell budget before sending', async function () {
         this.timeout(30000);
         const { WebR } = await import('webr');
-        const runtime = new WebR({ baseUrl: path.dirname(require.resolve('webr')) + path.sep });
-        const project = fs.mkdtempSync(path.join(os.tmpdir(), 'webr-widget-project-'));
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'webr-widget # '));
+        const project = path.join(root, 'project');
+        let closeWorker: (() => void) | undefined;
         const call = `function(dir, id = 1L) webr::eval_js(paste0("globalThis.Module.vscodeRWidget(",
             encodeString(dir, quote='"'), ",", id, ")"))`;
         try {
+            const baseUrl = await prepareNodeWebR(root, (stage) =>
+                fs.promises.cp(path.dirname(require.resolve('webr')), stage, { recursive: true }),
+            );
+            const runtime = new WebR({ baseUrl });
+            closeWorker = () => runtime.close();
+            fs.mkdirSync(project);
             fs.writeFileSync(path.join(project, 'private.R'), 'project data');
             await runtime.init();
             await runtime.FS.mkdir('/project');
@@ -104,8 +112,8 @@ suite('webR HTML widgets', () => {
             assert.match(await send('/widget'), /5000 file limit/);
             assert.equal(await runtime.evalRBoolean('!nzchar((' + call + ')("/widget",2L))'), true);
         } finally {
-            runtime.close();
-            fs.rmSync(project, { recursive: true, force: true });
+            closeWorker?.();
+            fs.rmSync(root, { recursive: true, force: true });
         }
     });
 });
