@@ -283,6 +283,55 @@ suite('Session Connection Lifecycle API', () => {
         assert.notStrictEqual(newReference.connectionId, oldReference.connectionId);
     });
 
+    test('writes the attach acknowledgement before publishing the session', async () => {
+        const id = 'attach-ack-order';
+        const processId = deferred<number>();
+        const discovering = deferred<void>();
+        terminals.value([
+            {
+                get processId() {
+                    discovering.resolve();
+                    return processId.promise;
+                },
+            },
+        ]);
+        const frames: Record<string, unknown>[] = [];
+        let reply: Promise<unknown> | undefined;
+        const subscription = session.onDidChangeSessionConnection((change) => {
+            if (change.kind === 'connected' && change.session.sessionId === id) {
+                reply = session.sessionRequest({ method: 'plot_latest' }, id);
+                void reply.catch(() => undefined);
+            }
+        });
+        try {
+            const socket = await connections.startAttach(
+                id,
+                55159,
+                os.hostname(),
+                undefined,
+                (message) => frames.push(message),
+            );
+            await discovering.promise;
+            await connections.waitForAttach(socket);
+            const request = await waitForValue(() =>
+                frames.find((frame) => frame.method === 'plot_latest'),
+            );
+            assert.deepStrictEqual(frames[0], {
+                jsonrpc: '2.0',
+                id: 'attach-test',
+                result: { jdv: null },
+            });
+            socket.emit(
+                'data',
+                Buffer.from(JSON.stringify({ id: request.id, result: 'plot' }) + '\n'),
+            );
+            assert.strictEqual(await reply, 'plot');
+        } finally {
+            processId.resolve(55159);
+            subscription.dispose();
+        }
+    });
+
     test('plot notifications arriving during native terminal discovery are shown for the connected session', async () => {
         const processId = deferred<number>();
         const discovering = deferred<void>();

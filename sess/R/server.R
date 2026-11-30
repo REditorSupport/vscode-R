@@ -90,13 +90,14 @@ connect <- function(
   # endpoints from the generated attach script. Never redirect an unrelated client.
   discovery <- if (nzchar(discovery_file)) .read_discovery(discovery_file) else NULL
   endpoint <- if (managed_startup) discovery$endpoint %||% "" else .resolve_endpoint(endpoint)
+  reconnect_settings <- NULL
   if (managed_startup || (!is.null(discovery) && identical(discovery$endpoint, endpoint))) {
     .configure_discovery_jgd(discovery, allow_jgd && plot_backend %in% c("auto", "jgd"))
-    .sess_env$reconnect <- list(
+    reconnect_settings <- list(
       path = discovery_file,
       # The first handshake can lose its socket during the attach write or poll.
       # Until startup succeeds, even the same endpoint is eligible for retry.
-      endpoint = if (managed_startup) NULL else endpoint,
+      endpoint = NULL,
       startup_run = if (managed_startup) registration$run,
       options = list(
         use_rstudioapi = use_rstudioapi,
@@ -109,10 +110,11 @@ connect <- function(
     )
   }
 
+  rejected <- FALSE
   retry_startup <- function() {
     if (managed_startup) {
       message("[sess] Waiting for VS Code to accept the terminal connection.")
-      .schedule_reconnect(.sess_env$reconnect)
+      .schedule_reconnect(reconnect_settings)
     }
     invisible(FALSE)
   }
@@ -152,27 +154,49 @@ connect <- function(
       }
     )
     if (is.null(con)) {
-      return(retry_startup())
+      return(FALSE)
     }
 
     .sess_env$con <- con
+    generation <- .sess_env$transport_generation
+    .sess_env$attaching_generation <- generation
+    current <- function() {
+      identical(.sess_env$con, con) && identical(.sess_env$transport_generation, generation)
+    }
+    success <- FALSE
+    on.exit({
+      if (!success && current()) {
+        .transport_disconnect(silent = TRUE, preserve_plots = TRUE)
+      }
+    })
 
-    # session_id is stable across reconnects during this R process lifetime.
-    notify_client("attach", .session_attach_metadata())
-
-    if (is.null(.sess_env$con)) {
+    id <- basename(tempfile("attach_", tmpdir = .sess_env$tempdir))
+    if (
+      !ipc_write(
+        list(jsonrpc = "2.0", id = id, method = "attach", params = .session_attach_metadata()),
+        disconnect_on_error = FALSE
+      )
+    ) {
+      return(FALSE)
+    }
+    acknowledgement <- .await_attach(con, id)
+    if (!identical(acknowledgement$status, "accepted")) {
+      rejected <<- identical(acknowledgement$status, "rejected")
+      if (rejected) {
+        print_async_msg(paste0(
+          "[sess] VS Code rejected the session attachment: ",
+          acknowledgement$message
+        ))
+        signalCondition(structure(
+          list(message = acknowledgement$message),
+          class = c("sess_attach_rejected", "condition")
+        ))
+      } else if (!identical(.sess_env$reconnecting, "startup")) {
+        print_async_msg(paste0("[sess] ", acknowledgement$message))
+      }
       return(FALSE)
     }
 
-    if (!isTRUE(getOption("sess.quiet"))) {
-      print_async_msg("[sess] Connected to VS Code")
-    }
-
-    # Start the polling loop
-    poll_connection(.sess_env$transport_generation)
-    if (is.null(.sess_env$con)) {
-      return(FALSE)
-    }
     if (is.na(use_rstudioapi)) {
       use_rstudioapi <- TRUE
     }
@@ -202,25 +226,42 @@ connect <- function(
           conditionMessage(e),
           call_suffix
         )
-        .transport_disconnect(silent = TRUE)
         stop(e)
       },
       finally = {
         .sess_env$runtime_start_phase <- NULL
       }
     )
-    if (!is.null(.sess_env$con) && managed_startup) {
-      .sess_env$reconnect$endpoint <- discovery_endpoint
-      .sess_env$reconnect$startup_run <- NULL
+    if (!current()) {
+      return(FALSE)
     }
-    invisible(!is.null(.sess_env$con))
+    .sess_env$read_buffer <- acknowledgement$tail
+    poll_connection(generation, acknowledgement$lines)
+    if (!current()) {
+      return(FALSE)
+    }
+    .sess_env$attaching_generation <- NULL
+    if (is.null(.sess_env$reconnecting) && !is.null(reconnect_settings)) {
+      reconnect_settings$endpoint <- discovery_endpoint
+      reconnect_settings$startup_run <- NULL
+      .sess_env$reconnect <- reconnect_settings
+    }
+    success <- TRUE
+    if (!isTRUE(getOption("sess.quiet"))) {
+      print_async_msg("[sess] Connected to VS Code")
+    }
+    invisible(TRUE)
   }
-  if (managed_startup && !identical(registration$endpoint, discovery_endpoint)) {
-    # The editor replaced discovery before the revived profile reached sess.
+  attached <- if (managed_startup && !identical(registration$endpoint, discovery_endpoint)) {
     # Publish readiness for the actual endpoint, superseding the saved attempt.
-    return(.reconnect_with_startup(discovery_endpoint, do_connect))
+    .reconnect_with_startup(discovery_endpoint, do_connect)
+  } else {
+    do_connect()
   }
-  do_connect()
+  if (!isTRUE(attached) && !rejected) {
+    return(retry_startup())
+  }
+  invisible(isTRUE(attached))
 }
 
 # Resolve the direct argument, environment variables, then discovery data.
@@ -354,7 +395,7 @@ connect <- function(
     host <- ""
   }
   metadata <- list(
-    protocol_version = 2L,
+    protocol_version = 3L,
     interactive_token = .sess_env$interactive_token,
     sess_version = as.character(utils::packageVersion("sess")),
     session_id = .session_id(),
@@ -431,24 +472,28 @@ connect <- function(
           isTRUE(allow_jgd) && settings$options$plot_backend %in% c("auto", "jgd")
         )
         .sess_env$reconnecting <- if (is.null(settings$endpoint)) "startup" else TRUE
-        tryCatch(
+        rejected <- FALSE
+        attached <- tryCatch(
           .reconnect_with_startup(endpoint, function() {
-            do.call(connect, c(list(endpoint = endpoint), settings$options))
+            withCallingHandlers(
+              do.call(connect, c(list(endpoint = endpoint), settings$options)),
+              sess_attach_rejected = function(e) rejected <<- TRUE
+            )
           }),
           error = function(e) message("[sess] Reconnection failed: ", conditionMessage(e)),
           finally = {
             .sess_env$reconnecting <- NULL
           }
         )
-        if (!is.null(.sess_env$con)) {
+        if (isTRUE(attached)) {
           settings$endpoint <- endpoint
           settings$startup_run <- NULL
           .sess_env$reconnect <- settings
           return(invisible(NULL))
         }
-        # An attach write/poll failure may itself have queued a retry. Cancel it
-        # before scheduling our retry so there is only one pending chain.
-        .transport_disconnect(silent = TRUE, preserve_plots = TRUE)
+        if (rejected || !is.null(.sess_env$con)) {
+          return(invisible(NULL))
+        }
       }
       next_delay <- if (is.null(settings$endpoint)) min(delay * 2, 8) else 1
       .schedule_reconnect(settings, .sess_env$transport_generation, schedule, next_delay)
@@ -473,6 +518,7 @@ connect <- function(
 .transport_disconnect <- function(silent = FALSE, reconnect = FALSE, preserve_plots = FALSE) {
   con <- .sess_env$con
   settings <- .sess_env$reconnect
+  .sess_env$attaching_generation <- NULL
   .sess_env$reconnect <- NULL
   .sess_env$con <- NULL
   .sess_env$transport_generation <- if (is.null(.sess_env$transport_generation)) {
@@ -496,6 +542,15 @@ connect <- function(
   invisible(NULL)
 }
 
+# Startup and reconnect callers own retries until attach has committed.
+.transport_lost <- function() {
+  .transport_disconnect(
+    silent = TRUE,
+    reconnect = is.null(.sess_env$attaching_generation),
+    preserve_plots = TRUE
+  )
+}
+
 .transport_empty_read_is_eof <- function(con) {
   # A ready poll can race with a read that finds no bytes. Treat only a
   # connection known to have reached EOF as disconnected; processx documents
@@ -504,83 +559,163 @@ connect <- function(
   identical(incomplete, FALSE)
 }
 
+# Split complete NDJSON frames from the trailing partial frame.
+.split_ipc_frames <- function(tail, chunk) {
+  buffer <- paste0(tail, paste0(chunk, collapse = ""))
+  parts <- strsplit(buffer, "\n", fixed = TRUE)[[1L]]
+  if (!length(parts) || endsWith(buffer, "\n")) {
+    return(list(lines = parts, tail = ""))
+  }
+  list(lines = head(parts, -1L), tail = parts[[length(parts)]])
+}
+
+.attach_timeout <- 5
+
+.ipc_json_object <- function(value) {
+  is.list(value) && !is.null(names(value))
+}
+
+.ipc_json_string <- function(value) {
+  is.character(value) && length(value) == 1L && !is.na(value) && nzchar(value)
+}
+
+.valid_attach_result <- function(result) {
+  if (!.ipc_json_object(result) || !"jdv" %in% names(result)) {
+    return(FALSE)
+  }
+  jdv <- result[["jdv"]]
+  if (is.null(jdv)) {
+    return(TRUE)
+  }
+  if (!.ipc_json_object(jdv)) {
+    return(FALSE)
+  }
+  fields <- intersect(names(jdv), c("address", "unavailable"))
+  if (identical(fields, "address")) {
+    return(.ipc_json_string(jdv[["address"]]))
+  }
+  unavailable <- jdv[["unavailable"]]
+  identical(fields, "unavailable") &&
+    .ipc_json_object(unavailable) &&
+    identical(unavailable[["code"]], "listener_failed") &&
+    .ipc_json_string(unavailable[["message"]])
+}
+
+.await_attach <- function(con, id, timeout = .attach_timeout) {
+  deadline <- proc.time()[["elapsed"]] + timeout
+  lines <- character()
+  tail <- ""
+  failed <- function(message) {
+    list(status = "failed", message = message)
+  }
+  closed <- function() {
+    failed("IPC connection closed before VS Code acknowledged the session attachment.")
+  }
+  repeat {
+    remaining <- deadline - proc.time()[["elapsed"]]
+    if (remaining <= 0) {
+      return(failed("Timed out waiting for VS Code to acknowledge the session attachment."))
+    }
+    ready <- tryCatch(
+      processx::poll(list(con), as.integer(ceiling(remaining * 1000))),
+      error = function(e) "error"
+    )
+    if (length(ready) && ready[[1L]] %in% c("closed", "error")) {
+      return(closed())
+    }
+    if (!length(ready) || !identical(ready[[1L]], "ready")) {
+      next
+    }
+    chunk <- tryCatch(processx::conn_read_chars(con), error = function(e) NULL)
+    if (is.null(chunk) || (!any(nzchar(chunk)) && .transport_empty_read_is_eof(con))) {
+      return(closed())
+    }
+    frames <- .split_ipc_frames(tail, chunk)
+    tail <- frames$tail
+    for (i in seq_along(frames$lines)) {
+      line <- frames$lines[[i]]
+      reply <- tryCatch(jsonlite::fromJSON(line, simplifyVector = FALSE), error = function(e) NULL)
+      if (!.ipc_json_object(reply) || !identical(reply[["id"]], id) || "method" %in% names(reply)) {
+        lines <- c(lines, line)
+        next
+      }
+      fields <- intersect(names(reply), c("result", "error"))
+      if (identical(reply[["jsonrpc"]], "2.0")) {
+        if (identical(fields, "result") && .valid_attach_result(reply[["result"]])) {
+          return(list(
+            status = "accepted",
+            lines = c(lines, frames$lines[-seq_len(i)]),
+            tail = tail
+          ))
+        }
+        error <- reply[["error"]]
+        if (
+          identical(fields, "error") &&
+            .ipc_json_object(error) &&
+            is.numeric(error[["code"]]) &&
+            length(error[["code"]]) == 1L &&
+            is.finite(error[["code"]]) &&
+            error[["code"]] == trunc(error[["code"]]) &&
+            .ipc_json_string(error[["message"]])
+        ) {
+          return(list(status = "rejected", message = error[["message"]]))
+        }
+      }
+      return(failed("VS Code sent an invalid session attachment acknowledgement."))
+    }
+  }
+}
+
 #' Poll the IPC connection for incoming messages (internal)
 #'
 #' Runs as a recurring later callback; dispatches NDJSON messages from vscode.
 #' @keywords internal
-poll_connection <- function(generation = .sess_env$transport_generation) {
+poll_connection <- function(generation = .sess_env$transport_generation, pending = character()) {
   if (
     isTRUE(.sess_env$interactive_connected) && !identical(.sess_env$interactive_pid, Sys.getpid())
   ) {
     return()
   }
   con <- .sess_env$con
-  if (is.null(con) || !identical(generation, .sess_env$transport_generation)) {
-    return()
+  current <- function() {
+    !is.null(con) &&
+      identical(con, .sess_env$con) &&
+      identical(generation, .sess_env$transport_generation)
   }
-
-  # Non-blocking poll: 0 ms timeout
-  ready <- tryCatch(
-    processx::poll(list(con), 0L),
-    error = function(e) {
-      .transport_disconnect(silent = TRUE, reconnect = TRUE)
-      NULL
-    }
-  )
-
-  if (is.null(.sess_env$con) || !identical(generation, .sess_env$transport_generation)) {
-    return()
-  }
-
-  # A NULL poll result is transient; keep the loop alive and reschedule below.
-  if (!is.null(ready) && length(ready) > 0 && identical(ready[[1]], "ready")) {
-    chunk <- tryCatch(
-      processx::conn_read_chars(con),
-      error = function(e) {
-        .transport_disconnect(silent = TRUE, reconnect = TRUE)
-        NULL
+  dispatch <- function(lines) {
+    for (line in lines) {
+      if (!current()) {
+        break
       }
-    )
-
-    if (is.null(.sess_env$con)) {
-      return()
-    }
-    has_data <- !is.null(chunk) && length(chunk) > 0L && any(nzchar(chunk))
-    if (!has_data) {
-      if (.transport_empty_read_is_eof(con)) {
-        .transport_disconnect(silent = TRUE, reconnect = TRUE)
-        return()
-      }
-    } else {
-      .sess_env$read_buffer <- paste0(.sess_env$read_buffer, paste0(chunk, collapse = ""))
-      parts <- strsplit(.sess_env$read_buffer, "\n", fixed = TRUE)[[1]]
-
-      n <- length(parts)
-      # Keep any trailing partial line in the buffer
-      if (endsWith(.sess_env$read_buffer, "\n")) {
-        .sess_env$read_buffer <- ""
-      } else {
-        .sess_env$read_buffer <- parts[n]
-        parts <- parts[-n]
-      }
-
-      for (line in parts) {
-        line <- trimws(line)
-        if (!nzchar(line)) {
-          next
-        }
+      line <- trimws(line)
+      if (nzchar(line)) {
         tryCatch(
           dispatch_message(line),
           error = function(e) warning("[sess] Error dispatching message: ", e$message)
         )
       }
     }
-  } else if (length(ready) > 0 && ready[[1]] %in% c("closed", "error")) {
-    .transport_disconnect(silent = TRUE, reconnect = TRUE)
-    return()
   }
 
-  if (!is.null(.sess_env$con) && identical(generation, .sess_env$transport_generation)) {
+  dispatch(pending)
+  if (!current()) {
+    return()
+  }
+  ready <- tryCatch(processx::poll(list(con), 0L), error = function(e) "error")
+  if (length(ready) && identical(ready[[1L]], "ready")) {
+    chunk <- tryCatch(processx::conn_read_chars(con), error = function(e) NULL)
+    if (is.null(chunk) || (!any(nzchar(chunk)) && .transport_empty_read_is_eof(con))) {
+      .transport_lost()
+      return()
+    }
+    frames <- .split_ipc_frames(.sess_env$read_buffer, chunk)
+    .sess_env$read_buffer <- frames$tail
+    dispatch(frames$lines)
+  } else if (length(ready) && ready[[1L]] %in% c("closed", "error")) {
+    .transport_lost()
+    return()
+  }
+  if (current()) {
     later::later(function() poll_connection(generation), 0.01)
   }
 }

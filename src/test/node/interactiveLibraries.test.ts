@@ -1,3 +1,4 @@
+import { acknowledgeFixtureAttach } from '../common/sessAttachFixture';
 import * as assert from 'assert';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -70,8 +71,15 @@ suite('Interactive library isolation', function () {
         let received = '';
         const server = net.createServer((socket) => {
             sockets.add(socket);
+            let buffer = '';
             socket.on('data', (data) => {
                 received += data.toString();
+                buffer += data.toString();
+                const lines = buffer.split('\n');
+                buffer = lines.pop() ?? '';
+                for (const line of lines) {
+                    acknowledgeFixtureAttach(socket, JSON.parse(line) as Record<string, unknown>);
+                }
             });
             socket.on('close', () => sockets.delete(socket));
         });
