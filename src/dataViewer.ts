@@ -217,6 +217,13 @@ export function getDataViewerScript(): string {
                     { displayKey: 'jdvIsNa', displayName: 'Is NA', predicate: () => true, numberOfInputs: 0 },
                     { displayKey: 'jdvNotNa', displayName: 'Is not NA', predicate: () => true, numberOfInputs: 0 }
                 ] : [];
+                const options = [...textOptions, ...naOptions];
+                // AG Grid shows the first option selected but leaves the filter model
+                // empty until the choice changes, so applying a first option without
+                // inputs would not filter. Start with "Choose one" instead.
+                if (options.length > 0 && options[0].numberOfInputs === 0) {
+                    options.unshift('empty');
+                }
                 // Logical cells hold true/false rather than display text.
                 if (column.type !== 'booleanColumn') {
                     delete column.cellDataType;
@@ -227,7 +234,7 @@ export function getDataViewerScript(): string {
                 column.filterParams = {
                     ...column.filterParams,
                     buttons: ['reset', 'apply'],
-                    filterOptions: [...textOptions, ...naOptions],
+                    filterOptions: options,
                     inRangeInclusive: true,
                     ...(column.jdv.units ? { filterPlaceholder: 'Value (' + column.jdv.units + ')' } : {})
                 };

@@ -453,7 +453,8 @@ suite('Data viewer', () => {
             'jdvNotNa',
         ]);
         assert.deepStrictEqual(options(jdvColumns[1]), ['equals']);
-        assert.deepStrictEqual(options(jdvColumns[2]), ['jdvIsNa', 'jdvNotNa']);
+        // A first option without inputs would look selected without filtering.
+        assert.deepStrictEqual(options(jdvColumns[2]), ['empty', 'jdvIsNa', 'jdvNotNa']);
         assert.deepStrictEqual(options(jdvColumns[4]), [
             'contains',
             'jdvIsEmpty',
@@ -462,7 +463,13 @@ suite('Data viewer', () => {
             'jdvNotNa',
         ]);
         // Logical columns use R's TRUE, FALSE and NA rather than AG Grid's "blank".
-        assert.deepStrictEqual(options(jdvColumns[5]), ['true', 'false', 'jdvIsNa', 'jdvNotNa']);
+        assert.deepStrictEqual(options(jdvColumns[5]), [
+            'empty',
+            'true',
+            'false',
+            'jdvIsNa',
+            'jdvNotNa',
+        ]);
         assert.strictEqual(jdvColumns[5].cellDataType, 'boolean');
         // The vm context's arrays are copied before comparison, as in options().
         const booleanOptions = (
@@ -473,7 +480,7 @@ suite('Data viewer', () => {
                     numberOfInputs: number;
                 }[];
             }
-        ).filterOptions.slice(0, 2);
+        ).filterOptions.slice(1, 3);
         assert.deepStrictEqual(
             Array.from(booleanOptions, (option) => [
                 option.displayKey,
