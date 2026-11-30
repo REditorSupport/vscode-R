@@ -391,6 +391,48 @@ suite('Session Connection Lifecycle API', () => {
         }
     });
 
+    test('an abandoned replacement does not cancel the live terminal lookup', async () => {
+        const id = 'abandoned-replacement';
+        const processId = deferred<number>();
+        const discovering = deferred<void>();
+        const terminal = {
+            get processId() {
+                discovering.resolve();
+                return processId.promise;
+            },
+            sendText: sandbox.stub(),
+            show: sandbox.stub(),
+        } as unknown as vscode.Terminal;
+        terminals.value([terminal]);
+        activeTerminal.value(terminal);
+        const gate = deferred<void>();
+        const started = deferred<void>();
+        const create = JdvHost.create.bind(JdvHost);
+        const listener = sandbox.stub(JdvHost, 'create').callThrough();
+        listener.onSecondCall().callsFake(async (events) => {
+            started.resolve();
+            await gate.promise;
+            return create(events);
+        });
+        try {
+            const live = await connections.startAttach(id, 55164, os.hostname());
+            assert.ok('address' in (await connections.waitForAttach(live)));
+            await discovering.promise;
+            const contender = await connections.startAttach(id, 55164, os.hostname());
+            await started.promise;
+            contender.destroy();
+            await waitForValue(() =>
+                !session.activeConnections.has(contender) ? true : undefined,
+            );
+            processId.resolve(55164);
+            await live._terminalLookup;
+            assert.strictEqual(live._terminalPid, 55164);
+            await waitForValue(() => (session.activeSession?.socket === live ? true : undefined));
+        } finally {
+            gate.resolve();
+        }
+    });
+
     test('a listener deadline still acknowledges the session', async () => {
         const id = 'listener-deadline';
         const gate = deferred<void>();

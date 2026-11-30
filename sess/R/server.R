@@ -568,7 +568,7 @@ connect <- function(
   if (!length(parts) || endsWith(buffer, "\n")) {
     return(list(lines = parts, tail = ""))
   }
-  list(lines = head(parts, -1L), tail = parts[[length(parts)]])
+  list(lines = parts[-length(parts)], tail = parts[[length(parts)]])
 }
 
 .attach_timeout <- 5

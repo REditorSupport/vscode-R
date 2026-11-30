@@ -886,3 +886,24 @@ local({
   expect_null(.sess_env$con)
   expect_false(isTRUE(sess:::.runtime_state()$active))
 })
+
+# A terminal profile connects before R attaches utils, so splitting a partial
+# attach acknowledgement must rely on base R only.
+local({
+  code <- paste(
+    'frames <- sess:::.split_ipc_frames("", c("first\\n", "sec"));',
+    'stopifnot(identical(frames$lines, "first"), identical(frames$tail, "sec"));',
+    'cat("split-ok")'
+  )
+  output <- suppressWarnings(system2(
+    file.path(R.home("bin"), "Rscript"),
+    c("--vanilla", "-e", shQuote(code)),
+    env = c(
+      "R_DEFAULT_PACKAGES=NULL",
+      paste0("R_LIBS=", paste(.libPaths(), collapse = .Platform$path.sep))
+    ),
+    stdout = TRUE,
+    stderr = TRUE
+  ))
+  expect_true(any(grepl("split-ok", output, fixed = TRUE)), info = paste(output, collapse = "\n"))
+})

@@ -260,6 +260,11 @@ interface PendingSessionAttachment {
     readonly socket: IpcSocket;
     readonly controller: AbortController;
     releaseHost?: () => void;
+    // A published connection whose terminal lookup must continue until this
+    // attempt replaces it.
+    supersedes?: PendingSessionAttachment;
+    // Set once the terminal lookup has finished.
+    settled?: boolean;
 }
 const nativeJdvAttachments = new WeakMap<IpcSocket, SessAttachJdv>();
 const pendingSessionAttachments = new Map<string, PendingSessionAttachment>();
@@ -271,6 +276,18 @@ function cancelSessionAttachment(pending: PendingSessionAttachment): void {
     pending.releaseHost?.();
     pending.releaseHost = undefined;
     pending.controller.abort();
+}
+
+// Cancel an attempt that never committed. The published connection it would
+// have replaced becomes the pending attachment for its session again.
+function withdrawSessionAttachment(sessionId: string, pending: PendingSessionAttachment): void {
+    pendingSessionAttachments.delete(sessionId);
+    cancelSessionAttachment(pending);
+    const published = pending.supersedes;
+    pending.supersedes = undefined;
+    if (published && !published.settled && !published.controller.signal.aborted) {
+        pendingSessionAttachments.set(sessionId, published);
+    }
 }
 
 const terminalRegistry = new TerminalSessionRegistry<Session, vscode.Terminal>(
@@ -1553,8 +1570,7 @@ function startGlobalSessionServer(generation: number): Promise<string> {
                 activeConnections.delete(socket);
                 for (const [id, pending] of pendingSessionAttachments) {
                     if (pending.socket === socket) {
-                        pendingSessionAttachments.delete(id);
-                        cancelSessionAttachment(pending);
+                        withdrawSessionAttachment(id, pending);
                     }
                 }
                 if (pipeClient === socket) {
@@ -4120,12 +4136,14 @@ async function handleAttach(message: Record<string, unknown>, socket: IpcSocket)
         return;
     }
     const superseded = pendingSessionAttachments.get(sessionId);
-    if (superseded) {
-        const unpublished = !superseded.socket._sessionId;
+    let supersedes: PendingSessionAttachment | undefined;
+    if (superseded?.socket._sessionId) {
+        // The published connection stays live until this attempt commits.
+        supersedes = superseded;
+    } else if (superseded) {
+        supersedes = superseded.supersedes;
         cancelSessionAttachment(superseded);
-        if (unpublished) {
-            superseded.socket.destroy();
-        }
+        superseded.socket.destroy();
     }
     const connectionId = crypto.randomBytes(16).toString('hex');
     const hostKey = nativeJdvHostKey(connectionId);
@@ -4133,6 +4151,7 @@ async function handleAttach(message: Record<string, unknown>, socket: IpcSocket)
         socket,
         controller: new AbortController(),
         releaseHost: () => disposeJdvHost(hostKey),
+        supersedes,
     };
     pendingSessionAttachments.set(sessionId, pendingAttachment);
     const selectionRevision = sessionSelectionRevision;
@@ -4145,9 +4164,10 @@ async function handleAttach(message: Record<string, unknown>, socket: IpcSocket)
         pendingAttachment.controller.signal.aborted
     ) {
         if (pendingSessionAttachments.get(sessionId) === pendingAttachment) {
-            pendingSessionAttachments.delete(sessionId);
+            withdrawSessionAttachment(sessionId, pendingAttachment);
+        } else {
+            cancelSessionAttachment(pendingAttachment);
         }
-        cancelSessionAttachment(pendingAttachment);
         socket.destroy();
         return;
     }
@@ -4192,6 +4212,10 @@ async function handleAttach(message: Record<string, unknown>, socket: IpcSocket)
     socket.write(acknowledgeSessAttach(id, jdv));
     nativeJdvAttachments.set(socket, jdv);
     pendingAttachment.releaseHost = undefined;
+    if (pendingAttachment.supersedes) {
+        cancelSessionAttachment(pendingAttachment.supersedes);
+        pendingAttachment.supersedes = undefined;
+    }
     socket._sessionId = sessionId;
     sessions.set(sessionId, session);
     const changes: RSessionConnectionChange[] = [];
@@ -4257,6 +4281,7 @@ async function handleAttach(message: Record<string, unknown>, socket: IpcSocket)
     try {
         candidate = await discovery;
     } finally {
+        pendingAttachment.settled = true;
         if (pendingSessionAttachments.get(sessionId) === pendingAttachment) {
             pendingSessionAttachments.delete(sessionId);
         }
