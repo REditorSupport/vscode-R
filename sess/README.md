@@ -240,11 +240,22 @@ On connecting, `sess` sends an `attach` request:
 `protocol_version` versions the message contract independently of the R package
 version. The extension rejects unsupported versions. `session_id` identifies an
 R process across reconnects; PID and host are metadata, not connection identity.
-The receiver acknowledges the request before publishing the connection:
+The receiver acknowledges the request before publishing the connection. A native
+session gets a jdv listener address for the lifetime of that connection:
 
 ```json
-{"jsonrpc":"2.0","id":"attach_1","result":{"jdv":null}}
+{"jsonrpc":"2.0","id":"attach_1","result":{"jdv":{"address":"/tmp/vscr-jdv-abc.sock"}}}
 ```
+
+If the listener fails to start, the session can still attach and use the sess
+data viewer:
+
+```json
+{"jsonrpc":"2.0","id":"attach_1","result":{"jdv":{"unavailable":{"code":"listener_failed","message":"Timed out starting the jdv listener."}}}}
+```
+
+The Interactive bridge acknowledges with `{"jdv":null}` as its result. Clients
+ignore additional fields in the result and its jdv object.
 
 Invalid attach metadata or an unsupported protocol version produces a JSON-RPC
 error with the same request ID before the receiver closes the socket. The client

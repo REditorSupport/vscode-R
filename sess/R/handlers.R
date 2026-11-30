@@ -1518,15 +1518,16 @@ handle_dataview_dispose <- function(params) {
       if (!owned && !identical(connection$state, "disconnected")) {
         return(FALSE)
       }
-      # Callers that cannot wait for a reply (an inspection being answered) pass it in.
       if (is.null(address)) {
-        # While R answers a VS Code request, the reply could not be read. Only a
-        # session that no other client can take control of keeps the connection
-        # that sess already has.
-        if (isTRUE(.sess_env$answering_request)) {
-          return(owned && !isTRUE(.sess_env$interactive_connected))
+        if (isTRUE(.sess_env$interactive_connected)) {
+          # Interactive resolves the current controller's viewer host.
+          if (isTRUE(.sess_env$answering_request)) {
+            return(FALSE)
+          }
+          address <- request_client("jdv/address")$address
+        } else {
+          address <- .sess_env$attach_jdv[["address"]]
         }
-        address <- request_client("jdv/address")$address
       }
       if (!is.character(address) || length(address) != 1L || is.na(address) || !nzchar(address)) {
         return(FALSE)

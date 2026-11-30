@@ -2,6 +2,7 @@
 
 import {
     SESS_PROTOCOL_VERSION,
+    type SessAttachJdv,
     acknowledgeSessAttach,
     isSessRequestId,
     rejectSessAttach,
@@ -231,6 +232,9 @@ function enqueueSessionConnectionChanges(changes: readonly RSessionConnectionCha
 
 function invalidateSessionConnection(target: Session): RSessionConnectionChange | undefined {
     const reference = createSessionReference(target);
+    if (target.connectionId) {
+        disposeJdvHost(nativeJdvHostKey(target.connectionId));
+    }
     target.connectionId = undefined;
     target.attachmentId = undefined;
     return reference ? Object.freeze({ kind: 'disconnected', session: reference }) : undefined;
@@ -251,12 +255,24 @@ export function getSessionReference(sessionId: string): RSessionReference | unde
 }
 
 const sessionProcessMonitor = new SessionProcessMonitor<ViewerSessionSource>(isLocalHost);
-// Only the newest handshake for a stable ID may commit after terminal discovery.
+// Only the newest handshake for a stable session ID can publish.
 interface PendingSessionAttachment {
     readonly socket: IpcSocket;
     readonly controller: AbortController;
+    releaseHost?: () => void;
 }
+const nativeJdvAttachments = new WeakMap<IpcSocket, SessAttachJdv>();
 const pendingSessionAttachments = new Map<string, PendingSessionAttachment>();
+function nativeJdvHostKey(connectionId: string): string {
+    return `native:${connectionId}`;
+}
+
+function cancelSessionAttachment(pending: PendingSessionAttachment): void {
+    pending.releaseHost?.();
+    pending.releaseHost = undefined;
+    pending.controller.abort();
+}
+
 const terminalRegistry = new TerminalSessionRegistry<Session, vscode.Terminal>(
     (target) => sessions.get(target.sessionId) === target && isConnectedSession(target),
     (terminal) => !terminal.exitStatus && window.terminals.includes(terminal),
@@ -1538,7 +1554,7 @@ function startGlobalSessionServer(generation: number): Promise<string> {
                 for (const [id, pending] of pendingSessionAttachments) {
                     if (pending.socket === socket) {
                         pendingSessionAttachments.delete(id);
-                        pending.controller.abort();
+                        cancelSessionAttachment(pending);
                     }
                 }
                 if (pipeClient === socket) {
@@ -2129,7 +2145,7 @@ export async function shutdownSessionWatcher(): Promise<void> {
     for (const [sessionId, pending] of pendingSessionAttachments) {
         if (pending.socket._server === serverAtShutdown) {
             pendingSessionAttachments.delete(sessionId);
-            pending.controller.abort();
+            cancelSessionAttachment(pending);
         }
     }
     // Queue removal of the fixed manual-attach path before a redeployed lifecycle
@@ -2189,7 +2205,7 @@ export async function shutdownSessionWatcher(): Promise<void> {
         for (const [sessionId, pending] of pendingSessionAttachments) {
             if (pending.socket === socket) {
                 pendingSessionAttachments.delete(sessionId);
-                pending.controller.abort();
+                cancelSessionAttachment(pending);
             }
         }
     }
@@ -3977,6 +3993,43 @@ function sendToSocket(socket: IpcSocket, data: Record<string, unknown>): void {
     }
 }
 
+const NATIVE_JDV_LISTENER_TIMEOUT = 3000;
+
+async function prepareNativeJdv(
+    sessionId: string,
+    hostKey: string,
+    pending: PendingSessionAttachment,
+): Promise<SessAttachJdv> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+        const address = await withRpcCancellation(
+            () =>
+                Promise.race([
+                    getJdvAddress(sessionId, hostKey),
+                    new Promise<never>((_resolve, reject) => {
+                        timer = setTimeout(
+                            () => reject(new Error('Timed out starting the jdv listener.')),
+                            NATIVE_JDV_LISTENER_TIMEOUT,
+                        );
+                    }),
+                ]),
+            pending.controller.signal,
+        );
+        return { address };
+    } catch (error) {
+        pending.releaseHost?.();
+        pending.releaseHost = undefined;
+        return {
+            unavailable: {
+                code: 'listener_failed',
+                message: error instanceof Error && error.message ? error.message : String(error),
+            },
+        };
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
 async function handleAttach(message: Record<string, unknown>, socket: IpcSocket) {
     if (!isLiveSessionSocket(socket)) {
         socket.destroy();
@@ -4056,25 +4109,49 @@ async function handleAttach(message: Record<string, unknown>, socket: IpcSocket)
                 `Cannot attach R session ${sessionId}: this IPC connection is already bound to session ${boundSessionId}. Reconnect using a new IPC connection.`,
             );
         } else {
-            socket.write(acknowledgeSessAttach(id));
+            socket.write(acknowledgeSessAttach(id, nativeJdvAttachments.get(socket)));
         }
         return;
     }
 
     const rPid =
         typeof params.pid === 'string' || typeof params.pid === 'number' ? String(params.pid) : '';
-    pendingSessionAttachments.get(sessionId)?.controller.abort();
+    if ([...pendingSessionAttachments.values()].some((pending) => pending.socket === socket)) {
+        return;
+    }
+    const superseded = pendingSessionAttachments.get(sessionId);
+    if (superseded) {
+        const unpublished = !superseded.socket._sessionId;
+        cancelSessionAttachment(superseded);
+        if (unpublished) {
+            superseded.socket.destroy();
+        }
+    }
+    const connectionId = crypto.randomBytes(16).toString('hex');
+    const hostKey = nativeJdvHostKey(connectionId);
     const pendingAttachment: PendingSessionAttachment = {
         socket,
         controller: new AbortController(),
+        releaseHost: () => disposeJdvHost(hostKey),
     };
     pendingSessionAttachments.set(sessionId, pendingAttachment);
     const selectionRevision = sessionSelectionRevision;
     const selectedTerminal = window.activeTerminal;
 
-    // Register the connection before any await. Finding its terminal can
-    // take seconds (a process-table query on Windows), and the session
-    // must be usable while that runs; the terminal is associated after.
+    const jdv = await prepareNativeJdv(sessionId, hostKey, pendingAttachment);
+    if (
+        pendingSessionAttachments.get(sessionId) !== pendingAttachment ||
+        !isLiveSessionSocket(socket) ||
+        pendingAttachment.controller.signal.aborted
+    ) {
+        if (pendingSessionAttachments.get(sessionId) === pendingAttachment) {
+            pendingSessionAttachments.delete(sessionId);
+        }
+        cancelSessionAttachment(pendingAttachment);
+        socket.destroy();
+        return;
+    }
+
     const previous = sessions.get(sessionId);
     // A reconnect from the same local R process keeps its native terminal,
     // so selecting that terminal still selects the session meanwhile.
@@ -4097,7 +4174,7 @@ async function handleAttach(message: Record<string, unknown>, socket: IpcSocket)
         socket._pipePath ?? globalPipePath ?? '',
         socket,
     );
-    session.connectionId = crypto.randomBytes(16).toString('hex');
+    session.connectionId = connectionId;
     session.attachmentId = attachmentId;
     session.rVer = String(params.version);
     session.pid = rPid;
@@ -4112,7 +4189,9 @@ async function handleAttach(message: Record<string, unknown>, socket: IpcSocket)
     socket._terminalLookup = new Promise<void>((resolve) => {
         lookupDone = resolve;
     });
-    socket.write(acknowledgeSessAttach(id));
+    socket.write(acknowledgeSessAttach(id, jdv));
+    nativeJdvAttachments.set(socket, jdv);
+    pendingAttachment.releaseHost = undefined;
     socket._sessionId = sessionId;
     sessions.set(sessionId, session);
     const changes: RSessionConnectionChange[] = [];
@@ -4425,15 +4504,6 @@ async function handleRequest(message: Record<string, unknown>, socket?: IpcSocke
 
         try {
             switch (method) {
-                case 'jdv/address': {
-                    // The per-session jdv transport; sess connects jdv to it when View() is used.
-                    const owner = sessions.get(socket?._sessionId ?? '');
-                    if (!owner) {
-                        throw new Error('The jdv transport requires an attached session');
-                    }
-                    result = { address: await getJdvAddress(owner.sessionId) };
-                    break;
-                }
                 case 'rstudioapi/active_editor_context':
                     result = rstudioapi.activeEditorContext();
                     break;
@@ -4538,7 +4608,6 @@ export async function cleanupSession(sessionId: string, closingSocket?: IpcSocke
     }
     workspaceRefreshes.get(session)?.dispose();
     sessions.delete(sessionId);
-    disposeJdvHost(sessionId);
     terminalRegistry.releaseSession(session);
     const disconnected = invalidateSessionConnection(session);
     if (pipeClient === session.socket) {

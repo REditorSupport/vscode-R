@@ -197,6 +197,7 @@ connect <- function(
       return(FALSE)
     }
 
+    .sess_env$attach_jdv <- acknowledgement$jdv
     if (is.na(use_rstudioapi)) {
       use_rstudioapi <- TRUE
     }
@@ -520,6 +521,7 @@ connect <- function(
   settings <- .sess_env$reconnect
   .sess_env$attaching_generation <- NULL
   .sess_env$reconnect <- NULL
+  .sess_env$attach_jdv <- NULL
   .sess_env$con <- NULL
   .sess_env$transport_generation <- if (is.null(.sess_env$transport_generation)) {
     1L
@@ -644,6 +646,7 @@ connect <- function(
         if (identical(fields, "result") && .valid_attach_result(reply[["result"]])) {
           return(list(
             status = "accepted",
+            jdv = reply[["result"]][["jdv"]],
             lines = c(lines, frames$lines[-seq_len(i)]),
             tail = tail
           ))

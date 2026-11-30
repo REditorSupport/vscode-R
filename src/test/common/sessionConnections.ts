@@ -2,7 +2,7 @@ import * as assert from 'assert';
 import * as net from 'net';
 import * as os from 'os';
 import * as session from '../../session';
-import { SESS_PROTOCOL_VERSION } from '../../sessProtocol';
+import { SESS_PROTOCOL_VERSION, type SessAttachJdv } from '../../sessProtocol';
 
 export function deferred<T>() {
     let resolve!: (value: T) => void;
@@ -84,6 +84,13 @@ function observeAttachReply(
     return reply;
 }
 
+function attachJdv(reply: Record<string, unknown> | undefined): NonNullable<SessAttachJdv> {
+    assert.strictEqual(reply?.jsonrpc, '2.0');
+    const result = reply?.result as { jdv?: SessAttachJdv } | undefined;
+    assert.ok(result?.jdv, 'The native attach response should describe the jdv listener');
+    return result.jdv;
+}
+
 export async function attachSessionSocket(
     socket: net.Socket,
     params: Record<string, unknown>,
@@ -97,7 +104,7 @@ export async function attachSessionSocket(
         assert.strictEqual(error.code, -32602);
         assert.match(error.message, expectedError);
     } else {
-        assert.deepStrictEqual(message.result, { jdv: null });
+        assert.ok('address' in attachJdv(message));
     }
 }
 
@@ -121,7 +128,7 @@ export class SessionConnections {
         metadata?: SessionAttachMetadata,
     ): Promise<session.Session['socket']> {
         const socket = await this.startAttach(id, pid, host, metadata);
-        await this.waitForAttach(socket);
+        assert.ok('address' in (await this.waitForAttach(socket)));
         // Also wait for terminal association and the activation decision.
         await socket._terminalLookup;
         assert.strictEqual(socket.destroyed, false);
@@ -171,9 +178,8 @@ export class SessionConnections {
         return socket;
     }
 
-    async waitForAttach(socket: session.Session['socket']): Promise<void> {
-        const reply = await this.attachReplies.get(socket);
-        assert.deepStrictEqual(reply?.result, { jdv: null });
+    async waitForAttach(socket: session.Session['socket']): Promise<NonNullable<SessAttachJdv>> {
+        return attachJdv(await this.attachReplies.get(socket));
     }
 
     repeatAttach(id: string): void {
