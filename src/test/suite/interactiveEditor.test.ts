@@ -1556,7 +1556,8 @@ suite('Interactive VS Code integration', function () {
         await new Promise<void>((resolve) => setImmediate(resolve));
         const refreshed: string[] = [];
         const update = controller.updateNotebookAffinity.bind(controller);
-        const affinity = sinon
+        const sandbox = sinon.createSandbox();
+        const affinity = sandbox
             .stub(controller, 'updateNotebookAffinity')
             .callsFake((notebook, value) => {
                 assert.strictEqual(notebook.metadata.rSessionId, manifest.id);
@@ -1577,17 +1578,22 @@ suite('Interactive VS Code integration', function () {
                 [],
                 'Presentation refresh must not deselect the execution kernel',
             );
+            // The kernel description includes the session age in whole minutes.
+            // Render once at a fixed time and drain its pending affinity notification.
+            const now = Date.now();
+            sandbox.stub(Date, 'now').returns(now);
+            const status = interactiveManager() as unknown as { updateStatus(): void };
+            status.updateStatus();
+            await new Promise<void>((resolve) => setImmediate(resolve));
             affinity.resetHistory();
             // Repeated unchanged status updates must not continually rebuild the picker.
-            const manager = interactiveManager();
-            const status = manager as unknown as { updateStatus(): void };
             status.updateStatus();
             status.updateStatus();
             await new Promise<void>((resolve) => setImmediate(resolve));
             sinon.assert.notCalled(affinity);
         } finally {
             listener.dispose();
-            affinity.restore();
+            sandbox.restore();
         }
     });
 
