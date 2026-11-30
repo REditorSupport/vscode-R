@@ -14,18 +14,20 @@ import * as net from 'node:net';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import * as os from 'node:os';
+import { extensionContext } from '../../extension';
 import { LanguageService } from '../../languageService';
 import { connectTcpLanguageServer } from '../../languageServerTransport';
 import { CancellableLanguageClient } from '../../languageServerClient';
 import * as util from '../../util';
 import { mockExtensionContext } from '../common/mockvscode';
+import { deferred } from '../common/sessionConnections';
 
 suite('Language service startup lifecycle', () => {
     let sandbox: sinon.SinonSandbox;
     let appendLine: sinon.SinonStub;
     const prototype = LanguageService.prototype as unknown as {
-        createClient: () => Promise<LanguageClient>;
-        startMultiLanguageService: () => void;
+        createClient: () => Promise<LanguageClient | undefined>;
+        startMultiLanguageService: (virtualOnly?: boolean) => void;
         spawnServer: (
             client: LanguageClient,
             executable: string,
@@ -46,6 +48,72 @@ suite('Language service startup lifecycle', () => {
     });
     teardown(() => sandbox.restore());
 
+    test('missing R skips the global client and keeps session document listeners', async () => {
+        mockExtensionContext(path.resolve(__dirname, '../../..'), sandbox);
+        (vscode.workspace.getConfiguration as sinon.SinonStub).returns({
+            get: () => undefined,
+        } as unknown as vscode.WorkspaceConfiguration);
+        sandbox.stub(util, 'getRpath').resolves('');
+        const watcher = sandbox.stub(vscode.workspace, 'createFileSystemWatcher').throws();
+        const register = sandbox.stub(prototype, 'startMultiLanguageService');
+        const service = new LanguageService();
+        try {
+            const state = service as unknown as {
+                startup: Promise<void>;
+                clients: Map<string, LanguageClient>;
+            };
+            await state.startup;
+            assert.strictEqual(state.clients.size, 0);
+            sinon.assert.notCalled(watcher);
+            sinon.assert.calledWithMatch(appendLine, 'no R executable was found');
+            sinon.assert.calledOnceWithExactly(register, true);
+        } finally {
+            await service.dispose();
+        }
+    });
+
+    test('a folder can retry startup after a failed client and a missing R lookup', async () => {
+        (vscode.workspace.getConfiguration as sinon.SinonStub).returns({
+            get: (key: string) => key === 'lsp.multiServer',
+        } as unknown as vscode.WorkspaceConfiguration);
+        const uri = vscode.Uri.file(path.join(os.tmpdir(), 'project'));
+        sandbox
+            .stub(vscode.workspace, 'getWorkspaceFolder')
+            .returns({ uri, name: 'project', index: 0 });
+        sandbox.stub(vscode.workspace, 'textDocuments').value([]);
+        const opened = sandbox
+            .stub(vscode.workspace, 'onDidOpenTextDocument')
+            .returns({ dispose() {} });
+        const client = { stop: sandbox.stub().resolves() } as unknown as LanguageClient;
+        const create = sandbox.stub(prototype, 'createClient');
+        create.onFirstCall().rejects(new Error('R exited before connecting'));
+        create.onSecondCall().resolves(undefined);
+        create.onThirdCall().resolves(client);
+        const service = new LanguageService();
+        const state = service as unknown as {
+            clients: Map<string, LanguageClient>;
+            clientUpdates: Map<string, Promise<void>>;
+        };
+        const open = async (name: string) => {
+            opened.firstCall.args[0]({
+                uri: vscode.Uri.joinPath(uri, name),
+                languageId: 'r',
+            } as vscode.TextDocument);
+            await Promise.all(state.clientUpdates.values());
+        };
+        try {
+            await open('one.R');
+            sinon.assert.calledWithMatch(appendLine, 'R exited before connecting');
+            await open('two.R');
+            sinon.assert.calledTwice(create);
+            assert.strictEqual(state.clients.size, 0);
+            await open('three.R');
+            assert.strictEqual(state.clients.get(uri.toString(true)), client);
+        } finally {
+            await service.dispose();
+        }
+    });
+
     test('an initial startup rejection is logged and does not block disposal', async () => {
         sandbox.stub(prototype, 'createClient').rejects(new Error('R exited before connecting'));
         const register = sandbox.stub(prototype, 'startMultiLanguageService');
@@ -53,6 +121,45 @@ suite('Language service startup lifecycle', () => {
         await service.dispose();
         sinon.assert.calledWithMatch(appendLine, 'Failed to start language server:');
         sinon.assert.notCalled(register);
+    });
+
+    test('disposal waits for every client when one stop fails', async () => {
+        sandbox.stub(prototype, 'createClient').resolves(undefined);
+        sandbox.stub(prototype, 'startMultiLanguageService');
+        const service = new LanguageService();
+        const state = service as unknown as {
+            startup: Promise<void>;
+            clients: Map<string, Pick<LanguageClient, 'stop'>>;
+            clientUpdates: Map<string, Promise<void>>;
+        };
+        await state.startup;
+        const remaining = deferred<void>();
+        const opening = deferred<void>();
+        const slowStop = sandbox.stub().returns(remaining.promise);
+        const failedStop = sandbox.stub().rejects(new Error('shutdown timed out'));
+        const lateStop = sandbox.stub().resolves();
+        state.clients.set('first', { stop: failedStop });
+        state.clients.set('second', { stop: slowStop });
+        state.clientUpdates.set('opening', opening.promise);
+
+        const shutdown = service.dispose();
+        const finished = sandbox.spy();
+        void shutdown.then(finished, finished);
+        try {
+            assert.strictEqual(service.dispose(), shutdown);
+            sinon.assert.calledOnce(failedStop);
+            sinon.assert.calledOnce(slowStop);
+            state.clients.set('opening', { stop: lateStop });
+            opening.resolve();
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            sinon.assert.calledOnce(lateStop);
+            sinon.assert.calledWithMatch(appendLine, 'shutdown timed out');
+            sinon.assert.notCalled(finished);
+        } finally {
+            opening.resolve();
+            remaining.resolve();
+        }
+        await shutdown;
     });
 
     test('disposal during startup stops the eventual client without registering listeners', async () => {
@@ -104,7 +211,7 @@ suite('Language service startup lifecycle', () => {
             stdout: new EventEmitter(),
             stderr: new EventEmitter(),
         }) as unknown as util.DisposableProcess;
-        sandbox.stub(util, 'spawn').returns(child);
+        sandbox.stub(util, 'spawnDisposable').returns(child);
         const install = sandbox.stub(util, 'promptToInstallRPackage').resolves();
         const stop = sandbox.stub().resolves();
         const client = {
@@ -244,7 +351,7 @@ suite('Language service startup lifecycle', () => {
             stdout: new EventEmitter(),
             stderr: new EventEmitter(),
         }) as unknown as util.DisposableProcess;
-        sandbox.stub(util, 'spawn').returns(child);
+        sandbox.stub(util, 'spawnDisposable').returns(child);
         const client = {
             outputChannel: { appendLine },
             isRunning: () => true,
@@ -268,6 +375,7 @@ suite('Language service initialization cancellation', () => {
     let initialized: Set<childProcess.ChildProcess>;
     let shutdowns: Set<childProcess.ChildProcess>;
     let watcherDisposals: sinon.SinonSpy[];
+    let createWatcher: sinon.SinonStubbedFunction<typeof vscode.workspace.createFileSystemWatcher>;
 
     setup(async () => {
         sandbox = sinon.createSandbox();
@@ -279,12 +387,14 @@ suite('Language service initialization cancellation', () => {
         directory = await fs.mkdtemp(path.join(os.tmpdir(), 'vscode-r-cancel-initialize-'));
         mockExtensionContext(path.resolve(__dirname, '../../..'), sandbox);
         sandbox.stub(util, 'getRpath').resolves(process.execPath);
-        const createWatcher = vscode.workspace.createFileSystemWatcher;
-        sandbox.stub(vscode.workspace, 'createFileSystemWatcher').callsFake((...args) => {
-            const watcher = createWatcher(...args);
-            watcherDisposals.push(sandbox.spy(watcher, 'dispose'));
-            return watcher;
-        });
+        const originalCreateWatcher = vscode.workspace.createFileSystemWatcher;
+        createWatcher = sandbox
+            .stub(vscode.workspace, 'createFileSystemWatcher')
+            .callsFake((...args) => {
+                const watcher = originalCreateWatcher(...args);
+                watcherDisposals.push(sandbox.spy(watcher, 'dispose'));
+                return watcher;
+            });
         sandbox.stub(vscode.window, 'showErrorMessage').resolves(undefined);
     });
 
@@ -309,7 +419,11 @@ suite('Language service initialization cancellation', () => {
         }
     }
 
-    function configure(stdio: boolean, multiServer: boolean, reply = false): void {
+    function configure(
+        stdio: boolean,
+        multiServer: boolean,
+        behavior: 'wait' | 'reply' | 'exit' = 'wait',
+    ): void {
         const getConfiguration = vscode.workspace.getConfiguration;
         sandbox.stub(vscode.workspace, 'getConfiguration').callsFake((section, scope) => {
             const original = getConfiguration(section, scope);
@@ -334,7 +448,11 @@ suite('Language service initialization cancellation', () => {
         });
         // Use the real child process, TCP/stdio streams, and LanguageClient.
         // The stand-in can read initialize without answering it.
-        const script = `
+        const reply = behavior === 'reply';
+        const script =
+            behavior === 'exit'
+                ? 'process.exit(1)'
+                : `
             const net = require('node:net');
             const input = ${stdio ? 'process.stdin' : "net.connect(Number(process.env.VSCR_LSP_PORT), '127.0.0.1')"};
             const output = ${stdio ? 'process.stdout' : 'input'};
@@ -403,6 +521,37 @@ suite('Language service initialization cancellation', () => {
         }) as typeof childProcess.spawn);
     }
 
+    test('failed TCP starts release subscriptions on each retry in the same folder', async () => {
+        configure(false, true, 'exit');
+        const uri = vscode.Uri.file(directory);
+        sandbox
+            .stub(vscode.workspace, 'getWorkspaceFolder')
+            .returns({ uri, name: 'project', index: 0 });
+        sandbox.stub(vscode.workspace, 'textDocuments').value([]);
+        service = new LanguageService();
+        const state = service as unknown as {
+            clients: Map<string, LanguageClient>;
+            clientUpdates: Map<string, Promise<void>>;
+        };
+        const baseline = extensionContext.subscriptions.length;
+        const counts: number[] = [];
+        for (const name of ['first.R', 'second.R']) {
+            const file = vscode.Uri.joinPath(uri, name);
+            await fs.writeFile(file.fsPath, 'x <- 1');
+            await vscode.workspace.openTextDocument(file);
+            await Promise.all(state.clientUpdates.values());
+            assert.strictEqual(state.clients.size, 0);
+            counts.push(extensionContext.subscriptions.length);
+        }
+        assert.deepStrictEqual(
+            children.map((child) => child.exitCode),
+            [1, 1],
+        );
+        assert.strictEqual(watcherDisposals.length, 2);
+        watcherDisposals.forEach((dispose) => sinon.assert.calledOnce(dispose));
+        assert.deepStrictEqual(counts, [baseline, baseline]);
+    });
+
     for (const stdio of [false, true]) {
         test(`disposal terminates ${stdio ? 'stdio' : 'connected TCP'} initialization which never replies`, async function () {
             if (stdio && process.platform === 'win32') {
@@ -446,7 +595,9 @@ suite('Language service initialization cancellation', () => {
             if (stdio && process.platform === 'win32') {
                 this.skip();
             }
-            configure(stdio, false, true);
+            configure(stdio, false, 'reply');
+            const subscriptions = extensionContext.subscriptions;
+            const baseline = subscriptions.length;
             service = new LanguageService();
             const state = service as unknown as {
                 clients: Map<string, LanguageClient>;
@@ -454,6 +605,9 @@ suite('Language service initialization cancellation', () => {
             };
             await waitFor(() => state.clients.get('global')?.isRunning() === true);
             const client = state.clients.get('global')!;
+            assert.ok(subscriptions.includes(client));
+            assert.ok(subscriptions.includes(createWatcher.firstCall.returnValue));
+            assert.strictEqual(subscriptions.length, baseline + 2);
             const first = children[0];
             assert.strictEqual(children.length, 1);
             const firstExit = new Promise<void>((resolve) => first.once('close', () => resolve()));
@@ -470,6 +624,7 @@ suite('Language service initialization cancellation', () => {
             );
             await client.start();
             assert.strictEqual(client.isRunning(), true);
+            assert.strictEqual(subscriptions.length, baseline + 2);
             assert.strictEqual(children.length, 2);
             const next = children[1];
             const nextExit = new Promise<void>((resolve) => next.once('close', () => resolve()));

@@ -22,7 +22,7 @@ import * as completions from './completions';
 import { SessionSignatureHelpProvider } from './signatureHelp';
 import * as plotViewer from './plotViewer';
 import { PlotManager } from './plotViewer/types';
-import * as languageService from './languageService';
+import { LanguageService } from './languageService';
 import { RTaskProvider } from './tasks';
 import { showRDebuggerCompatibilityWarningOnce } from './rDebuggerCompatibility';
 import { InteractiveManager } from './interactive/manager';
@@ -45,6 +45,7 @@ export let globalPlotManager: PlotManager | undefined = undefined;
 export let rmdPreviewManager: rmarkdown.RMarkdownPreviewManager | undefined = undefined;
 export let rmdKnitManager: rmarkdown.RMarkdownKnitManager | undefined = undefined;
 export let sessionStatusBarItem: vscode.StatusBarItem | undefined = undefined;
+let languageService: LanguageService | undefined;
 
 // Called (once) when the extension is activated
 export async function activate(
@@ -237,7 +238,8 @@ export async function activate(
             );
             void vscode.commands.executeCommand('workbench.extensions.search', '@installed r-lsp');
         } else {
-            context.subscriptions.push(new languageService.LanguageService());
+            languageService = new LanguageService();
+            context.subscriptions.push(languageService);
         }
     }
 
@@ -380,9 +382,16 @@ export function ensureWorkspaceViewer(): void {
 }
 
 export async function deactivate(): Promise<void> {
-    await Promise.all([
-        shutdownHtmlWidgetViewers(true),
-        (globalPlotManager as plotViewer.CommonPlotManager)?.dispose(),
-    ]);
-    await session.shutdownSessionWatcher();
+    // Keep the extension host alive through the language servers' shutdown timeout.
+    const stoppingServers = languageService?.dispose();
+    try {
+        await Promise.all([
+            shutdownHtmlWidgetViewers(true),
+            (globalPlotManager as plotViewer.CommonPlotManager)?.dispose(),
+        ]);
+        await session.shutdownSessionWatcher();
+    } finally {
+        await stoppingServers;
+        languageService = undefined;
+    }
 }
