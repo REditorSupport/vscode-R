@@ -417,11 +417,7 @@ local({
   runtime$interactive_connected <- TRUE
   utils::View(sample, "interactive explicit")
   runtime$interactive_connected <- FALSE
-  host_messages(1L)
-  expect_identical(
-    tail(vapply(opens(), function(message) message$params$title, ""), 1L),
-    "interactive explicit"
-  )
+  expect_identical(wait_generations("interactive explicit", 1L), 1L)
 
   # While sess answers a socket request, a session that only this client
   # controls keeps its connection. An Interactive session falls back to the sess
