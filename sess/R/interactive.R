@@ -273,7 +273,7 @@ interactive_start <- function(config, managed = FALSE) {
 #' @param code R code to evaluate in the global environment.
 #' @param source Optional source-location metadata.
 #' @keywords internal
-interactive_execute <- function(id, code, source = NULL) {
+interactive_execute <- function(id, code, source = NULL, jdv_address = NULL) {
   .sess_env$interactive_skip_task <- TRUE
   if (!isTRUE(.sess_env$interactive_connected)) {
     stop("No Interactive agent connected")
@@ -288,6 +288,9 @@ interactive_execute <- function(id, code, source = NULL) {
     stop("Execution identifier already evaluated; query the agent for its result")
   }
   assign(id, TRUE, envir = .sess_env$interactive_seen)
+  previous_jdv <- .sess_env$attach_jdv
+  generation <- .sess_env$transport_generation
+  .sess_env$attach_jdv <- if (.ipc_json_string(jdv_address)) list(address = jdv_address)
   .sess_env$interactive_id <- id
   .sess_env$interactive_plot_groups <- integer()
   on.exit(
@@ -295,6 +298,9 @@ interactive_execute <- function(id, code, source = NULL) {
       # Live full-table viewers must discard cached filter/sort indices after code
       # may have edited their data by reference (including failed executions).
       .sess_env$dataview_revision <- (.sess_env$dataview_revision %||% 0) + 1
+      if (identical(generation, .sess_env$transport_generation)) {
+        .sess_env$attach_jdv <- previous_jdv
+      }
       .sess_env$interactive_id <- NULL
       .interactive_plot_context()
     },

@@ -57,7 +57,11 @@ export class SessionAgent {
     private journal: SessionJournal;
     private assets: AssetStore;
     private clients = new Set<Client>();
-    private lease?: { client: string; until: number };
+    private lease?: {
+        client: string;
+        until: number;
+        jdv?: { socket: net.Socket; address: string };
+    };
     private manifest: SessionManifest;
     private backend: SessionBackend;
     private unsubscribe: () => void;
@@ -387,6 +391,9 @@ export class SessionAgent {
         socket.on('close', () => {
             clearTimeout(authTimer);
             this.clients.delete(client);
+            if (this.lease?.jdv?.socket === socket) {
+                this.lease.jdv = undefined;
+            }
             if (this.manifest.status === 'exited' && !this.clients.size && !this.stopped) {
                 this.closeAfterExit(true);
             }
@@ -432,25 +439,53 @@ export class SessionAgent {
             case 'messagePage':
                 result = client.pages.read(String(params.token), Number(params.offset));
                 break;
-            case 'claim':
+            case 'claim': {
+                const previous = this.lease;
                 if (
                     !this.lease ||
                     this.lease.until < Date.now() ||
-                    this.lease.client === client.id ||
+                    previous?.client === client.id ||
                     params.force === true ||
                     ![...this.clients].some(
                         (other) =>
                             other.authenticated &&
-                            other.id === this.lease?.client &&
+                            other.id === previous?.client &&
                             !other.socket.destroyed,
                     )
                 ) {
-                    this.lease = { client: client.id, until: Date.now() + 60000 };
+                    const address = params.jdvAddress;
+                    if (address !== undefined && (typeof address !== 'string' || !address.trim())) {
+                        throw new Error('Invalid jdv listener address');
+                    }
+                    const sameWindow = previous?.client === client.id;
+                    this.lease = {
+                        client: client.id,
+                        until: Date.now() + 60000,
+                        // Helper connections can renew control without replacing the listener.
+                        jdv:
+                            address !== undefined
+                                ? { socket: client.socket, address }
+                                : sameWindow
+                                  ? previous.jdv
+                                  : undefined,
+                    };
+                    if (previous && !sameWindow) {
+                        for (const other of this.clients) {
+                            if (
+                                other.authenticated &&
+                                other.id === previous.client &&
+                                !other.socket.destroyed
+                            ) {
+                                this.send(other.socket, { control: false });
+                            }
+                        }
+                    }
                     result = true;
                 } else {
                     result = false;
                 }
                 break;
+            }
             case 'heartbeat':
                 if (this.lease?.client === client.id) {
                     this.lease.until = Date.now() + 60000;
@@ -1091,7 +1126,15 @@ export class SessionAgent {
         this.dispatching = true;
         const abort = new AbortController();
         this.dispatchAbort = abort;
-        const attempt = this.backend.dispatch(record, { signal: abort.signal });
+        const attempt = this.backend.dispatch(record, {
+            signal: abort.signal,
+            jdvAddress: () => {
+                const lease = this.lease;
+                return lease?.jdv && lease.until >= Date.now() && !lease.jdv.socket.destroyed
+                    ? lease.jdv.address
+                    : undefined;
+            },
+        });
         let settled!: () => void;
         this.dispatchAttempt = new Promise((resolve) => {
             settled = resolve;

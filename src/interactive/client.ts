@@ -19,6 +19,7 @@ export class AgentClient extends EventEmitter {
     private incomingPageBytes = 0;
     private closing = false;
     private ready = false;
+    private controlRevision = 0;
     control = false;
     get connected(): boolean {
         return this.ready && this.socket !== undefined && !this.socket.destroyed;
@@ -27,6 +28,10 @@ export class AgentClient extends EventEmitter {
     constructor(
         public manifest: SessionManifest,
         readonly clientId: string = randomUUID(),
+        private readonly jdvListener?: (manifest: SessionManifest) => Promise<{
+            address: string;
+            dispose(): void | Promise<void>;
+        }>,
     ) {
         super();
     }
@@ -70,6 +75,12 @@ export class AgentClient extends EventEmitter {
                     .finally(() => {
                         this.queuedEventBytes -= queuedBytes;
                     });
+                return;
+            }
+            if (message.control === false && this.socket === socket) {
+                this.controlRevision++;
+                this.control = false;
+                this.emit('activity');
                 return;
             }
             const id = Number(message.id);
@@ -178,20 +189,21 @@ export class AgentClient extends EventEmitter {
             );
         }
         this.manifest = manifest;
-        const control =
-            options.claim === false
-                ? false
-                : await this.request<boolean>('claim', {}, options.timeout);
+        if (options.claim !== false) {
+            await this.claim(false, options.timeout);
+        }
         this.assertConnection(socket);
-        this.control = control;
         this.ready = true;
         this.heartbeat = setInterval(() => {
+            const revision = this.controlRevision;
             void this.request<{ control: boolean; status: SessionManifest['status'] }>('heartbeat')
                 .then((value) => {
                     if (this.socket !== socket || socket.destroyed) {
                         return;
                     }
-                    this.control = value.control;
+                    if (revision === this.controlRevision) {
+                        this.control = value.control;
+                    }
                     this.manifest.status = value.status;
                     this.emit('activity');
                 })
@@ -199,6 +211,33 @@ export class AgentClient extends EventEmitter {
         }, 20000);
         this.heartbeat.unref();
         this.emit('activity');
+    }
+
+    async claim(force = false, timeout?: number): Promise<boolean> {
+        const socket = this.socket;
+        if (!socket || socket.destroyed) {
+            throw new Error('Session agent is disconnected');
+        }
+        const listener = await this.jdvListener?.(this.manifest).catch(() => undefined);
+        let claimed = false;
+        try {
+            this.assertConnection(socket);
+            const revision = this.controlRevision;
+            const accepted = await this.request<boolean>(
+                'claim',
+                { force, jdvAddress: listener?.address },
+                timeout,
+            );
+            this.assertConnection(socket);
+            claimed = accepted && revision === this.controlRevision;
+            this.control = claimed;
+            this.emit('activity');
+            return claimed;
+        } finally {
+            if (!claimed) {
+                await listener?.dispose();
+            }
+        }
     }
 
     private emitEvent(event: SessionEvent): void {

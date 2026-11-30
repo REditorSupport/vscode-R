@@ -8,6 +8,7 @@ import {
     BackendCapabilities,
     BackendEvent,
     ClientReply,
+    type DispatchOptions,
     DispatchNotSentError,
     InputReply,
     InspectionRequest,
@@ -199,7 +200,7 @@ export class SessBackend implements SessionBackend {
             `${rString(this.options.library)}, ${rString(bootstrap)}, ${support}, managed=${this.ownership === 'managed' ? 'TRUE' : 'FALSE'})`;
         await this.frontend.bootstrap(code);
     }
-    async dispatch(submission: Submission, options?: { signal?: AbortSignal }): Promise<void> {
+    async dispatch(submission: Submission, options?: DispatchOptions): Promise<void> {
         await this.startup;
         if (this.closed) {
             throw new Error('Backend is disposed');
@@ -209,7 +210,7 @@ export class SessBackend implements SessionBackend {
         this.stderrFlushed = false;
         this.outputDrained = false;
         try {
-            await this.frontend.dispatch(submission, options?.signal);
+            await this.frontend.dispatch(submission, options?.signal, options?.jdvAddress);
         } catch (error) {
             if (error instanceof DispatchNotSentError) {
                 this.current = undefined;

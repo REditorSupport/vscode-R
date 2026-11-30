@@ -72,6 +72,12 @@ export type BackendEvent = (
     | { type: 'exit'; code?: number | null; signal?: string | null }
 ) & { executionId?: string };
 
+export interface DispatchOptions {
+    signal?: AbortSignal;
+    /** Read the controller's address immediately before writing the evaluation. */
+    jdvAddress?: () => string | undefined;
+}
+
 export interface SessionBackend {
     readonly ownership: BackendOwnership;
     readonly capabilities: BackendCapabilities;
@@ -82,7 +88,7 @@ export interface SessionBackend {
      * outcome. `signal` cancels the dispatch until the code is written, which
      * then rejects with {@link DispatchNotSentError}; it has no effect after.
      */
-    dispatch(submission: Submission, options?: { signal?: AbortSignal }): Promise<void>;
+    dispatch(submission: Submission, options?: DispatchOptions): Promise<void>;
     inspect(request: InspectionRequest): Promise<unknown>;
     replyInput(reply: InputReply): Promise<void>;
     replyClientRequest(id: string, reply: ClientReply): Promise<void>;

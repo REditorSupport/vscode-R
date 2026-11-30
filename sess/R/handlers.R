@@ -1518,17 +1518,7 @@ handle_dataview_dispose <- function(params) {
       if (!owned && !identical(connection$state, "disconnected")) {
         return(FALSE)
       }
-      if (is.null(address)) {
-        if (isTRUE(.sess_env$interactive_connected)) {
-          # Interactive resolves the current controller's viewer host.
-          if (isTRUE(.sess_env$answering_request)) {
-            return(FALSE)
-          }
-          address <- request_client("jdv/address")$address
-        } else {
-          address <- .sess_env$attach_jdv[["address"]]
-        }
-      }
+      address <- address %||% .sess_env$attach_jdv[["address"]]
       if (!is.character(address) || length(address) != 1L || is.na(address) || !nzchar(address)) {
         return(FALSE)
       }

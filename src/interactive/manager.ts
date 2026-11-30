@@ -260,7 +260,7 @@ export class InteractiveManager
         );
         command('r.interactive.takeControl', (value) =>
             this.forView(value, async (view) => {
-                view.client.control = await view.client.request<boolean>('claim', { force: true });
+                await view.client.claim(true);
                 this.updateStatus();
                 this.changes.fire(undefined);
             }),
@@ -1557,8 +1557,15 @@ export class InteractiveManager
         if (previous) {
             this.disposeView(previous, false);
         }
-        const client = new AgentClient(manifest, this.clientId);
-        const created: vscode.Disposable[] = [{ dispose: () => client.close() }];
+        const client = this.createClient(manifest);
+        const created: vscode.Disposable[] = [
+            {
+                dispose: () => {
+                    client.close();
+                    disposeJdvHost(interactiveJdvHostKey(manifest.id, manifest.generation));
+                },
+            },
+        ];
         try {
             try {
                 await client.connect();
@@ -1777,6 +1784,17 @@ export class InteractiveManager
             }
             throw error;
         }
+    }
+
+    private createClient(manifest: SessionManifest): AgentClient {
+        return new AgentClient(manifest, this.clientId, async (current) => {
+            if (current.status === 'exited' || current.status === 'stopping') {
+                throw new Error('The R session is unavailable.');
+            }
+            const hostKey = interactiveJdvHostKey(current.id, current.generation);
+            const address = await getJdvAddress(`${current.id}:${current.generation}`, hostKey);
+            return { address, dispose: () => disposeJdvHost(hostKey, address) };
+        });
     }
 
     private registerTarget(client: AgentClient): session.Session {
@@ -2702,12 +2720,7 @@ export class InteractiveManager
         const client = view.client;
         const params = object(data.params ?? {});
         try {
-            let result: unknown;
-            if (data.method === 'jdv/address') {
-                result = { address: await this.jdvAddress(view) };
-            } else {
-                result = await session.handleEditorRequest(String(data.method), params);
-            }
+            const result = await session.handleEditorRequest(String(data.method), params);
             await client.request('clientReply', { id: data.id, result });
         } catch (error) {
             await client
@@ -3525,7 +3538,7 @@ export class InteractiveManager
             this.views.delete(`${manifest.id}:${generation}`);
             view.history.push(view.model);
             view.model = new Transcript(manifest.generation);
-            view.client = new AgentClient(manifest, this.clientId);
+            view.client = this.createClient(manifest);
             this.views.set(`${manifest.id}:${manifest.generation}`, view);
             const target = this.registerTarget(view.client);
             session.replaceSessionTransport(view.target, target);

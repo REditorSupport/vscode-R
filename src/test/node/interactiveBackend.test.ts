@@ -22,6 +22,7 @@ import {
     BackendEvent,
     ClientReply,
     DispatchNotSentError,
+    type DispatchOptions,
     InspectionRequest,
     SessionBackend,
     StopRefusedError,
@@ -71,9 +72,11 @@ class FakeBackend implements SessionBackend {
     }
     /** The cancellation signal of the latest dispatch. */
     signal?: AbortSignal;
-    dispatch(submission: Submission, options?: { signal?: AbortSignal }): Promise<void> {
+    jdvAddress?: () => string | undefined;
+    dispatch(submission: Submission, options?: DispatchOptions): Promise<void> {
         this.submissions.push(submission);
         this.signal = options?.signal;
+        this.jdvAddress = options?.jdvAddress;
         return this.dispatchResult();
     }
     inspect(request: InspectionRequest): Promise<unknown> {
@@ -582,6 +585,19 @@ suite('Interactive backend contract', function () {
         await stopSession(manifest, client.clientId);
         assert.strictEqual(stops, 1);
     });
+    test('stops from a second connection without revoking its window control', async () => {
+        let stops = 0;
+        backend.stopResult = async () => {
+            stops++;
+            const heartbeat = await client.request<{ control: boolean }>('heartbeat');
+            assert.strictEqual(heartbeat.control, true);
+            assert.strictEqual(client.control, true);
+            backend.emit({ type: 'exit', code: 0 });
+        };
+        await stopSession(client.manifest, client.clientId);
+        assert.strictEqual(stops, 1);
+    });
+
     test('overlapping Stop requests each receive the outcome of the one in flight', async () => {
         let refuse!: () => void;
         let stops = 0;
@@ -909,6 +925,91 @@ suite('Interactive backend contract', function () {
             next.close();
         }
     });
+    test('dispatch reads the address of the live lease without persisting it', async () => {
+        const firstAddress = '/tmp/first-jdv.sock';
+        const nextAddress = '/tmp/next-jdv.sock';
+        let released = 0;
+        const next = new AgentClient(client.manifest, undefined, () =>
+            Promise.resolve({
+                address: nextAddress,
+                dispose: () => {
+                    released++;
+                },
+            }),
+        );
+        try {
+            assert.strictEqual(await client.request('claim', { jdvAddress: firstAddress }), true);
+            await next.connect();
+            assert.strictEqual(next.control, false);
+            assert.strictEqual(released, 1);
+            const id = await submit();
+            await until(() => backend.jdvAddress !== undefined);
+            assert.strictEqual(backend.jdvAddress?.(), firstAddress);
+
+            // arf can still be opening its connection when ownership changes.
+            assert.strictEqual(await next.claim(true), true);
+            await until(() => !client.control);
+            assert.strictEqual(backend.jdvAddress?.(), nextAddress);
+            const { manifest } = await next.snapshot();
+            assert.ok(!JSON.stringify(manifest).includes(nextAddress));
+            assert.ok(!JSON.stringify(await record(id)).includes(firstAddress));
+            assert.ok(!JSON.stringify(await record(id)).includes(nextAddress));
+
+            next.close();
+            await until(() => backend.jdvAddress?.() === undefined);
+        } finally {
+            next.close();
+        }
+    });
+
+    test('shares control by client ID and dispatches to the last registered listener', async () => {
+        const first = '/tmp/first-jdv.sock';
+        const second = '/tmp/second-jdv.sock';
+        const helper = new AgentClient(client.manifest, client.clientId);
+        const other = new AgentClient(client.manifest);
+        try {
+            assert.strictEqual(await client.request('claim', { jdvAddress: first }), true);
+            await helper.connect({ claim: false });
+            assert.strictEqual(
+                (await helper.request<{ control: boolean }>('heartbeat')).control,
+                true,
+            );
+            assert.strictEqual(await helper.claim(), true);
+            await submit();
+            await until(() => backend.jdvAddress !== undefined);
+            assert.strictEqual(backend.jdvAddress?.(), first);
+            assert.strictEqual(client.control, true);
+
+            assert.strictEqual(await helper.request('claim', { jdvAddress: second }), true);
+            assert.strictEqual(backend.jdvAddress?.(), second);
+            assert.strictEqual(client.control, true);
+            await helper.request('detach');
+            assert.strictEqual(
+                (await client.request<{ control: boolean }>('heartbeat')).control,
+                false,
+            );
+            assert.strictEqual(backend.jdvAddress?.(), undefined);
+
+            await client.claim();
+            assert.strictEqual(await helper.request('claim', { jdvAddress: second }), true);
+            helper.close();
+            await until(() => backend.jdvAddress?.() === undefined);
+            assert.strictEqual(
+                (await client.request<{ control: boolean }>('heartbeat')).control,
+                true,
+            );
+
+            await helper.connect();
+            await other.connect({ claim: false });
+            assert.strictEqual(await other.claim(true), true);
+            await until(() => !client.control && !helper.control);
+            assert.strictEqual(backend.jdvAddress?.(), undefined);
+        } finally {
+            helper.close();
+            other.close();
+        }
+    });
+
     test('observer requests and stale generations cannot invoke the backend', async () => {
         const observer = new AgentClient(client.manifest);
         await observer.connect();

@@ -16,7 +16,6 @@ local({
   session_server <- NULL
   previous_plot_path <- runtime$latest_plot_path
   previous_interactive_connected <- runtime$interactive_connected
-  original_request_client <- ns$request_client
   pipe <- processx::conn_create_pipepair()
   host <- NULL
   on.exit(
@@ -29,9 +28,6 @@ local({
         if (.Platform$OS.type != "windows") unlink(endpoint)
       }
       jdv::jdv_disconnect()
-      unlockBinding("request_client", ns)
-      assign("request_client", original_request_client, envir = ns)
-      lockBinding("request_client", ns)
       runtime$con <- previous_con
       runtime$attach_jdv <- previous_attach_jdv
       runtime$latest_plot_path <- previous_plot_path
@@ -433,42 +429,6 @@ local({
     expect_identical(wait_generations("arrow", 1L), 1L)
   }
 
-  # Explicit View() in Interactive opens the regular jdv panel before trying
-  # the inline rich-output path used by ordinary cell results.
-  unlockBinding("request_client", ns)
-  assign(
-    "request_client",
-    function(action, args = list()) {
-      expect_identical(action, "jdv/address")
-      list(address = address)
-    },
-    envir = ns
-  )
-  lockBinding("request_client", ns)
-  runtime$interactive_connected <- TRUE
-  utils::View(sample, "interactive explicit")
-  runtime$interactive_connected <- FALSE
-  host_messages(1L)
-  expect_identical(
-    tail(vapply(opens(), function(message) message$params$title, ""), 1L),
-    "interactive explicit"
-  )
-
-  # An Interactive session answering a request cannot ask for its controller's address.
-  unlockBinding("request_client", ns)
-  assign("request_client", original_request_client, envir = ns)
-  lockBinding("request_client", ns)
-  local({
-    # Interactive notifications do not use this pipe, so the decision is checked.
-    on.exit({
-      runtime$interactive_connected <- FALSE
-      runtime$answering_request <- NULL
-    })
-    runtime$interactive_connected <- TRUE
-    runtime$answering_request <- TRUE
-    expect_false(sess:::.jdv_connect())
-  })
-  expect_identical(jdv::jdv_connection()$address, address)
   configured <- runtime$attach_jdv
   runtime$attach_jdv <- list(unavailable = list(code = "listener_failed", message = "No listener"))
   expect_false(sess:::.jdv_connect())

@@ -68,6 +68,13 @@ R sinks, frontend styling, and forked workers cannot rewrite those frames. A
 server reply timeout after execution started does not cancel R; its events still
 establish completion. Other transport failures remain ambiguous without retries.
 
+The editor registers its jdv listener with its control claim. Immediately before
+writing a cell to arf, the agent reads the current lease and passes that listener
+address to the cell. A queued cell therefore uses the editor that controls the
+session at dispatch. A running cell keeps its original address. Control claims
+and their addresses are kept in memory, and reconnecting editors claim again.
+Explicit Open Data Viewer requests continue to carry their own address.
+
 The backend attaches to arf before submitting code. Before running a submission,
 sess publishes an arf event carrying its ID, so the event's arf execution ID
 identifies that submission; a managed `user_input` acknowledgement reports the

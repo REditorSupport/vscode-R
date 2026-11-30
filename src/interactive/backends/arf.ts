@@ -700,7 +700,11 @@ export class Arf {
             throw new Error('Managed arf has not exited after forced termination');
         }
     }
-    async dispatch(submission: Submission, signal?: AbortSignal): Promise<void> {
+    async dispatch(
+        submission: Submission,
+        signal?: AbortSignal,
+        jdvAddress?: () => string | undefined,
+    ): Promise<void> {
         if (this.failure) {
             throw this.failure;
         }
@@ -725,11 +729,12 @@ export class Arf {
                 `arf could not be reached: ${connection.closed.message}`,
             );
         }
-        const code = `sess:::interactive_execute(${rString(submission.id)}, ${rString(submission.code)}, jsonlite::fromJSON(${rString(JSON.stringify(submission.source ?? null))}, simplifyVector=FALSE))`;
         // Nothing awaits from here until the request is written.
         if (signal?.aborted) {
             throw new DispatchNotSentError('The code was cancelled before it was sent');
         }
+        const address = jdvAddress?.();
+        const code = `sess:::interactive_execute(${rString(submission.id)}, ${rString(submission.code)}, jsonlite::fromJSON(${rString(JSON.stringify(submission.source ?? null))}, simplifyVector=FALSE), ${address ? rString(address) : 'NULL'})`;
         this.started = false;
         this.execution = {
             submission: submission.id,
