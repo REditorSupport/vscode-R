@@ -1486,12 +1486,72 @@ handle_dataview_dispose <- function(params) {
 # The oldest jdv release whose handle API and protocol sess implements.
 .jdv_min_version <- "0.1.0"
 
-# Whether the jdv namespace loads and is a supported version. An older
-# development build can load but lack parts of the API, such as
-# jdv_handle_register(), so the version is checked rather than single functions.
-.jdv_supported <- function() {
-  requireNamespace("jdv", quietly = TRUE) &&
-    package_version(getNamespaceVersion("jdv")) >= .jdv_min_version
+.configure_jdv_tools <- function(config) {
+  .sess_env$jdv_tools <- if (
+    is.list(config) &&
+      all(vapply(
+        config[c("tool_root", "library_helper", "consent_helper", "prepare_helper")],
+        .ipc_json_string,
+        logical(1L)
+      ))
+  ) {
+    config
+  }
+}
+
+.jdv_tool_preparer <- function() {
+  config <- .sess_env$jdv_tools
+  if (is.null(config)) {
+    return(NULL)
+  }
+  setup <- new.env(parent = baseenv())
+  sys.source(config$prepare_helper, envir = setup)
+  tool_environment <- setup$vscode_r_load_tool_helpers(c(
+    config$library_helper,
+    config$consent_helper
+  ))
+  function(install) {
+    setup$vscode_r_prepare_jdv(
+      config$tool_root,
+      config$consent_directory,
+      config$library_helper,
+      config$consent_helper,
+      as.character(.jdv_min_version),
+      can_prompt = install &&
+        .ipc_json_string(config$consent_directory) &&
+        dir.exists(config$consent_directory),
+      tool_environment = tool_environment
+    )
+  }
+}
+
+# Whether the jdv namespace loads and meets the supported minimum version.
+.jdv_supported <- function(install = FALSE, prepare = .jdv_tool_preparer()) {
+  if (isNamespaceLoaded("jdv")) {
+    compatible <- package_version(getNamespaceVersion("jdv")) >= .jdv_min_version
+    if (!compatible && install) {
+      message("Restart R before using a compatible jdv version; an older jdv is already loaded.")
+    }
+    return(compatible)
+  }
+  prepared <- tryCatch(
+    if (!is.null(prepare)) prepare(install),
+    error = function(e) {
+      if (install) message("Could not prepare jdv: ", conditionMessage(e))
+      FALSE
+    }
+  )
+  if (isTRUE(prepared)) {
+    return(TRUE)
+  }
+  # A manually connected sess can still use a compatible user library.
+  for (library in .libPaths()) {
+    version <- tryCatch(utils::packageVersion("jdv", lib.loc = library), error = function(e) NULL)
+    if (!is.null(version) && version >= .jdv_min_version) {
+      return(requireNamespace("jdv", lib.loc = library, quietly = TRUE))
+    }
+  }
+  FALSE
 }
 
 # Make sure jdv has a persistent connection to the viewer host of the client
@@ -1587,7 +1647,7 @@ handle_dataview_dispose <- function(params) {
     !is.symbol(expression) ||
       !nzchar(as.character(expression)) ||
       !isTRUE(track) ||
-      !.jdv_supported()
+      !isNamespaceLoaded("jdv")
   ) {
     return(NULL)
   }

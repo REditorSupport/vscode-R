@@ -384,6 +384,15 @@ vscode_r_attach_sess <- function(
       args$attachment_id <- attachment_id
       args$auto_activate <- auto_activate
     }
+    if (exists(".configure_jdv_tools", envir = ns, inherits = FALSE)) {
+      get(".configure_jdv_tools", envir = ns)(list(
+        tool_root = tool_root,
+        consent_directory = tool_consent_directory,
+        library_helper = tool_library_helper,
+        consent_helper = tool_consent_helper,
+        prepare_helper = tool_prepare_helper
+      ))
+    }
     vscode_r_with_rstudioapi(
       use_rstudioapi,
       tool_prepare_helper,

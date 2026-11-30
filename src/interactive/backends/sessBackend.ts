@@ -186,6 +186,19 @@ export class SessBackend implements SessionBackend {
             jgd: this.graphics.endpoint,
             token: this.token,
             useJgd: this.graphics.enabled,
+            jdvTools: this.settings.toolRoot
+                ? {
+                      tool_root: this.settings.toolRoot,
+                      consent_directory: path.join(
+                          this.settings.storage,
+                          'jdv-consent',
+                          this.settings.generation,
+                      ),
+                      library_helper: path.join(this.options.resources, 'tool-library.R'),
+                      consent_helper: path.join(this.options.resources, 'tool-consent.R'),
+                      prepare_helper: path.join(this.options.resources, 'prepare-tools.R'),
+                  }
+                : undefined,
         });
         // renv can overwrite these variables in arf. Its host-only support packages
         // remain reachable with the library environment inherited by the agent.

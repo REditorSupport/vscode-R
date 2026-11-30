@@ -717,13 +717,22 @@ export class SessionAgent {
                 const method = inspectionMethod(params.method);
                 // Opening a viewer and closing a handle change what every client
                 // of the session sees, while reading a page does not.
-                if (method === 'jdv_open_viewer' || method === 'jdv_handle_close') {
+                const inspectionParams = object(params.params ?? {});
+                const workspaceOpen =
+                    method === 'workspace_view' &&
+                    Array.isArray(inspectionParams.path) &&
+                    inspectionParams.path.length > 0;
+                if (
+                    workspaceOpen ||
+                    method === 'jdv_open_viewer' ||
+                    method === 'jdv_handle_close'
+                ) {
                     this.requireControl(client);
                 }
                 if (this.current) {
                     // A cleared output must not keep its value alive. R releases
                     // the handle once it is idle, before the next cell runs.
-                    const handle = object(params.params ?? {}).handle_id;
+                    const handle = inspectionParams.handle_id;
                     if (method === 'jdv_handle_close' && typeof handle === 'string') {
                         this.pendingHandleCloses.set(handle, 0);
                         result = true;
@@ -731,8 +740,7 @@ export class SessionAgent {
                     }
                     throw new Error('R is busy; cached data remains available. Retry when idle.');
                 }
-                const inspectionParams = object(params.params ?? {});
-                if (method === 'jdv_open_viewer') {
+                if (method === 'jdv_open_viewer' || method === 'workspace_view') {
                     delete inspectionParams.address;
                 }
                 // A viewer opened after control moved, even back to this

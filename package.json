@@ -2622,6 +2622,7 @@
     "coverage:sess": "node scripts/prepare-sess.js && Rscript --vanilla scripts/coverage-sess.R",
     "test:tool-library": "Rscript --vanilla R/tests/tool-library.R",
     "test:tool-consent": "Rscript --vanilla R/tests/tool-consent.R",
+    "test:prepare-jdv": "Rscript --vanilla R/tests/prepare-jdv.R",
     "test:prepare-jgd": "Rscript --vanilla R/tests/prepare-jgd.R",
     "test:prepare-rstudioapi": "Rscript --vanilla R/tests/prepare-rstudioapi.R",
     "test:interactive": "pnpm run pretest && pnpm run test:node",

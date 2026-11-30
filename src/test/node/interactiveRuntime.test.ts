@@ -88,6 +88,7 @@ suite('Interactive real R runtime', function () {
             label: 'Integration test',
             directory: process.cwd(),
             storage: path.join(root, id),
+            toolRoot: path.join(root, 'tools'),
             rPath: 'R',
             library,
             resources,
@@ -239,7 +240,7 @@ suite('Interactive real R runtime', function () {
             assert.strictEqual(await claimControl(client, { jdvAddress: host.address }), true);
             // Repeated strings keep the R fixture small while its encoded page exceeds the byte budget.
             const id = await submit(
-                'utils::View(data.frame(a = 1:300, b = rep(letters, length.out = 300), c = rep(strrep("x", 12000), 300), d = rep(strrep("y", 12000), 300)), "interactive jdv test")',
+                'stopifnot(file.exists(sess:::.sess_env$jdv_tools$prepare_helper)); utils::View(data.frame(a = 1:300, b = rep(letters, length.out = 300), c = rep(strrep("x", 12000), 300), d = rep(strrep("y", 12000), 300)), "interactive jdv test")',
             );
             assert.strictEqual((await finished(id)).state, 'success');
             const { peer, params } = await Promise.race([
@@ -1277,6 +1278,14 @@ huge`);
             assert.strictEqual((await finished(viewed)).state, 'success');
             assert.strictEqual(await openedAt('queued before handoff'), 'second');
 
+            const workspaceOpen = {
+                method: 'workspace_view',
+                params: { name: 'controlled', path: [{ kind: 'index', value: 1, name: 'df' }] },
+            };
+            await assert.rejects(client.request('inspect', workspaceOpen), /observing/);
+            assert.strictEqual(await observer.request('inspect', workspaceOpen), true);
+            assert.strictEqual(await openedAt('controlled$df'), 'second');
+
             const reopened = await observer.request('inspect', {
                 method: 'jdv_open_viewer',
                 params: {
@@ -1287,14 +1296,6 @@ huge`);
             });
             assert.strictEqual(reopened, true);
             assert.strictEqual(await openedAt('explicit viewer after handoff'), 'second');
-            assert.strictEqual(
-                await observer.request('inspect', {
-                    method: 'workspace_view',
-                    params: { name: 'controlled', path: [{ kind: 'index', value: 1, name: 'df' }] },
-                }),
-                true,
-            );
-            assert.strictEqual(await openedAt('controlled$df'), 'second');
             assert.ok(
                 !events.some(
                     (event) =>

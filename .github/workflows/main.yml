@@ -76,6 +76,8 @@ jobs:
       - uses: ./.github/actions/prepare-test-runtime
       - name: Verify terminal profile inheritance
         run: Rscript --vanilla R/tests/terminal-profile.R
+      - name: Verify managed jdv preparation
+        run: pnpm run test:prepare-jdv
       - name: Verify managed jgd preparation
         run: pnpm run test:prepare-jgd
       - name: Verify managed rstudioapi preparation

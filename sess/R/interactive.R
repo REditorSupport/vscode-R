@@ -164,6 +164,7 @@ interactive_start <- function(config, managed = FALSE) {
   if (!isTRUE(attached)) {
     stop("Could not connect to the session agent")
   }
+  .configure_jdv_tools(cfg$jdvTools)
   .sess_env$interactive_pid <- Sys.getpid()
   .sess_env$interactive_managed <- managed
   .sess_env$interactive_event_counter <- 0L

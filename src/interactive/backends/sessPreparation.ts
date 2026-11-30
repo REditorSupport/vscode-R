@@ -7,6 +7,17 @@ import { prepareStorage } from '../storage';
 
 const run = promisify(execFile);
 
+const runtimeHelpers = [
+    'interactive-worker.R',
+    'interactive-metrics.R',
+    'install_sess.R',
+    'sess-package-install.R',
+    'sess_source.R',
+    'prepare-tools.R',
+    'tool-library.R',
+    'tool-consent.R',
+];
+
 export async function installSessRuntime(
     extensionPath: string,
     root: string,
@@ -19,11 +30,7 @@ export async function installSessRuntime(
     const sources = [
         `${bundledSess}/DESCRIPTION`,
         `${bundledSess}/NAMESPACE`,
-        'R/interactive-worker.R',
-        'R/interactive-metrics.R',
-        'R/install_sess.R',
-        'R/sess-package-install.R',
-        'R/sess_source.R',
+        ...runtimeHelpers.map((file) => `R/${file}`),
     ];
     for (const directory of [`${bundledSess}/R`]) {
         for (const name of fs.readdirSync(path.join(extensionPath, directory)).sort()) {
@@ -82,13 +89,7 @@ export async function installSessRuntime(
             recursive: true,
             filter: (source) => !/\.(o|so|dll)$/.test(source),
         });
-        for (const file of [
-            'interactive-worker.R',
-            'interactive-metrics.R',
-            'install_sess.R',
-            'sess-package-install.R',
-            'sess_source.R',
-        ]) {
+        for (const file of runtimeHelpers) {
             fs.copyFileSync(path.join(extensionPath, 'R', file), path.join(resources, file));
         }
         await new Promise<void>((resolve, reject) => {

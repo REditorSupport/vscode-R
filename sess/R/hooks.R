@@ -126,10 +126,22 @@ runtime_start <- function(
       owner <- as.character(expression)
     }
     force(title)
-    # Resolve the variable behind View(<symbol>) before x is forced, so jdv can
-    # follow it. The lookup starts at the caller, never at this function's frame.
-    tracked_binding <- .jdv_track_binding(original_expression, parent.frame())
-
+    jdv_enabled <- !identical(getOption("sess.dataviewer", "auto"), "sess")
+    # Reuse the sourced helpers if this View() needs to install jdv.
+    prepare <- NULL
+    if (jdv_enabled && !isNamespaceLoaded("jdv")) {
+      prepare <- tryCatch(.jdv_tool_preparer(), error = function(e) NULL)
+    }
+    jdv_ready <- FALSE
+    binding <- NULL
+    if (jdv_enabled) {
+      # Resolve the caller's binding before forcing x. Forcing an unreadable
+      # promise can change whether jdv considers it safe to follow.
+      jdv_ready <- .jdv_supported(prepare = prepare)
+      if (jdv_ready) {
+        binding <- .jdv_track_binding(original_expression, parent.frame())
+      }
+    }
     view_type <- if (dataview_is_table(x)) {
       "table"
     } else if (listview_supported(x)) {
@@ -138,11 +150,24 @@ runtime_start <- function(
       "object"
     }
     title_key <- paste(as.character(title), collapse = "\n")
+    arrow <- .jdv_is_arrow(x)
     if (
-      (view_type %in% c("table", "list") || .jdv_is_arrow(x)) &&
-        .jdv_show(x, title_key, tracked_binding)
+      (view_type %in% c("table", "list") || arrow) &&
+        jdv_enabled &&
+        (!arrow || requireNamespace("nanoarrow", quietly = TRUE))
     ) {
-      return(invisible(NULL))
+      can_install <- is.null(.sess_env$view_owner) && !isTRUE(.sess_env$answering_request)
+      # The value is needed to rule out Arrow input without nanoarrow before
+      # offering installation. A newly installed jdv has no pre-force binding.
+      if (jdv_ready || (can_install && .jdv_supported(install = TRUE, prepare = prepare))) {
+        if (.jdv_show(x, title_key, if (!arrow) binding)) {
+          return(invisible(NULL))
+        }
+      } else if (can_install) {
+        message(
+          "Could not use a compatible jdv. Install jdv in a library visible to this R session and try again."
+        )
+      }
     }
     # Explicit View() in Interactive should open the normal data viewer when
     # jdv is available. Inline rich output remains the fallback when it is not.

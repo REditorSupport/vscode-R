@@ -2,6 +2,7 @@
 // Shared by consent eligibility and R package preparation.
 export const TOOL_MINIMUM_VERSIONS = {
     jgd: '0.1.0',
+    jdv: '0.1.0',
     // The first release that exports the document position and range helpers used by sess.
     rstudioapi: '0.4.0',
 } as const;

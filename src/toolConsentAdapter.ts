@@ -15,6 +15,7 @@ function dismissedMinimumVersionKey(packageName: string): string {
 const hostSessionState: ToolConsentSessionState = { promptedPackages: new Set() };
 
 const OPTIONAL_NOTICES: Record<ToolPackageName, string> = {
+    jdv: 'Declining keeps the available data viewer fallback.',
     jgd: 'Automatic plot backend setup is optional; declining uses the available fallback.',
     rstudioapi: 'RStudio API emulation is optional; declining skips installing rstudioapi.',
 };
