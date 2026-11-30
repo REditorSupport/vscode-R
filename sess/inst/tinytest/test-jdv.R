@@ -2,6 +2,11 @@
 if (!requireNamespace("jdv", quietly = TRUE)) {
   exit_file("jdv is not installed")
 }
+if (!sess:::.jdv_supported()) {
+  # An installed jdv older than the supported release keeps the sess data viewer.
+  expect_false(sess:::.jdv_connect())
+  exit_file("jdv is older than the supported release")
+}
 
 local({
   ns <- asNamespace("sess")

@@ -159,13 +159,41 @@ suite('Interactive real R runtime', function () {
         });
     };
 
+    /** Whether the session's jdv loads and is a release that sess uses. */
+    const jdvAvailable = async (): Promise<boolean> => {
+        const id = await submit('cat(sess:::.jdv_supported())');
+        await finished(id);
+        return text(id).trim() === 'TRUE';
+    };
+
+    test('an installed jdv older than the supported release keeps the sess viewer', async function () {
+        const id = await submit(
+            'cat(requireNamespace("jdv", quietly = TRUE) && !sess:::.jdv_supported())',
+        );
+        await finished(id);
+        if (text(id).trim() !== 'TRUE') {
+            this.skip();
+            return;
+        }
+        const display = await submit('data.frame(a = 1:3)');
+        assert.strictEqual((await finished(display)).state, 'success');
+        const table = events.find(
+            (event) => event.executionId === display && event.data.kind === 'table',
+        );
+        assert.ok(table);
+        assert.ok(!isJdvOutput(table.data));
+        const page = await client.request<{ rows: Record<string, number>[] }>('inspect', {
+            method: 'dataview_page',
+            params: { view_id: table.data.viewId, startRow: 0, endRow: 3 },
+        });
+        assert.deepStrictEqual(
+            page.rows.map((row) => row['1']),
+            [1, 2, 3],
+        );
+    });
+
     test('opens jdv from an Interactive cell and serves a page while R is idle', async function () {
-        const availability = await run('Rscript', [
-            '--vanilla',
-            '-e',
-            "cat(requireNamespace('jdv', quietly=TRUE))",
-        ]);
-        if (availability.stdout.trim() !== 'TRUE') {
+        if (!(await jdvAvailable())) {
             this.skip();
             return;
         }
@@ -799,10 +827,6 @@ sess::display("display-${cell}", "text/plain"); cat("stderr-${cell}\\n", file=st
         assert.strictEqual((await finished(check)).state, 'success');
     });
 
-    const jdvAvailable = async (): Promise<boolean> =>
-        (
-            await run('Rscript', ['--vanilla', '-e', "cat(requireNamespace('jdv', quietly=TRUE))"])
-        ).stdout.trim() === 'TRUE';
     const inspect = (request: {
         method: string;
         params: Record<string, unknown>;

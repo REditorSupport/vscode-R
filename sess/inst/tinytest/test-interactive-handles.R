@@ -2,6 +2,12 @@
 if (!requireNamespace("jdv", quietly = TRUE)) {
   exit_file("jdv is not installed")
 }
+if (!sess:::.jdv_supported()) {
+  # An installed jdv older than the supported release leaves previews to the
+  # dataview registry.
+  expect_null(sess:::.interactive_handle_preview(data.frame(a = 1), "table"))
+  exit_file("jdv is older than the supported release")
+}
 
 ns <- asNamespace("sess")
 env <- sess:::.sess_env
