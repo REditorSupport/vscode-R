@@ -1,22 +1,37 @@
 [
   {
     "name": "workspace.R",
-    "url": "https://raw.githubusercontent.com/REditorSupport/languageserver/71e71b36f19e3f4f118d8b1f956db99fa76ef193/R/workspace.R",
-    "sha256": "8af7cd220a570c8324a8a63cffde2bf773116618c92d233de1c46d7d172ea94f"
+    "url": "https://raw.githubusercontent.com/REditorSupport/languageserver/8afd6768773640648f92cc083425c6b17ad44f23/R/workspace.R",
+    "sha256": "35c0e4b2220e4976b296333cce14f0c1d1f1c860f45f0d5788acdcdd264bfb1e"
+  },
+  {
+    "name": "source-path-completion.R",
+    "url": "https://raw.githubusercontent.com/REditorSupport/languageserver/8afd6768773640648f92cc083425c6b17ad44f23/R/source-path-completion.R",
+    "sha256": "0c8864a76fc6ac4518b535fede6b3ccbbf8d68fa479565ca3111eeb880c575dd"
+  },
+  {
+    "name": "completion.R",
+    "url": "https://raw.githubusercontent.com/REditorSupport/languageserver/8afd6768773640648f92cc083425c6b17ad44f23/R/completion.R",
+    "sha256": "63f644dae9cd6e8f4ea9a4baf89cad2ae517ebf2913f8f421c3d3fc97126f4d5"
   },
   {
     "name": "definition.R",
-    "url": "https://raw.githubusercontent.com/REditorSupport/languageserver/71e71b36f19e3f4f118d8b1f956db99fa76ef193/R/definition.R",
+    "url": "https://raw.githubusercontent.com/REditorSupport/languageserver/8afd6768773640648f92cc083425c6b17ad44f23/R/definition.R",
     "sha256": "47f0adcb30954398c2027f78fa764c01dfe7f8f6a678dabd23a5359ea736846d"
   },
   {
     "name": "glue-provider.R",
-    "url": "https://raw.githubusercontent.com/REditorSupport/languageserver/71e71b36f19e3f4f118d8b1f956db99fa76ef193/R/glue-provider.R",
+    "url": "https://raw.githubusercontent.com/REditorSupport/languageserver/8afd6768773640648f92cc083425c6b17ad44f23/R/glue-provider.R",
     "sha256": "66f320e73289151bc9da9557246c0217b0153a54ac57b86cb86f5d000c83eb41"
   },
   {
+    "name": "backend-styler.R",
+    "url": "https://raw.githubusercontent.com/REditorSupport/languageserver/8afd6768773640648f92cc083425c6b17ad44f23/R/backend-styler.R",
+    "sha256": "1f7c0a999e645662a7c1f700d840d5b42d19dd67a5ca861d7ee2a8f2369d5f5e"
+  },
+  {
     "name": "embedded.R",
-    "url": "https://raw.githubusercontent.com/REditorSupport/languageserver/71e71b36f19e3f4f118d8b1f956db99fa76ef193/R/embedded.R",
-    "sha256": "fda3c5e0b8264cbfc4ce88448bd58f80de454577eef663d288c7523a290360cd"
+    "url": "https://raw.githubusercontent.com/REditorSupport/languageserver/8afd6768773640648f92cc083425c6b17ad44f23/R/embedded.R",
+    "sha256": "3c42f013ca3a9b075b47b26f48869760e26e0a6cb44071ac5f870166f6c3e1d2"
   }
 ]
