@@ -1483,18 +1483,27 @@ handle_dataview_dispose <- function(params) {
   }
 }
 
+# The oldest jdv release whose handle API and protocol sess implements.
+.jdv_min_version <- "0.1.0"
+
+# Whether the jdv namespace loads and is a supported version. An older
+# development build can load but lack parts of the API, such as
+# jdv_handle_register(), so the version is checked rather than single functions.
+.jdv_supported <- function() {
+  requireNamespace("jdv", quietly = TRUE) &&
+    package_version(getNamespaceVersion("jdv")) >= .jdv_min_version
+}
+
 # Make sure jdv has a persistent connection to this session's viewer host.
 # Returns FALSE, leaving the user's own jdv state untouched, when the sess data
-# viewer should be used instead: jdv is missing or opted out, VS Code offers no
-# transport, or jdv is already connected elsewhere or owned by an embedding host.
+# viewer should be used instead: jdv is missing, too old or opted out, VS Code
+# offers no transport, or jdv is already connected elsewhere or owned by an
+# embedding host.
 # Every failure, whether a jdv_error (jdv_error_in_use, jdv_error_connect_failed)
 # or the transport request itself failing, means the same fallback, so errors
 # are not told apart.
 .jdv_connect <- function(address = NULL) {
-  if (
-    identical(getOption("sess.dataviewer", "auto"), "sess") ||
-      !requireNamespace("jdv", quietly = TRUE)
-  ) {
+  if (identical(getOption("sess.dataviewer", "auto"), "sess") || !.jdv_supported()) {
     return(FALSE)
   }
   tryCatch(
@@ -1560,7 +1569,7 @@ handle_dataview_dispose <- function(params) {
     !is.symbol(expression) ||
       !nzchar(as.character(expression)) ||
       !isTRUE(track) ||
-      !requireNamespace("jdv", quietly = TRUE)
+      !.jdv_supported()
   ) {
     return(NULL)
   }

@@ -227,6 +227,24 @@ local({
     Filter(function(message) identical(message$method, "view/open"), host_messages(0L))
   }
 
+  # A loadable jdv older than the supported release keeps the sess data viewer,
+  # even with a reachable viewer host.
+  local({
+    supported_version <- ns$.jdv_min_version
+    set_min_version <- function(version) {
+      unlockBinding(".jdv_min_version", ns)
+      assign(".jdv_min_version", version, envir = ns)
+      lockBinding(".jdv_min_version", ns)
+    }
+    set_min_version("999.0.0")
+    on.exit(set_min_version(supported_version))
+    expect_false(sess:::.jdv_connect())
+    utils::View(sample)
+    expect_true(used_sess_viewer())
+    expect_identical(jdv::jdv_connection()$state, "disconnected")
+    expect_null(runtime$jdv_address)
+  })
+
   utils::View(sample)
   expect_false(used_sess_viewer())
   messages <- host_messages(2L)

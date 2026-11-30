@@ -36,7 +36,7 @@ Suggests:
     htmlwidgets,
     systemfonts,
     httpgd,
-    jdv,
+    jdv (>= 0.1.0),
     jgd,
     nanoarrow,
     R6,

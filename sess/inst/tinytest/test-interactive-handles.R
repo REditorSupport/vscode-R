@@ -377,5 +377,17 @@ expect_silent(request(ids[[length(ids)]], "object/children", list(path = list())
 # Values jdv cannot represent, or an opt-out, leave the dataview registry in charge.
 expect_null(preview(quote(x), "list"))
 expect_null(preview(data.frame(text = strrep("a", 300000)), "table"))
+local({
+  # So does a loadable jdv older than the supported release.
+  supported_version <- ns$.jdv_min_version
+  set_min_version <- function(version) {
+    unlockBinding(".jdv_min_version", ns)
+    assign(".jdv_min_version", version, envir = ns)
+    lockBinding(".jdv_min_version", ns)
+  }
+  set_min_version("999.0.0")
+  on.exit(set_min_version(supported_version))
+  expect_null(preview(data.frame(a = 1), "table"))
+})
 options(sess.dataviewer = "sess")
 expect_null(preview(data.frame(a = 1), "table"))

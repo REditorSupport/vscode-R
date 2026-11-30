@@ -508,8 +508,9 @@ interactive_execute <- function(id, code, source = NULL) {
 # extension, which pages, sorts, filters and explores through `jdv_handle_request`
 # inspections. Handles are closed when the output is cleared, the registry
 # exceeds its bound, or the Interactive bridge stops; jdv also closes
-# unreachable handles. Without jdv (or with options(sess.dataviewer = "sess"))
-# the previous dataview registry serves the same outputs.
+# unreachable handles. Without a supported jdv (or with
+# options(sess.dataviewer = "sess")) the previous dataview registry serves the
+# same outputs.
 
 .interactive_handle_limit <- 64L
 .interactive_page_bytes <- 256L * 1024L
@@ -517,8 +518,7 @@ interactive_execute <- function(id, code, source = NULL) {
 .interactive_preview_bytes <- 1536L * 1024L
 
 .interactive_jdv_usable <- function() {
-  !identical(getOption("sess.dataviewer", "auto"), "sess") &&
-    requireNamespace("jdv", quietly = TRUE)
+  !identical(getOption("sess.dataviewer", "auto"), "sess") && .jdv_supported()
 }
 
 .interactive_handle_store <- function() {
