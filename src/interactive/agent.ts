@@ -66,6 +66,8 @@ export class SessionAgent {
     private leaseRevision = 0;
     private leaseTimer?: NodeJS.Timeout;
     private manifest: SessionManifest;
+    // Retain the last successful write only while the backend is starting.
+    private startupManifest: string | undefined = '';
     private backend: SessionBackend;
     private unsubscribe: () => void;
     private servers: net.Server[] = [];
@@ -233,7 +235,10 @@ export class SessionAgent {
                 throw new Error('Agent stopped during startup');
             }
             Object.assign(this.manifest.capabilities, this.backend.capabilities);
-            this.saveManifest();
+            // A ready event can publish this exact manifest before start() returns.
+            if (JSON.stringify(this.manifest) !== this.startupManifest) {
+                this.saveManifest();
+            }
         } catch (error) {
             if (!this.stopped) {
                 // The editor may already have opened the control endpoint. Save the
@@ -247,6 +252,8 @@ export class SessionAgent {
             }
             await this.close();
             throw error;
+        } finally {
+            this.startupManifest = undefined;
         }
         return this.manifest;
     }
@@ -259,6 +266,9 @@ export class SessionAgent {
 
     private saveManifest(): void {
         atomicJson(path.join(this.config.storage, 'manifest.json'), this.manifest);
+        if (this.startupManifest !== undefined) {
+            this.startupManifest = JSON.stringify(this.manifest);
+        }
     }
 
     private event(
