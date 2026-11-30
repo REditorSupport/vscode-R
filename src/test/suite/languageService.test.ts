@@ -19,15 +19,15 @@ import { LanguageService } from '../../languageService';
 import { connectTcpLanguageServer } from '../../languageServerTransport';
 import { CancellableLanguageClient } from '../../languageServerClient';
 import * as util from '../../util';
-import * as webRNode from '../../webr/nodeRuntime';
-import * as webRLanguage from '../../webr/languageSession';
-import { Message } from 'vscode-jsonrpc';
 import {
     bindSessionDocument,
     registerSessionTransport,
     replaceSessionTransport,
     unregisterSessionTransport,
 } from '../../session';
+import * as webRNode from '../../webr/nodeRuntime';
+import * as webRLanguage from '../../webr/languageSession';
+import { Message } from 'vscode-jsonrpc';
 import { mockExtensionContext } from '../common/mockvscode';
 import { deferred } from '../common/sessionConnections';
 
@@ -390,6 +390,8 @@ suite('Language service for bound Interactive documents', () => {
             const notebook = tester('vscode-notebook-cell', '/test/Interactive.rnb', 'cell1');
             const prompt = tester('vscode-interactive-input', '/test/Interactive.input');
             const docs = [source, notebook, prompt];
+            const opened = new vscode.EventEmitter<vscode.TextDocument>();
+            sandbox.stub(vscode.workspace, 'onDidOpenTextDocument').callsFake(opened.event);
             const getConfiguration = vscode.workspace.getConfiguration;
             sandbox.stub(vscode.workspace, 'getConfiguration').callsFake((...args) => {
                 const config = getConfiguration(...args);
@@ -447,11 +449,21 @@ suite('Language service for bound Interactive documents', () => {
                 await settle();
                 const project = state.clients.get('global');
                 check(policy === 'webR');
+                const unboundPrompt = state.clients.get(prompt.uri.toString(true));
+                // An ordinary open update can run after the input acquires its owner.
+                opened.fire(notebook);
+                opened.fire(prompt);
                 bindSessionDocument(source.uri, wasm);
                 bindSessionDocument(notebook.uri.with({ fragment: '' }), wasm);
                 bindSessionDocument(prompt.uri, wasm);
                 await settle();
                 check(policy !== 'native');
+                const boundPrompt = state.clients.get(prompt.uri.toString(true));
+                assert.notStrictEqual(boundPrompt, unboundPrompt);
+                assert.strictEqual(
+                    boundPrompt?.clientOptions.workspaceFolder?.uri.fsPath,
+                    vscode.Uri.file(wasm.workingDir).fsPath,
+                );
                 assert.strictEqual(state.clients.get('global'), project);
                 const count = start.callCount;
                 bindSessionDocument(notebook.uri, wasm);
@@ -474,6 +486,7 @@ suite('Language service for bound Interactive documents', () => {
                 await languageService.dispose();
                 unregisterSessionTransport(wasm);
                 unregisterSessionTransport(native);
+                opened.dispose();
                 sandbox.restore();
             }
         });
