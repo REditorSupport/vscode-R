@@ -305,6 +305,16 @@ suite('Interactive real R runtime', function () {
         assert.match(text(id), /42/);
     });
 
+    function waitForGate(gate: string): string {
+        return `local({
+    started <- Sys.time()
+    while (!file.exists(${rString(gate)})) {
+        if (difftime(Sys.time(), started, units = "secs") > 30) stop("The test did not open the gate")
+        Sys.sleep(0.02)
+    }
+})`;
+    }
+
     test('streams output before completion and keeps one R environment', async () => {
         // R waits after the early output until the test has seen it, rather
         // than for a fixed time the test must resume within.
@@ -312,13 +322,7 @@ suite('Interactive real R runtime', function () {
         let id: string;
         try {
             id = await submit(`answer <- 42; cat("early λ🙂\\n")
-local({
-    started <- Sys.time()
-    while (!file.exists(${rString(gate)})) {
-        if (difftime(Sys.time(), started, units = "secs") > 30) stop("The test did not open the gate")
-        Sys.sleep(0.02)
-    }
-})
+${waitForGate(gate)}
 cat("late\\n"); answer`);
             await until(() => text(id).includes('early'));
             assert.ok(
@@ -456,16 +460,21 @@ sess::display("display-${cell}", "text/plain"); cat("stderr-${cell}\\n", file=st
     });
 
     test('cancels queued work without interrupting the running cell', async () => {
-        const running = await submit('Sys.sleep(0.4); cat("running-finished")');
-        await until(() =>
-            events.some((event) => event.type === 'started' && event.executionId === running),
-        );
-        const queued = await submit('stop("must not execute")');
-        assert.strictEqual(await client.request('cancelQueued'), 1);
-        assert.strictEqual(
-            (await client.request<ExecutionRecord>('execution', { id: queued })).state,
-            'cancelled',
-        );
+        const gate = path.join(temporary, `cancel-gate-${randomUUID()}`);
+        const running = await submit(waitForGate(gate));
+        try {
+            await until(() =>
+                events.some((event) => event.type === 'started' && event.executionId === running),
+            );
+            const queued = await submit('stop("must not execute")');
+            assert.strictEqual(await client.request('cancelQueued'), 1);
+            assert.strictEqual(
+                (await client.request<ExecutionRecord>('execution', { id: queued })).state,
+                'cancelled',
+            );
+        } finally {
+            fs.writeFileSync(gate, '');
+        }
         assert.strictEqual((await finished(running)).state, 'success');
     });
 
