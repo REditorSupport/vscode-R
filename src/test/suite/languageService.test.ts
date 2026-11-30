@@ -54,7 +54,7 @@ suite('Language service startup lifecycle', () => {
     test('missing native R skips the global client and keeps session document listeners', async () => {
         mockExtensionContext(path.resolve(__dirname, '../../..'), sandbox);
         (vscode.workspace.getConfiguration as sinon.SinonStub).returns({
-            get: (key: string) => key === 'lsp.runtime' ? 'native' : undefined,
+            get: (key: string) => (key === 'lsp.runtime' ? 'native' : undefined),
         } as unknown as vscode.WorkspaceConfiguration);
         sandbox.stub(util, 'getRpath').resolves('');
         const watcher = sandbox.stub(vscode.workspace, 'createFileSystemWatcher').throws();
