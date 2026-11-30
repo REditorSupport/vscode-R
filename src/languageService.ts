@@ -53,6 +53,7 @@ export class LanguageService implements Disposable {
     private readonly startupCancellation = new AbortController();
     private readonly startingClients = new Set<CancellableLanguageClient>();
     private readonly stoppingClients = new Set<Promise<void>>();
+    private shutdown?: Promise<void>;
     private disposed = false;
 
     constructor() {
@@ -63,17 +64,11 @@ export class LanguageService implements Disposable {
         });
     }
 
-    dispose(): Thenable<void> {
-        this.disposed = true;
-        this.startupCancellation.abort();
-        this.startingClients.forEach((client) => client.cancelStartup());
-        this.listeners.forEach((listener) => {
-            listener.dispose();
-        });
-        return this.stopLanguageService();
+    dispose(): Promise<void> {
+        return (this.shutdown ??= this.stopLanguageService());
     }
 
-    /** Stops a client removed from the service; disposal still waits for it. */
+    /** Track the stop even if the client has already left the service. */
     private stopClient(client: LanguageClient): Promise<void> {
         const stopping = client.stop().catch((error: unknown) => {
             this.outputChannel.appendLine(`Failed to stop language server: ${String(error)}`);
@@ -81,6 +76,13 @@ export class LanguageService implements Disposable {
         this.stoppingClients.add(stopping);
         void stopping.finally(() => this.stoppingClients.delete(stopping));
         return stopping;
+    }
+
+    private stopRegisteredClients(): void {
+        for (const client of this.clients.values()) {
+            void this.stopClient(client);
+        }
+        this.clients.clear();
     }
 
     private spawnServer(
@@ -696,12 +698,17 @@ export class LanguageService implements Disposable {
     }
 
     private async stopLanguageService(): Promise<void> {
+        this.disposed = true;
+        this.startupCancellation.abort();
+        this.startingClients.forEach((client) => client.cancelStartup());
+        for (const listener of this.listeners) {
+            listener.dispose();
+        }
+        this.stopRegisteredClients();
         await this.startup;
         await Promise.all(this.clientUpdates.values());
-        const promises: Thenable<void>[] = [...this.stoppingClients];
-        for (const client of this.clients.values()) {
-            promises.push(client.stop());
-        }
-        return Promise.all(promises).then(() => undefined);
+        // An in-flight document update may have just registered its client.
+        this.stopRegisteredClients();
+        await Promise.all(this.stoppingClients);
     }
 }

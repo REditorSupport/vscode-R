@@ -20,6 +20,7 @@ import { connectTcpLanguageServer } from '../../languageServerTransport';
 import { CancellableLanguageClient } from '../../languageServerClient';
 import * as util from '../../util';
 import { mockExtensionContext } from '../common/mockvscode';
+import { deferred } from '../common/sessionConnections';
 
 suite('Language service startup lifecycle', () => {
     let sandbox: sinon.SinonSandbox;
@@ -120,6 +121,45 @@ suite('Language service startup lifecycle', () => {
         await service.dispose();
         sinon.assert.calledWithMatch(appendLine, 'Failed to start language server:');
         sinon.assert.notCalled(register);
+    });
+
+    test('disposal waits for every client when one stop fails', async () => {
+        sandbox.stub(prototype, 'createClient').resolves(undefined);
+        sandbox.stub(prototype, 'startMultiLanguageService');
+        const service = new LanguageService();
+        const state = service as unknown as {
+            startup: Promise<void>;
+            clients: Map<string, Pick<LanguageClient, 'stop'>>;
+            clientUpdates: Map<string, Promise<void>>;
+        };
+        await state.startup;
+        const remaining = deferred<void>();
+        const opening = deferred<void>();
+        const slowStop = sandbox.stub().returns(remaining.promise);
+        const failedStop = sandbox.stub().rejects(new Error('shutdown timed out'));
+        const lateStop = sandbox.stub().resolves();
+        state.clients.set('first', { stop: failedStop });
+        state.clients.set('second', { stop: slowStop });
+        state.clientUpdates.set('opening', opening.promise);
+
+        const shutdown = service.dispose();
+        const finished = sandbox.spy();
+        void shutdown.then(finished, finished);
+        try {
+            assert.strictEqual(service.dispose(), shutdown);
+            sinon.assert.calledOnce(failedStop);
+            sinon.assert.calledOnce(slowStop);
+            state.clients.set('opening', { stop: lateStop });
+            opening.resolve();
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            sinon.assert.calledOnce(lateStop);
+            sinon.assert.calledWithMatch(appendLine, 'shutdown timed out');
+            sinon.assert.notCalled(finished);
+        } finally {
+            opening.resolve();
+            remaining.resolve();
+        }
+        await shutdown;
     });
 
     test('disposal during startup stops the eventual client without registering listeners', async () => {

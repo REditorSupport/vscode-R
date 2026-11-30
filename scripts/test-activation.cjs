@@ -7,7 +7,7 @@ const path = require('node:path');
 
 const repository = path.resolve(__dirname, '..');
 const cases = [
-    'no-folder', 'non-r', 'non-r-interactive', 'language-r', 'language-rmd',
+    'no-folder', 'non-r', 'non-r-interactive', 'language-r', 'language-rmd', 'lsp-window-shutdown',
     'workspace', 'restricted-workspace', 'command', 'terminal-profile', 'task', 'r-notebook',
     'interactive-create', 'interactive-restore',
     'interactive-background-create', 'interactive-background-restore',
@@ -21,6 +21,14 @@ function clearElectronNodeMode(environment) {
     }
 }
 exports.clearElectronNodeMode = clearElectronNodeMode;
+
+// The PID and creation time identify this window's R process even after the host exits.
+function probeLanguageServer(root, expression) {
+    const result = require('node:child_process').spawnSync('Rscript', ['--vanilla', '-e',
+        'server <- do.call(ps::ps_handle, readRDS(commandArgs(TRUE)[1])); ' + expression,
+        path.join(root, 'lsp-process.rds')], { encoding: 'utf8', timeout: 10000 });
+    assert.equal(result.status, 0, result.error?.message || result.stderr);
+}
 
 async function until(predicate, message, timeout = 15000) {
     const deadline = Date.now() + timeout;
@@ -170,6 +178,18 @@ exports.run = async (api) => {
             assert.equal(extension.isActive, false, `${testCase}: R activated before an R trigger`);
         }
         switch (testCase) {
+            case 'lsp-window-shutdown': {
+                const file = vscode.Uri.file(path.join(root, 'workspace', 'symbol.R'));
+                fs.writeFileSync(file.fsPath, 'window_shutdown_symbol <- function() 1\n');
+                await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(file));
+                await until(async () => {
+                    const symbols = await vscode.commands.executeCommand('vscode.executeDocumentSymbolProvider', file);
+                    return symbols?.some((symbol) => symbol.name === 'window_shutdown_symbol');
+                }, 'The TCP language server did not return the document symbol', 30000);
+                // The helper quits this ordinary window with the initialized server unable to answer shutdown.
+                probeLanguageServer(root, 'ps::ps_suspend(server)');
+                break;
+            }
             case 'no-folder':
                 assert.equal(vscode.workspace.workspaceFolders, undefined);
                 break;
@@ -517,11 +537,14 @@ exports.activate = async () => {
             const workspace = path.join(caseRoot, 'workspace');
             const profile = path.join(caseRoot, 'profile');
             const restricted = testCase === 'restricted-workspace';
+            const lspShutdown = testCase === 'lsp-window-shutdown';
             const installedRuntime = restricted || testCase === 'language-r';
             fs.mkdirSync(workspace, { recursive: true });
             fs.mkdirSync(path.join(profile, 'User'), { recursive: true });
             fs.writeFileSync(path.join(profile, 'User', 'settings.json'), JSON.stringify({
-                'r.lsp.enabled': false, 'r.sessionWatcher': persistentTerminal, 'r.plot.backend': revive ? 'standard' : 'native',
+                'r.lsp.enabled': lspShutdown, 'r.sessionWatcher': persistentTerminal, 'r.plot.backend': revive ? 'standard' : 'native',
+                ...(lspShutdown ? { 'r.lsp.use_stdio': false, 'r.lsp.args': ['-e',
+                    "saveRDS(list(pid=Sys.getpid(), time=ps::ps_create_time()), file.path(Sys.getenv('VSCR_ACTIVATION_ROOT'), 'lsp-process.rds'))"] } : {}),
                 'r.interactive.restore': false, 'r.interactive.storagePath': path.join(caseRoot, 'sessions'),
                 'update.mode': 'none', 'extensions.autoUpdate': false, 'workbench.startupEditor': 'none',
                 'window.restoreWindows': 'all', 'terminal.integrated.enablePersistentSessions': persistentTerminal,
@@ -574,7 +597,7 @@ exports.activate = async () => {
             ];
             const log = fs.createWriteStream(path.join(caseRoot, `${testCase}.log`));
             try {
-                if (testCase.startsWith('interactive-') || persistentTerminal || installedRuntime) {
+                if (testCase.startsWith('interactive-') || persistentTerminal || installedRuntime || lspShutdown) {
                     await new Promise((resolve, reject) => {
                         const child = require('node:child_process').spawn(executable, [...launchArgs,
                             '--no-sandbox', '--disable-gpu-sandbox', '--skip-welcome', '--skip-release-notes', '--disable-updates',
@@ -594,10 +617,22 @@ exports.activate = async () => {
                     });
                     const errorFile = path.join(caseRoot, `${testCase}.error`);
                     assert.ok(!fs.existsSync(errorFile), fs.existsSync(errorFile) && fs.readFileSync(errorFile, 'utf8'));
+                    if (lspShutdown) {
+                        probeLanguageServer(caseRoot, 'if (!ps::ps_wait(server, 1000L)) stop("R language server survived window shutdown")');
+                    }
                 } else {
                     await runTests({ vscodeExecutablePath: executable, extensionDevelopmentPath: repository,
                         extensionTestsPath: __filename, extensionTestsEnv: env, launchArgs, stdout: log, stderr: log });
                 }
+            } catch (error) {
+                if (lspShutdown && fs.existsSync(path.join(caseRoot, 'lsp-process.rds'))) {
+                    try {
+                        probeLanguageServer(caseRoot, 'if (ps::ps_is_running(server)) ps::ps_kill(server)');
+                    } catch (cleanupError) {
+                        console.error('Could not clean up the test language server', cleanupError);
+                    }
+                }
+                throw error;
             } finally { await new Promise((resolve) => log.end(resolve)); }
             reports.push(JSON.parse(fs.readFileSync(path.join(caseRoot, `${testCase}.json`), 'utf8')));
         }
