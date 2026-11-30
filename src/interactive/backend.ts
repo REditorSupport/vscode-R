@@ -21,7 +21,15 @@ export const INSPECTION_METHODS = [
     'dataview_page',
     'dataview_dispose',
 ] as const;
-export type InspectionMethod = (typeof INSPECTION_METHODS)[number];
+/** Inspection methods that are not published to arf and always use the sess socket. */
+export const SOCKET_INSPECTION_METHODS = [
+    'jdv_handle_request',
+    'jdv_handle_close',
+    'jdv_open_viewer',
+] as const;
+export type InspectionMethod =
+    | (typeof INSPECTION_METHODS)[number]
+    | (typeof SOCKET_INSPECTION_METHODS)[number];
 export interface InspectionRequest {
     method: InspectionMethod;
     params: Record<string, unknown>;
@@ -108,8 +116,17 @@ export class DispatchNotSentError extends Error {
     }
 }
 
+export function socketInspectionMethod(method: InspectionMethod): boolean {
+    return (SOCKET_INSPECTION_METHODS as readonly string[]).includes(method);
+}
+
 export function inspectionMethod(value: unknown): InspectionMethod {
-    if (!(INSPECTION_METHODS as readonly string[]).includes(String(value))) {
+    // The value is checked as given, so the method that is authorized is the one that runs.
+    if (
+        typeof value !== 'string' ||
+        (!(INSPECTION_METHODS as readonly string[]).includes(value) &&
+            !(SOCKET_INSPECTION_METHODS as readonly string[]).includes(value))
+    ) {
         throw new Error('Unsupported inspection method');
     }
     return value as InspectionMethod;

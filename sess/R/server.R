@@ -12,6 +12,10 @@
 #'   `a-z`, `0-9`, `_`, and `-`. It is not an authentication token or an exclusive ownership claim.
 #' @param auto_activate Logical. Whether vscode-R should select this attachment automatically.
 #'   `FALSE` requires `attachment_id`.
+#' @param track_variables Logical or NULL. Whether the data viewer follows the variable passed to
+#'   `View()` (R >= 4.6 and jdv). The VS Code extension passes its
+#'   `r.session.viewers.trackVariables` setting. `NULL` and `TRUE` both enable tracking.
+#'   `options(sess.dataviewer.track)`, when set, takes precedence over this argument.
 #' @return
 #' Invisibly returns `TRUE` when the IPC connection and runtime startup succeed, or `FALSE` when the
 #' IPC endpoint is unavailable.
@@ -30,7 +34,8 @@ connect <- function(
   plot_backend = c("auto", "jgd", "httpgd", "standard", "native"),
   attachment_id = NULL,
   auto_activate = TRUE,
-  allow_jgd = TRUE
+  allow_jgd = TRUE,
+  track_variables = NULL
 ) {
   if (
     !is.null(attachment_id) &&
@@ -57,6 +62,7 @@ connect <- function(
   # Metadata belongs to this connect call, not to the R process. In particular,
   # a later native attach must not inherit an external terminal's identity.
   .sess_env$attachment_id <- attachment_id
+  .sess_env$track_variables <- !isFALSE(track_variables)
   .sess_env$auto_activate <- auto_activate
   .sess_env$con <- NULL
   .sess_env$pending_responses <- list()
@@ -97,7 +103,8 @@ connect <- function(
         plot_backend = plot_backend,
         attachment_id = attachment_id,
         auto_activate = auto_activate,
-        allow_jgd = allow_jgd
+        allow_jgd = allow_jgd,
+        track_variables = track_variables
       )
     )
   }
@@ -607,12 +614,20 @@ dispatch_message <- function(line) {
         },
         "hover" = function(p) handle_hover(p$expr),
         "completion" = function(p) handle_complete(p$expr, p$trigger),
-        "plot_latest" = function(p) handle_plot_latest(p)
+        "plot_latest" = function(p) handle_plot_latest(p),
+        "jdv_handle_request" = function(p) handle_jdv_request(p),
+        "jdv_handle_close" = function(p) handle_jdv_handle_close(p),
+        "jdv_open_viewer" = function(p) handle_jdv_open_viewer(p)
       ),
       inspection_handlers()
     )
 
     if (payload$method %in% names(handlers)) {
+      # rpc_send() must not wait for a reply while a handler runs: the poll that
+      # would read it is scheduled only after this dispatch returns.
+      answering <- .sess_env$answering_request
+      .sess_env$answering_request <- TRUE
+      on.exit(.sess_env$answering_request <- answering, add = TRUE)
       tryCatch(
         {
           res <- handlers[[payload$method]](payload$params)

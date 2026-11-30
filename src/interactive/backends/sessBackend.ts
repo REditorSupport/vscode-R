@@ -13,6 +13,7 @@ import {
     InspectionRequest,
     ResizePlotRequest,
     SessionBackend,
+    socketInspectionMethod,
 } from '../backend';
 import { SessBridge } from './sessBridge';
 import { SessGraphics } from './sessGraphics';
@@ -221,8 +222,9 @@ export class SessBackend implements SessionBackend {
         }
     }
     inspect(request: InspectionRequest): Promise<unknown> {
-        // An adopted session that does not publish the handlers keeps the socket.
-        return this.frontend.callsInspection()
+        // An adopted session that does not publish the handlers keeps the socket,
+        // as do the methods that are never published.
+        return this.frontend.callsInspection() && !socketInspectionMethod(request.method)
             ? this.frontend.inspect(request)
             : this.bridge.request(request.method, request.params, request.timeout ?? 5000);
     }

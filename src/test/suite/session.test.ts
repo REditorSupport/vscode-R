@@ -996,6 +996,7 @@ suite('Session Communication', () => {
             assert.match(source, /auto_activate = TRUE/);
             assert.match(source, /tryCatch\(/);
             assert.match(source, /use_rstudioapi = (TRUE|FALSE)/);
+            assert.match(source, /track_variables = (TRUE|FALSE)/);
             assert.match(source, /tool_consent_dir <- "[^"]+"/);
             assert.match(source, /tool_root <- "[^"]+"/);
             assert.match(source, /tool_consent_directory = tool_consent_dir/);
@@ -1497,7 +1498,7 @@ suite('Session Communication', () => {
         const scriptContent = await fsp.readFile(scriptPath, 'utf8');
         assert.match(
             scriptContent,
-            /vscode_r_attach_sess\(endpoint, sess_src, managed_root, consent_dir, source_helper, installer_helper, "native", .*use_rstudioapi = (?:TRUE|FALSE)\)/,
+            /vscode_r_attach_sess\(endpoint, sess_src, managed_root, consent_dir, source_helper, installer_helper, "native", .*use_rstudioapi = (?:TRUE|FALSE), track_variables = (?:TRUE|FALSE)\)/,
         );
         assert.doesNotMatch(scriptContent, /Sys\.(?:setenv|unsetenv)\(JGD_SOCKET/);
     });

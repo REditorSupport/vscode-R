@@ -16,6 +16,27 @@ display tabular data, graphics, [htmlwidgets](http://www.htmlwidgets.org/) and
 | `list` | JSON viewer |
 | others, including environments | R code viewer |
 
+### jdv
+
+When the [jdv](https://cran.r-project.org/package=jdv) package is installed in
+the library that the R session uses (`install.packages("jdv")`), `View()` on a
+data frame, matrix, list or Arrow data is served by jdv when it can be used.
+The table and list viewers stay the same; jdv reads the pages, sorts and
+filters in R.
+
+- Filters offer the operators that jdv defines for each column type.
+- Arrow tables, record batch readers, nanoarrow array streams and Polars data
+  frames are read as forward-only streams without converting them to data
+  frames. This requires the nanoarrow package, and these views cannot be sorted
+  or filtered.
+- On R >= 4.6, `View(df)` follows the variable `df`: assigning a new value to it
+  updates the open view. Turn this off with `options(sess.dataviewer.track =
+  FALSE)` in R, or for R terminals with `r.session.viewers.trackVariables`; the
+  R option takes precedence.
+- When jdv cannot be used (for example, it is not installed or is already
+  connected to another viewer), or with `options(sess.dataviewer = "sess")`,
+  the built-in viewer described below is used.
+
 ### Table viewer
 
 The viewer loads rows on demand and applies column filters and sorting in R
