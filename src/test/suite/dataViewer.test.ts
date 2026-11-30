@@ -488,8 +488,8 @@ suite('Data viewer', () => {
                 option.numberOfInputs,
             ]),
             [
-                ['true', 'True', 0],
-                ['false', 'False', 0],
+                ['true', 'TRUE', 0],
+                ['false', 'FALSE', 0],
             ],
         );
         assert.strictEqual(

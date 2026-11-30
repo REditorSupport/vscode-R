@@ -210,7 +210,7 @@ export function getDataViewerScript(): string {
                 // jdv cells hold R-formatted display text, and R evaluates filters.
                 // Offer only the operators jdv implements for this column.
                 const customOption = (displayKey, displayName) => ({ displayKey, displayName, predicate: () => true, numberOfInputs: 0 });
-                const customOptionNames = { jdvIsEmpty: 'Is empty', jdvNotEmpty: 'Is not empty', true: 'True', false: 'False' };
+                const customOptionNames = { jdvIsEmpty: 'Is empty', jdvNotEmpty: 'Is not empty', true: 'TRUE', false: 'FALSE' };
                 const textOptions = column.jdv.filterOptions.map(option =>
                     Object.hasOwn(customOptionNames, option) ? customOption(option, customOptionNames[option]) : option);
                 const naOptions = column.jdv.naOptions ? [

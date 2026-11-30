@@ -299,17 +299,17 @@ suite('Data viewer filters in a webview', () => {
         }
     }
 
-    test('applies True chosen first on a logical column and shows only the TRUE row', async function () {
+    test('applies TRUE chosen first on a logical column and shows only the TRUE row', async function () {
         this.timeout(45000);
-        const { report, pageRequests, jdvFilters } = await applyFirstOption('1', 'True', ['1']);
+        const { report, pageRequests, jdvFilters } = await applyFirstOption('1', 'TRUE', ['1']);
 
         assert.notStrictEqual(
             report.initial,
-            'True',
+            'TRUE',
             'a choice without inputs must not be preselected',
         );
         assert.ok(
-            ['True', 'False', 'Is NA', 'Is not NA'].every((name) => report.options.includes(name)),
+            ['TRUE', 'FALSE', 'Is NA', 'Is not NA'].every((name) => report.options.includes(name)),
             `unexpected options: ${report.options.join(', ')}`,
         );
         const filtered = pageRequests.find((request) => request.filterModel?.['1']);

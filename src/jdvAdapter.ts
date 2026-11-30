@@ -455,7 +455,7 @@ export function gridColumnDefs(descriptor: JdvDescriptor): GridColumnDef[] {
                 // R logicals are TRUE, FALSE or NA; AG Grid's own boolean filter
                 // offers "blank" instead of NA, so the jdv operators are listed.
                 // TODO: Drop "Is not NA" for filterable logical columns once inline tables
-                // can combine conditions on one column with OR; "True OR False" selects
+                // can combine conditions on one column with OR; "TRUE OR FALSE" selects
                 // the same rows.
                 type = 'booleanColumn';
                 filter = 'agTextColumnFilter';
