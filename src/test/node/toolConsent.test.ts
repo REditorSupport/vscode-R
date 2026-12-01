@@ -108,6 +108,37 @@ suite('managed package consent bridge', () => {
         return request;
     }
 
+    test('advertises only running Interactive jdv consent services', async () => {
+        const makeService = () => {
+            const result = new ToolConsentService({
+                directory,
+                isEnabled: () => true,
+                isPromptEnabled: () => true,
+                sessionState,
+                rememberPromptDismissal: () => Promise.resolve(),
+                prompt: () => Promise.resolve('notNow'),
+                publishJdvAvailability: true,
+            });
+            services.push(result);
+            return result;
+        };
+        const markers = async () =>
+            (await fs.readdir(directory)).filter((file) => file.startsWith('.jdv-consent-live-'));
+        const first = makeService();
+        const second = makeService();
+        await first.start();
+        const [firstMarker] = await markers();
+        assert.ok(firstMarker);
+        await second.start();
+        assert.equal((await markers()).length, 2);
+        await first.stop();
+        const [remaining] = await markers();
+        assert.ok(remaining);
+        assert.notEqual(remaining, firstMarker);
+        await second.stop();
+        assert.deepEqual(await markers(), []);
+    });
+
     test('explicit jgd asks on each request and does not alter automatic prompt preference', async () => {
         const broker = service();
         await broker.start();

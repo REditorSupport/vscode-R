@@ -109,7 +109,8 @@ local({
     received,
     policy,
     directory,
-    timeout_seconds
+    timeout_seconds,
+    ...
   ) {
     prompt_calls <<- prompt_calls + 1L
     stopifnot(
@@ -161,7 +162,8 @@ local({
     received,
     policy,
     directory,
-    timeout_seconds
+    timeout_seconds,
+    ...
   ) {
     request <- .tool_publish_consent_request(received, strrep("1", 32L), policy, directory)
     prepare_environment$.tool_wait_for_consent(request, timeout_seconds)

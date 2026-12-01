@@ -127,21 +127,11 @@ runtime_start <- function(
     }
     force(title)
     jdv_enabled <- !identical(getOption("sess.dataviewer", "auto"), "sess")
-    # Reuse the sourced helpers if this View() needs to install jdv.
-    prepare <- NULL
-    if (jdv_enabled && !isNamespaceLoaded("jdv")) {
-      prepare <- tryCatch(.jdv_tool_preparer(), error = function(e) NULL)
-    }
-    jdv_ready <- FALSE
-    binding <- NULL
-    if (jdv_enabled) {
-      # Resolve the caller's binding before forcing x. Forcing an unreadable
-      # promise can change whether jdv considers it safe to follow.
-      jdv_ready <- .jdv_supported(prepare = prepare)
-      if (jdv_ready) {
-        binding <- .jdv_track_binding(original_expression, parent.frame())
-      }
-    }
+    # Installation eligibility depends on the evaluated value. After forcing x,
+    # base R cannot distinguish an ordinary binding from a promise this call
+    # forced. The View() that installs jdv skips tracking; later calls can use
+    # the loaded jdv to inspect the binding before forcing x.
+    binding <- if (jdv_enabled) .jdv_track_binding(original_expression, parent.frame())
     view_type <- if (dataview_is_table(x)) {
       "table"
     } else if (listview_supported(x)) {
@@ -156,10 +146,13 @@ runtime_start <- function(
         jdv_enabled &&
         (!arrow || requireNamespace("nanoarrow", quietly = TRUE))
     ) {
+      # Select and load jdv only after the value passes the Arrow eligibility check.
+      prepare <- tryCatch(.jdv_tool_preparer(), error = function(e) NULL)
       can_install <- is.null(.sess_env$view_owner) && !isTRUE(.sess_env$answering_request)
-      # The value is needed to rule out Arrow input without nanoarrow before
-      # offering installation. A newly installed jdv has no pre-force binding.
-      if (jdv_ready || (can_install && .jdv_supported(install = TRUE, prepare = prepare))) {
+      if (
+        .jdv_supported(prepare = prepare) ||
+          (can_install && .jdv_supported(install = TRUE, prepare = prepare))
+      ) {
         if (.jdv_show(x, title_key, if (!arrow) binding)) {
           return(invisible(NULL))
         }

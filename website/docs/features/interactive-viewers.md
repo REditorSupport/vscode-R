@@ -38,7 +38,8 @@ filters in R.
   frames. This requires the nanoarrow package, and these views cannot be sorted
   or filtered.
 - On R >= 4.6, `View(df)` follows the variable `df`: assigning a new value to it
-  updates the open view. Turn this off with `options(sess.dataviewer.track =
+  updates the open view. If `View()` installs jdv, run `View(df)` again to open
+  a view that follows `df`. Turn tracking off with `options(sess.dataviewer.track =
   FALSE)` in R, or for R terminals with `r.session.viewers.trackVariables`; the
   R option takes precedence.
 - When jdv cannot be used (for example, it is not installed or is already

@@ -53,7 +53,9 @@ vscode_r_prepare_tool_package <- function(
   support,
   fallback,
   report_load_failure = TRUE,
-  tool_environment = vscode_r_load_tool_helpers(helpers)
+  tool_environment = vscode_r_load_tool_helpers(helpers),
+  consent_available = function() TRUE,
+  on_decline = function() NULL
 ) {
   if (!(is.logical(can_prompt) && length(can_prompt) == 1L && !is.na(can_prompt))) {
     stop("can_prompt must be a single non-NA logical value.", call. = FALSE)
@@ -78,7 +80,9 @@ vscode_r_prepare_tool_package <- function(
         policy,
         consent_timeout_seconds = 180,
         install_timeout_seconds = 300,
-        resolution_timeout_seconds = 30
+        resolution_timeout_seconds = 30,
+        consent_available = consent_available,
+        on_decline = on_decline
       )
       if (is.null(prepared)) {
         message("vscode-R optional ", package, " installation was not approved; ", fallback, ".")
@@ -179,7 +183,9 @@ vscode_r_prepare_jdv <- function(
   consent_helper,
   minimum_version,
   can_prompt,
-  tool_environment
+  tool_environment,
+  consent_available,
+  on_decline
 ) {
   vscode_r_prepare_tool_package(
     "jdv",
@@ -192,6 +198,8 @@ vscode_r_prepare_jdv <- function(
     minimum_version,
     support = "jdv data viewer",
     fallback = "using the available data viewer fallback; install a compatible jdv in your R library",
-    tool_environment = tool_environment
+    tool_environment = tool_environment,
+    consent_available = consent_available,
+    on_decline = on_decline
   )
 }

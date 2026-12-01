@@ -32,9 +32,9 @@ local({
         "jdv_connection <- function() if (is.null(state$address)) list(state='disconnected') else list(state='connected', address=state$address)",
         "jdv_connect <- function(address) state$address <- address",
         "jdv_disconnect <- function() state$address <- NULL",
-        "jdv_binding <- function(...) NULL",
-        "jdv_register <- function(x, title, ...) {",
-        "  options(test.jdv.open=list(title=title, address=state$address))",
+        "jdv_binding <- function(name, env) list(name=as.character(name), env=env)",
+        "jdv_register <- function(x, title, binding=NULL, ...) {",
+        "  options(test.jdv.open=list(title=title, address=state$address, binding=binding))",
         "  list(id='fixture', generation=1L)",
         "}",
         if (broken) ".onLoad <- function(...) stop('fixture load failure')"
@@ -73,6 +73,111 @@ local({
   install(old, old_library)
   install(valid, valid_library)
 
+  check_terminal_profile <- function() {
+    tool_root <- file.path(root, "terminal-tools")
+    managed <- tool_library_path(tool_root)
+    install(valid, managed)
+    endpoint <- if (.Platform$OS.type == "windows") {
+      paste0("\\\\?\\pipe\\", basename(tempfile("profile-jdv-")))
+    } else {
+      tempfile(fileext = ".sock")
+    }
+    server <- processx::conn_create_unix_socket(endpoint, encoding = "")
+    on.exit(close(server), add = TRUE)
+    user_profile <- file.path(root, "user-profile.R")
+    writeLines(
+      c(
+        "invisible(lapply(c('sess', 'processx', 'jsonlite', 'later'), loadNamespace))",
+        ".libPaths(c(Sys.getenv('TEST_JDV_PROJECT_LIBRARY'), .Library), include.site=FALSE)"
+      ),
+      user_profile
+    )
+    child <- processx::process$new(
+      file.path(R.home("bin"), "Rscript"),
+      c(
+        "--no-environ",
+        "--no-site-file",
+        "-e",
+        paste(
+          "stopifnot(!Sys.getenv('TEST_JDV_MANAGED') %in% normalizePath(.libPaths(), winslash='/'));",
+          "utils::View(data.frame(a=1:2), title='profile viewer');",
+          "stopifnot(identical(getOption('test.jdv.open')$address, 'profile-address'));",
+          "stopifnot(identical(normalizePath(getNamespaceInfo(asNamespace('jdv'), 'path'), winslash='/'),",
+          "paste0(Sys.getenv('TEST_JDV_MANAGED'), '/jdv')))"
+        )
+      ),
+      env = c(
+        "current",
+        R_PROFILE_USER = normalizePath("R/profile.R"),
+        R_PROFILE_USER_OLD = user_profile,
+        R_LIBS = paste(.libPaths(), collapse = .Platform$path.sep),
+        VSCODE_R_SESS_PKG_PATH = system.file(package = "sess"),
+        VSCODE_R_SESS_ROOT = file.path(root, "sess-root"),
+        VSCODE_R_SESS_CONSENT_DIRECTORY = file.path(root, "sess-consent"),
+        VSCODE_R_SESS_SOURCE_HELPER = normalizePath("R/sess_source.R"),
+        VSCODE_R_SESS_ATTACH_HELPER = normalizePath("R/attach_sess.R"),
+        VSCODE_R_SESS_INSTALLER_HELPER = normalizePath("R/sess-package-install.R"),
+        VSCODE_R_TOOL_ROOT = tool_root,
+        VSCODE_R_TOOL_LIBRARY_HELPER = helpers[[1L]],
+        VSCODE_R_TOOL_CONSENT_HELPER = helpers[[2L]],
+        VSCODE_R_TOOL_PREPARE_HELPER = helpers[[3L]],
+        VSCODE_R_SESS_STARTUP_FILE = "",
+        SESS_ENDPOINT = endpoint,
+        SESS_PLOT_BACKEND = "standard",
+        SESS_RSTUDIOAPI = "FALSE",
+        TEST_JDV_MANAGED = normalizePath(managed, winslash = "/"),
+        TEST_JDV_PROJECT_LIBRARY = old_library
+      ),
+      stdout = file.path(root, "profile.out"),
+      stderr = file.path(root, "profile.err")
+    )
+    on.exit(child$kill(), add = TRUE)
+    diagnostic <- function() {
+      paste(readLines(file.path(root, "profile.err")), collapse = "\n")
+    }
+    if (!identical(processx::poll(list(server), 10000L)[[1L]], "connect")) {
+      stop("The terminal profile did not connect. ", diagnostic())
+    }
+    processx::conn_accept_unix_socket(server)
+    if (!identical(processx::poll(list(server), 5000L)[[1L]], "ready")) {
+      stop("The terminal profile did not send an attach request. ", diagnostic())
+    }
+    message <- jsonlite::fromJSON(processx::conn_read_chars(server))
+    stopifnot(identical(message$method, "attach"), message$params$protocol_version == 3)
+    bytes <- charToRaw(paste0(
+      jsonlite::toJSON(
+        list(
+          jsonrpc = "2.0",
+          id = message$id,
+          result = list(jdv = list(address = "profile-address"))
+        ),
+        auto_unbox = TRUE
+      ),
+      "\n"
+    ))
+    while (length(bytes)) {
+      bytes <- processx::conn_write(server, bytes)
+    }
+    child$wait(10000L)
+    if (!identical(child$get_exit_status(), 0L)) stop(diagnostic())
+  }
+
+  counting_helper <- file.path(root, "counting-tool-library.R")
+  dump_helper <- function(file) {
+    paste(deparse(file), collapse = "")
+  }
+  writeLines(
+    c(
+      paste0("sys.source(", dump_helper(helpers[[1L]]), ", envir=environment())"),
+      "original_plan <- tool_library_plan",
+      "tool_library_plan <- function(...) {",
+      "  options(test.jdv.plans=getOption('test.jdv.plans', 0L) + 1L)",
+      "  original_plan(...)",
+      "}"
+    ),
+    counting_helper
+  )
+
   responder <- function(directory, decision, log) {
     script <- "
       args <- commandArgs(TRUE)
@@ -105,18 +210,23 @@ local({
     opts <- options(
       repos = c(CRAN = if (mode == "failed") broken_repo else repo),
       pkgType = "source",
-      test.jdv.open = NULL
+      test.jdv.open = NULL,
+      test.jdv.plans = 0L
     )
     paths <- .libPaths()
     user <- switch(
       mode,
       approved = old_library,
       old_loaded = old_library,
+      arrow = old_library,
       compatible = valid_library,
       consent
     )
     .libPaths(c(user, .Library), include.site = FALSE)
     expected_paths <- .libPaths()
+    if (mode == "arrow") {
+      install(valid, tool_library_path(tool_root))
+    }
     if (mode == "old_loaded") {
       loadNamespace("jdv", lib.loc = old_library)
     }
@@ -126,12 +236,14 @@ local({
     state$tempdir <- root
     state$latest_plot_path <- file.path(root, "plot.png")
     state$attach_jdv <- list(address = "fixture-address")
+    state$jdv_offer_declined <- NULL
     sess:::.configure_jdv_tools(list(
       tool_root = tool_root,
       consent_directory = consent,
-      library_helper = helpers[[1L]],
+      library_helper = counting_helper,
       consent_helper = helpers[[2L]],
-      prepare_helper = helpers[[3L]]
+      prepare_helper = helpers[[3L]],
+      require_live_consent = mode == "detached"
     ))
     sess:::runtime_start(use_rstudioapi = FALSE, plot_backend = "standard")
     child <- NULL
@@ -141,6 +253,7 @@ local({
       }
       sess:::runtime_stop()
       sess:::.configure_jdv_tools(NULL)
+      state$jdv_offer_declined <- NULL
       state$con <- NULL
       state$attach_jdv <- NULL
       lapply(pipe, close)
@@ -155,8 +268,23 @@ local({
     assign("jdv_fixture_root", root_value, envir = .GlobalEnv)
     selector <- list(list(kind = "index", value = 1L, name = "table"))
     log <- file.path(root, paste0(mode, ".consent"))
-    if (mode %in% c("approved", "declined", "failed")) {
-      child <- responder(consent, if (mode == "declined") "decline" else "approve", log)
+    if (mode %in% c("approved", "declined", "failed", "detached")) {
+      decision <- if (mode %in% c("declined", "detached")) "decline" else "approve"
+      child <- responder(consent, decision, log)
+    }
+    if (mode == "detached") {
+      stale <- file.path(consent, ".jdv-consent-live-dead")
+      stopifnot(file.create(stale), Sys.setFileTime(stale, Sys.time() - 10))
+      suppressMessages(View(root_value, title = "detached"))
+      stopifnot(getOption("test.jdv.plans") == 0L, !file.exists(log))
+      unlink(stale)
+      return(invisible())
+    }
+    if (mode == "arrow") {
+      stopifnot(!requireNamespace("nanoarrow", quietly = TRUE))
+      utils::View(structure(list(), class = "RecordBatchReader"))
+      stopifnot(!isNamespaceLoaded("jdv"), getOption("test.jdv.plans") == 0L)
+      return(invisible())
     }
     if (mode == "approved") {
       # Missing nanoarrow must short-circuit before selecting or installing jdv.
@@ -173,18 +301,29 @@ local({
       stopifnot(sess:::handle_workspace_view("jdv_fixture_root", selector))
       stopifnot(identical(getOption("test.jdv.open")$address, "fixture-address"))
     }
-    # The Workspace root action currently evaluates this same View() expression.
-    messages <- capture.output(
-      View(get("jdv_fixture_root", envir = .GlobalEnv, inherits = FALSE), title = "root"),
-      type = "message"
-    )
+    messages <- capture.output(View(root_value, title = "root"), type = "message")
     if (!is.null(child)) {
       child$wait(2000)
       stopifnot(child$get_exit_status() == 0L)
       plan <- readLines(log)
       stopifnot(identical(plan[c(4L, 6L)], c("once", "jdv")))
     }
-    if (mode %in% c("approved", "compatible")) {
+    if (mode == "declined") {
+      second_log <- paste0(log, ".second")
+      child <- responder(consent, "decline", second_log)
+      suppressMessages(View(root_value, title = "after decline"))
+      stopifnot(getOption("test.jdv.plans") == 1L, !file.exists(second_log))
+      .libPaths(c(valid_library, expected_paths), include.site = FALSE)
+      View(root_value, title = "installed separately")
+      stopifnot(identical(getOption("test.jdv.open")$title, "installed separately"))
+      stopifnot(getOption("test.jdv.plans") == 1L)
+      .libPaths(expected_paths, include.site = FALSE)
+    } else if (mode %in% c("approved", "compatible")) {
+      if (mode == "approved" && getRversion() >= "4.6.0") {
+        View(root_value, title = "root")
+        binding <- getOption("test.jdv.open")$binding
+        stopifnot(identical(binding$name, "root_value"), identical(binding$env, environment()))
+      }
       actual <- normalizePath(getNamespaceInfo(asNamespace("jdv"), "path"))
       library <- if (mode == "approved") tool_library_path(tool_root) else valid_library
       stopifnot(identical(actual, normalizePath(file.path(library, "jdv"))))
@@ -206,9 +345,18 @@ local({
     stopifnot(identical(.libPaths(), expected_paths), !length(list.files(consent)))
   }
 
-  for (mode in c("approved", "declined", "failed", "old_loaded", "compatible")) {
+  for (mode in c(
+    "approved",
+    "declined",
+    "failed",
+    "old_loaded",
+    "compatible",
+    "arrow",
+    "detached"
+  )) {
     check(mode)
   }
+  check_terminal_profile()
   stopifnot(identical(
     unname(read.dcf(file.path(old_library, "jdv", "DESCRIPTION"))[1L, "Version"]),
     "0.0.1"

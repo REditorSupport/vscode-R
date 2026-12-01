@@ -47,6 +47,7 @@ export function createToolConsentService(
     isEnabled: () => boolean,
     globalState: vscode.Memento,
     intervalMs?: number,
+    publishJdvAvailability = false,
 ): ToolConsentService {
     return new ToolConsentService({
         directory,
@@ -66,6 +67,7 @@ export function createToolConsentService(
             );
         },
         intervalMs,
+        publishJdvAvailability,
         prompt: async (request): Promise<ToolConsentChoice> => {
             const install = 'Install package';
             const notNow = 'Not now';

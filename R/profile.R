@@ -57,6 +57,7 @@ invisible(local({
       return(invisible(FALSE))
     }
 
+    vscode_r_configure_jdv(ns)
     plot_backend <- Sys.getenv("SESS_PLOT_BACKEND", "auto")
     connect <- get("connect", envir = ns, inherits = FALSE)
     use_rstudioapi <- as.logical(Sys.getenv("SESS_RSTUDIOAPI", "TRUE"))

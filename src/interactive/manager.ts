@@ -1841,6 +1841,8 @@ export class InteractiveManager
             path.join(this.root, client.manifest.id, 'jdv-consent', client.manifest.generation),
             () => !view.disposed && view.client === client && client.connected && client.control,
             this.context.globalState,
+            undefined,
+            true,
         );
         let watching = false;
         let consentTransition = Promise.resolve();

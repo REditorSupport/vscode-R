@@ -164,6 +164,9 @@ interactive_start <- function(config, managed = FALSE) {
   if (!isTRUE(attached)) {
     stop("Could not connect to the session agent")
   }
+  if (!is.null(cfg$jdvTools)) {
+    cfg$jdvTools$require_live_consent <- TRUE
+  }
   .configure_jdv_tools(cfg$jdvTools)
   .sess_env$interactive_pid <- Sys.getpid()
   .sess_env$interactive_managed <- managed

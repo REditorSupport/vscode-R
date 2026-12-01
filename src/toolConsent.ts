@@ -1,3 +1,6 @@
+import { randomBytes } from 'node:crypto';
+import { rmSync, writeFileSync } from 'node:fs';
+import * as path from 'node:path';
 import { ConsentResponse, FileConsentService } from './fileConsent';
 import { isToolPackageName } from './toolVersions';
 
@@ -37,6 +40,7 @@ export interface ToolConsentServiceOptions {
     rememberPromptDismissal: (packageName: string) => Promise<void>;
     prompt: (request: ToolConsentRequest) => Promise<ToolConsentChoice>;
     intervalMs?: number;
+    publishJdvAvailability?: boolean;
 }
 
 const REQUEST_NAME = /^[A-Za-z0-9_-]{1,64}\.request$/;
@@ -107,8 +111,16 @@ export function parseToolConsentRequest(id: string, content: string): ToolConsen
 export class ToolConsentService {
     private readonly bridge: FileConsentService<ToolConsentRequest>;
     private running = false;
+    private markerTimer?: NodeJS.Timeout;
+    private readonly jdvMarker?: string;
 
     constructor(private readonly options: ToolConsentServiceOptions) {
+        if (options.publishJdvAvailability) {
+            this.jdvMarker = path.join(
+                options.directory,
+                `.jdv-consent-live-${randomBytes(12).toString('hex')}`,
+            );
+        }
         this.bridge = new FileConsentService({
             directory: options.directory,
             requestName: REQUEST_NAME,
@@ -120,14 +132,44 @@ export class ToolConsentService {
         });
     }
 
-    start(): Promise<void> {
+    async start(): Promise<void> {
+        if (this.running) {
+            return;
+        }
         this.running = true;
-        return this.bridge.start();
+        try {
+            await this.bridge.start();
+        } catch (error) {
+            this.running = false;
+            throw error;
+        }
+        if (this.running && this.jdvMarker) {
+            this.refreshJdvMarker();
+            this.markerTimer = setInterval(() => this.refreshJdvMarker(), 1000);
+            this.markerTimer.unref();
+        }
     }
 
     stop(): Promise<void> {
         this.running = false;
+        clearInterval(this.markerTimer);
+        this.refreshJdvMarker();
         return this.bridge.stop();
+    }
+
+    private refreshJdvMarker(): void {
+        if (!this.jdvMarker) {
+            return;
+        }
+        try {
+            if (this.running && this.options.isEnabled()) {
+                writeFileSync(this.jdvMarker, '', { mode: 0o600 });
+            } else {
+                rmSync(this.jdvMarker, { force: true });
+            }
+        } catch {
+            // If this directory cannot be updated, the last marker expires.
+        }
     }
 
     /** Whether a request for these packages under this policy could currently be shown. */

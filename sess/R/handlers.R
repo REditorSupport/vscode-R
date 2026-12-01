@@ -1510,6 +1510,25 @@ handle_dataview_dispose <- function(params) {
     config$library_helper,
     config$consent_helper
   ))
+  consent_available <- function() {
+    directory <- config$consent_directory
+    if (!.ipc_json_string(directory) || !dir.exists(directory)) {
+      return(FALSE)
+    }
+    if (!isTRUE(config$require_live_consent)) {
+      return(TRUE)
+    }
+    # Interactive services refresh a marker every second while they control the
+    # session. The expiry also handles a host that exited without removing it.
+    markers <- list.files(
+      directory,
+      "^\\.jdv-consent-live-[a-f0-9]+$",
+      all.files = TRUE,
+      full.names = TRUE
+    )
+    age <- as.numeric(difftime(Sys.time(), file.mtime(markers), units = "secs"))
+    any(age <= 3, na.rm = TRUE)
+  }
   function(install) {
     setup$vscode_r_prepare_jdv(
       config$tool_root,
@@ -1517,10 +1536,10 @@ handle_dataview_dispose <- function(params) {
       config$library_helper,
       config$consent_helper,
       as.character(.jdv_min_version),
-      can_prompt = install &&
-        .ipc_json_string(config$consent_directory) &&
-        dir.exists(config$consent_directory),
-      tool_environment = tool_environment
+      can_prompt = install && !isTRUE(.sess_env$jdv_offer_declined) && consent_available(),
+      tool_environment = tool_environment,
+      consent_available = consent_available,
+      on_decline = function() .sess_env$jdv_offer_declined <- TRUE
     )
   }
 }
