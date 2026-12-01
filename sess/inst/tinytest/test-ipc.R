@@ -891,19 +891,15 @@ local({
 # attach acknowledgement must rely on base R only.
 local({
   code <- paste(
+    'stopifnot(!"package:utils" %in% search());',
     'frames <- sess:::.split_ipc_frames("", c("first\\n", "sec"));',
     'stopifnot(identical(frames$lines, "first"), identical(frames$tail, "sec"));',
     'cat("split-ok")'
   )
-  output <- suppressWarnings(system2(
+  result <- processx::run(
     file.path(R.home("bin"), "Rscript"),
-    c("--vanilla", "-e", shQuote(code)),
-    env = c(
-      "R_DEFAULT_PACKAGES=NULL",
-      paste0("R_LIBS=", paste(.libPaths(), collapse = .Platform$path.sep))
-    ),
-    stdout = TRUE,
-    stderr = TRUE
-  ))
-  expect_true(any(grepl("split-ok", output, fixed = TRUE)), info = paste(output, collapse = "\n"))
+    c("--vanilla", "--default-packages=NULL", "-e", code),
+    env = c("current", R_LIBS = paste(.libPaths(), collapse = .Platform$path.sep))
+  )
+  expect_true(grepl("split-ok", result$stdout, fixed = TRUE), info = result$stderr)
 })
