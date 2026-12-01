@@ -1,5 +1,12 @@
 'use strict';
 
+import {
+    SESS_PROTOCOL_VERSION,
+    type SessAttachJdv,
+    acknowledgeSessAttach,
+    isSessRequestId,
+    rejectSessAttach,
+} from './sessProtocol';
 import * as fs from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import { pathExists, readJson } from './fileSystem';
@@ -179,8 +186,6 @@ let info: SessionInfo;
 export let globalPipePath: string | undefined;
 export let workspaceFile: string;
 
-const SESS_PROTOCOL_VERSION = 2;
-
 const sessions = new Map<string, Session>();
 const sessionConnectionEmitter = new vscode.EventEmitter<RSessionConnectionChange>();
 export const onDidChangeSessionConnection = sessionConnectionEmitter.event;
@@ -227,6 +232,9 @@ function enqueueSessionConnectionChanges(changes: readonly RSessionConnectionCha
 
 function invalidateSessionConnection(target: Session): RSessionConnectionChange | undefined {
     const reference = createSessionReference(target);
+    if (target.connectionId) {
+        disposeJdvHost(nativeJdvHostKey(target.connectionId));
+    }
     target.connectionId = undefined;
     target.attachmentId = undefined;
     return reference ? Object.freeze({ kind: 'disconnected', session: reference }) : undefined;
@@ -247,12 +255,41 @@ export function getSessionReference(sessionId: string): RSessionReference | unde
 }
 
 const sessionProcessMonitor = new SessionProcessMonitor<ViewerSessionSource>(isLocalHost);
-// Only the newest handshake for a stable ID may commit after terminal discovery.
+// Only the newest handshake for a stable session ID can publish.
 interface PendingSessionAttachment {
     readonly socket: IpcSocket;
     readonly controller: AbortController;
+    releaseHost?: () => void;
+    // A published connection whose terminal lookup must continue until this
+    // attempt replaces it.
+    supersedes?: PendingSessionAttachment;
+    // Set once the terminal lookup has finished.
+    settled?: boolean;
 }
+const nativeJdvAttachments = new WeakMap<IpcSocket, SessAttachJdv>();
 const pendingSessionAttachments = new Map<string, PendingSessionAttachment>();
+function nativeJdvHostKey(connectionId: string): string {
+    return `native:${connectionId}`;
+}
+
+function cancelSessionAttachment(pending: PendingSessionAttachment): void {
+    pending.releaseHost?.();
+    pending.releaseHost = undefined;
+    pending.controller.abort();
+}
+
+// Cancel an attempt that never committed. The published connection it would
+// have replaced becomes the pending attachment for its session again.
+function withdrawSessionAttachment(sessionId: string, pending: PendingSessionAttachment): void {
+    pendingSessionAttachments.delete(sessionId);
+    cancelSessionAttachment(pending);
+    const published = pending.supersedes;
+    pending.supersedes = undefined;
+    if (published && !published.settled && !published.controller.signal.aborted) {
+        pendingSessionAttachments.set(sessionId, published);
+    }
+}
+
 const terminalRegistry = new TerminalSessionRegistry<Session, vscode.Terminal>(
     (target) => sessions.get(target.sessionId) === target && isConnectedSession(target),
     (terminal) => !terminal.exitStatus && window.terminals.includes(terminal),
@@ -1481,7 +1518,6 @@ function startGlobalSessionServer(generation: number): Promise<string> {
 
             const rpc = new NativeRpcConnection(socket);
             nativeRpcConnections.set(socket, rpc);
-            let attachment: Promise<void> | undefined;
 
             const handleLine = (buf: Buffer) => {
                 let lineEnd = buf.length;
@@ -1496,23 +1532,11 @@ function startGlobalSessionServer(generation: number): Promise<string> {
                 void (async () => {
                     try {
                         const message = JSON.parse(line) as Record<string, unknown>;
-                        if (
-                            message.method === 'attach' &&
-                            (message.id === undefined || message.id === null)
-                        ) {
-                            attachment = handleNotification(message, socket);
-                            await attachment;
+                        if (message.method === 'attach') {
+                            await handleAttach(message, socket);
                             return;
                         }
-                        // R announces retained devices immediately after attach.
-                        // An accepted attach binds the socket before its terminal
-                        // lookup, so those notifications do not wait for it. Once
-                        // the socket is bound, RPC responses must remain independent
-                        // of any UI work still completing in the attach handler.
-                        if (!socket._sessionId && attachment) {
-                            await attachment;
-                        }
-                        if (message.method !== 'attach' && !isCurrentSocket(socket)) {
+                        if (!isCurrentSocket(socket)) {
                             return;
                         }
                         if (message.id !== undefined && !message.method) {
@@ -1546,8 +1570,7 @@ function startGlobalSessionServer(generation: number): Promise<string> {
                 activeConnections.delete(socket);
                 for (const [id, pending] of pendingSessionAttachments) {
                     if (pending.socket === socket) {
-                        pendingSessionAttachments.delete(id);
-                        pending.controller.abort();
+                        withdrawSessionAttachment(id, pending);
                     }
                 }
                 if (pipeClient === socket) {
@@ -2138,7 +2161,7 @@ export async function shutdownSessionWatcher(): Promise<void> {
     for (const [sessionId, pending] of pendingSessionAttachments) {
         if (pending.socket._server === serverAtShutdown) {
             pendingSessionAttachments.delete(sessionId);
-            pending.controller.abort();
+            cancelSessionAttachment(pending);
         }
     }
     // Queue removal of the fixed manual-attach path before a redeployed lifecycle
@@ -2198,7 +2221,7 @@ export async function shutdownSessionWatcher(): Promise<void> {
         for (const [sessionId, pending] of pendingSessionAttachments) {
             if (pending.socket === socket) {
                 pendingSessionAttachments.delete(sessionId);
-                pending.controller.abort();
+                cancelSessionAttachment(pending);
             }
         }
     }
@@ -3986,6 +4009,341 @@ function sendToSocket(socket: IpcSocket, data: Record<string, unknown>): void {
     }
 }
 
+const NATIVE_JDV_LISTENER_TIMEOUT = 3000;
+
+async function prepareNativeJdv(
+    sessionId: string,
+    hostKey: string,
+    pending: PendingSessionAttachment,
+): Promise<SessAttachJdv> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+        const address = await withRpcCancellation(
+            () =>
+                Promise.race([
+                    getJdvAddress(sessionId, hostKey),
+                    new Promise<never>((_resolve, reject) => {
+                        timer = setTimeout(
+                            () => reject(new Error('Timed out starting the jdv listener.')),
+                            NATIVE_JDV_LISTENER_TIMEOUT,
+                        );
+                    }),
+                ]),
+            pending.controller.signal,
+        );
+        return { address };
+    } catch (error) {
+        pending.releaseHost?.();
+        pending.releaseHost = undefined;
+        return {
+            unavailable: {
+                code: 'listener_failed',
+                message: error instanceof Error && error.message ? error.message : String(error),
+            },
+        };
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+async function handleAttach(message: Record<string, unknown>, socket: IpcSocket) {
+    if (!isLiveSessionSocket(socket)) {
+        socket.destroy();
+        return;
+    }
+    const reject = (reason: string) => {
+        socket.end(rejectSessAttach(message.id, reason), () => socket.destroy());
+        void window.showErrorMessage(reason);
+    };
+    const id = message.id;
+    if (message.jsonrpc !== '2.0' || !isSessRequestId(id)) {
+        reject('Cannot attach R session: expected a JSON-RPC 2.0 request with an id.');
+        return;
+    }
+    if (!message.params || typeof message.params !== 'object' || Array.isArray(message.params)) {
+        reject('Cannot attach R session: expected an attach metadata object.');
+        return;
+    }
+    const params = message.params as Record<string, unknown>;
+    const protocolVersion = params.protocol_version;
+    const sessionId = typeof params.session_id === 'string' ? params.session_id.trim() : '';
+    const host = typeof params.host === 'string' ? params.host : '';
+    const attachmentId =
+        params.attachment_id === undefined || params.attachment_id === null
+            ? undefined
+            : params.attachment_id;
+    const autoActivateValue = params.auto_activate;
+    if (
+        attachmentId !== undefined &&
+        (typeof attachmentId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(attachmentId))
+    ) {
+        reject(
+            'Cannot attach R session: invalid attachment_id metadata; expected 1–128 ASCII letters, digits, underscores, or hyphens.',
+        );
+        return;
+    }
+    if (autoActivateValue !== undefined && typeof autoActivateValue !== 'boolean') {
+        reject('Cannot attach R session: invalid auto_activate metadata; expected a boolean.');
+        return;
+    }
+    if (autoActivateValue === false && attachmentId === undefined) {
+        reject(
+            'Cannot attach R session: auto_activate=false requires a valid attachment_id. Update the external console and try again.',
+        );
+        return;
+    }
+    const autoActivate = autoActivateValue !== false;
+    if (protocolVersion !== SESS_PROTOCOL_VERSION) {
+        const found = protocolVersion === undefined ? 'missing' : JSON.stringify(protocolVersion);
+        reject(
+            `Cannot attach R session: unsupported sess protocol version ${found}; this extension requires protocol version ${SESS_PROTOCOL_VERSION}.`,
+        );
+        return;
+    }
+    if (!sessionId) {
+        reject(
+            'Cannot attach R session: the sess attach handshake has no session_id. Update the sess package and try again.',
+        );
+        return;
+    }
+    if (
+        typeof params.tempdir !== 'string' ||
+        !params.tempdir ||
+        typeof params.wd !== 'string' ||
+        !params.wd
+    ) {
+        reject(
+            'Cannot attach R session: the sess attach handshake has missing or invalid session paths. Update the sess package and try again.',
+        );
+        return;
+    }
+
+    const boundSessionId = socket._sessionId;
+    if (boundSessionId) {
+        if (boundSessionId !== sessionId) {
+            reject(
+                `Cannot attach R session ${sessionId}: this IPC connection is already bound to session ${boundSessionId}. Reconnect using a new IPC connection.`,
+            );
+        } else {
+            socket.write(acknowledgeSessAttach(id, nativeJdvAttachments.get(socket)));
+        }
+        return;
+    }
+
+    const rPid =
+        typeof params.pid === 'string' || typeof params.pid === 'number' ? String(params.pid) : '';
+    if ([...pendingSessionAttachments.values()].some((pending) => pending.socket === socket)) {
+        return;
+    }
+    const superseded = pendingSessionAttachments.get(sessionId);
+    let supersedes: PendingSessionAttachment | undefined;
+    if (superseded?.socket._sessionId) {
+        // The published connection stays live until this attempt commits.
+        supersedes = superseded;
+    } else if (superseded) {
+        supersedes = superseded.supersedes;
+        cancelSessionAttachment(superseded);
+        superseded.socket.destroy();
+    }
+    const connectionId = crypto.randomBytes(16).toString('hex');
+    const hostKey = nativeJdvHostKey(connectionId);
+    const pendingAttachment: PendingSessionAttachment = {
+        socket,
+        controller: new AbortController(),
+        releaseHost: () => disposeJdvHost(hostKey),
+        supersedes,
+    };
+    pendingSessionAttachments.set(sessionId, pendingAttachment);
+    const selectionRevision = sessionSelectionRevision;
+    const selectedTerminal = window.activeTerminal;
+
+    const jdv = await prepareNativeJdv(sessionId, hostKey, pendingAttachment);
+    if (
+        pendingSessionAttachments.get(sessionId) !== pendingAttachment ||
+        !isLiveSessionSocket(socket) ||
+        pendingAttachment.controller.signal.aborted
+    ) {
+        if (pendingSessionAttachments.get(sessionId) === pendingAttachment) {
+            withdrawSessionAttachment(sessionId, pendingAttachment);
+        } else {
+            cancelSessionAttachment(pendingAttachment);
+        }
+        socket.destroy();
+        return;
+    }
+
+    const previous = sessions.get(sessionId);
+    // A reconnect from the same local R process keeps its native terminal,
+    // so selecting that terminal still selects the session meanwhile.
+    const inherited =
+        previous &&
+        rPid &&
+        previous.pid === rPid &&
+        isLocalHost(host) &&
+        previous.host === (host || 'unknown')
+            ? terminalRegistry.forSession(previous)
+            : undefined;
+    const inheritedTerminalPid = previous?.socket._terminalPid;
+    if (previous) {
+        terminalRegistry.releaseSession(previous);
+    }
+    const session = new Session(
+        sessionId,
+        host || 'unknown',
+        typeof params.sess_version === 'string' ? params.sess_version : 'unknown',
+        socket._pipePath ?? globalPipePath ?? '',
+        socket,
+    );
+    session.connectionId = connectionId;
+    session.attachmentId = attachmentId;
+    session.rVer = String(params.version);
+    session.pid = rPid;
+    session.info = (params.info as SessionInfo | undefined) ?? {
+        version: session.rVer,
+        command: '',
+        start_time: '',
+    };
+    session.sessionDir = params.tempdir;
+    session.workingDir = params.wd;
+    let lookupDone!: () => void;
+    socket._terminalLookup = new Promise<void>((resolve) => {
+        lookupDone = resolve;
+    });
+    socket.write(acknowledgeSessAttach(id, jdv));
+    nativeJdvAttachments.set(socket, jdv);
+    pendingAttachment.releaseHost = undefined;
+    if (pendingAttachment.supersedes) {
+        cancelSessionAttachment(pendingAttachment.supersedes);
+        pendingAttachment.supersedes = undefined;
+    }
+    socket._sessionId = sessionId;
+    sessions.set(sessionId, session);
+    const changes: RSessionConnectionChange[] = [];
+    const disconnected = previous ? invalidateSessionConnection(previous) : undefined;
+    if (disconnected) {
+        changes.push(disconnected);
+    }
+    if (previous && previous.socket !== socket) {
+        previous.socket.destroy();
+    }
+    // Only an attach that would look up its terminal inherits it, and
+    // only while the terminal is still eligible: one that gained a
+    // terminal integration since must go through that integration.
+    // The lookup below confirms or releases this provisional binding.
+    const provisional =
+        autoActivate &&
+        inherited?.kind === 'native' &&
+        isNativeTerminalEligible(inherited.terminal) &&
+        terminalRegistry.attachNative(inherited.terminal, session)
+            ? terminalRegistry.forSession(session)
+            : undefined;
+    if (provisional && inheritedTerminalPid) {
+        socket._terminalPid = inheritedTerminalPid;
+    }
+    // Replacing the selected connection keeps the user's logical choice.
+    const replacesSelection = previous !== undefined && activeSession === previous;
+    let activation: Promise<void> = replacesSelection
+        ? activateSession(session)
+        : Promise.resolve();
+    // The lookup below can take seconds; observe a rejection now and
+    // still surface it when the activation is awaited.
+    activation.catch(() => undefined);
+    const isCurrentAttachment = () =>
+        sessions.get(sessionId) === session &&
+        session.socket === socket &&
+        socket._sessionId === sessionId &&
+        isLiveSessionSocket(socket) &&
+        !pendingAttachment.controller.signal.aborted;
+    // Start the lookup before notifying listeners, so its ownership snapshot
+    // detects a terminal a listener binds explicitly.
+    let lookupFailed = false;
+    const discovery =
+        autoActivate && rPid && isLocalHost(host)
+            ? findLocalTerminal(rPid, pendingAttachment.controller.signal).catch(
+                  (error: unknown) => {
+                      lookupFailed = true;
+                      console.error(
+                          `[startSessionWatcher] terminal lookup for session ${sessionId} failed`,
+                          error,
+                      );
+                      return undefined;
+                  },
+              )
+            : Promise.resolve(undefined);
+    const connected = createSessionReference(session);
+    if (connected) {
+        changes.push(Object.freeze({ kind: 'connected', session: connected }));
+    }
+    enqueueSessionConnectionChanges(changes);
+    purgeAddinPickerItems();
+
+    let candidate: NativeTerminalCandidate | undefined;
+    try {
+        candidate = await discovery;
+    } finally {
+        pendingAttachment.settled = true;
+        if (pendingSessionAttachments.get(sessionId) === pendingAttachment) {
+            pendingSessionAttachments.delete(sessionId);
+        }
+    }
+    if (!isCurrentAttachment()) {
+        lookupDone();
+        await activation;
+        return;
+    }
+    const native = candidate?.isCurrent() ? candidate : undefined;
+    if (native && terminalRegistry.attachNative(native.terminal, session)) {
+        socket._terminalPid = Number(native.pid);
+    } else if (
+        provisional &&
+        (!lookupFailed || !isNativeTerminalEligible(provisional.terminal)) &&
+        terminalRegistry.forSession(session) === provisional
+    ) {
+        // The lookup ruled out the inherited terminal, for example
+        // because a connected R process is between it and this one, or
+        // the terminal gained an integration while the lookup failed.
+        // A binding made during the lookup is kept.
+        terminalRegistry.releaseSession(session);
+        socket._terminalPid = undefined;
+    }
+    const terminalPid =
+        terminalRegistry.forSession(session)?.kind === 'native' ? socket._terminalPid : undefined;
+
+    const canUseLegacyUiEffects =
+        autoActivate &&
+        selectionRevision === sessionSelectionRevision &&
+        selectedTerminal === window.activeTerminal;
+    if (!replacesSelection && autoActivate) {
+        activation = activateAttachedSession(
+            session,
+            previous,
+            selectionRevision,
+            selectedTerminal,
+        );
+    }
+    // Capture after the synchronous activation decision, so a later
+    // user or listener selection cancels stale effects.
+    const committedSelectionRevision = sessionSelectionRevision;
+
+    console.info(
+        `[startSessionWatcher] attach session ${sessionId} (${host || 'unknown'}:${rPid || 'unknown'}), terminal PID: ${terminalPid ?? 'unassociated'}`,
+    );
+    lookupDone();
+    await activation;
+    const mayApplyUiEffects = () =>
+        activeSession === session ||
+        (canUseLegacyUiEffects && sessionSelectionRevision === committedSelectionRevision);
+    if (!isLiveSessionSocket(socket) || !isCurrentSocket(socket) || !mayApplyUiEffects()) {
+        return;
+    }
+    if (typeof params.plot_url === 'string' && params.plot_url) {
+        await globalPlotManager?.showHttpgdPlot(params.plot_url, session);
+    }
+    if (isLiveSessionSocket(socket) && isCurrentSocket(socket) && mayApplyUiEffects()) {
+        scheduleWorkspaceRefresh(0);
+    }
+}
+
 async function handleNotification(message: Record<string, unknown>, socket: IpcSocket) {
     if (typeof message.method !== 'string') {
         return;
@@ -3994,269 +4352,6 @@ async function handleNotification(message: Record<string, unknown>, socket: IpcS
     const params = (message.params as Record<string, unknown>) || {};
 
     switch (method) {
-        case 'attach': {
-            if (!isLiveSessionSocket(socket)) {
-                socket.destroy();
-                return;
-            }
-            const protocolVersion = params.protocol_version;
-            const sessionId = typeof params.session_id === 'string' ? params.session_id.trim() : '';
-            const host = typeof params.host === 'string' ? params.host : '';
-            const attachmentId =
-                params.attachment_id === undefined || params.attachment_id === null
-                    ? undefined
-                    : params.attachment_id;
-            const autoActivateValue = params.auto_activate;
-            if (
-                attachmentId !== undefined &&
-                (typeof attachmentId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(attachmentId))
-            ) {
-                void window.showErrorMessage(
-                    'Cannot attach R session: invalid attachment_id metadata; expected 1–128 ASCII letters, digits, underscores, or hyphens.',
-                );
-                socket.destroy();
-                return;
-            }
-            if (autoActivateValue !== undefined && typeof autoActivateValue !== 'boolean') {
-                void window.showErrorMessage(
-                    'Cannot attach R session: invalid auto_activate metadata; expected a boolean.',
-                );
-                socket.destroy();
-                return;
-            }
-            if (autoActivateValue === false && attachmentId === undefined) {
-                void window.showErrorMessage(
-                    'Cannot attach R session: auto_activate=false requires a valid attachment_id. Update the external console and try again.',
-                );
-                socket.destroy();
-                return;
-            }
-            const autoActivate = autoActivateValue !== false;
-            if (protocolVersion !== SESS_PROTOCOL_VERSION) {
-                const found =
-                    protocolVersion === undefined ? 'missing' : JSON.stringify(protocolVersion);
-                void window.showErrorMessage(
-                    `Cannot attach R session: unsupported sess protocol version ${found}; this extension requires protocol version ${SESS_PROTOCOL_VERSION}.`,
-                );
-                socket.destroy();
-                return;
-            }
-            if (!sessionId) {
-                void window.showErrorMessage(
-                    'Cannot attach R session: the sess attach handshake has no session_id. Update the sess package and try again.',
-                );
-                socket.destroy();
-                return;
-            }
-            if (
-                typeof params.tempdir !== 'string' ||
-                !params.tempdir ||
-                typeof params.wd !== 'string' ||
-                !params.wd
-            ) {
-                void window.showErrorMessage(
-                    'Cannot attach R session: the sess attach handshake has missing or invalid session paths. Update the sess package and try again.',
-                );
-                socket.destroy();
-                return;
-            }
-
-            const boundSessionId = socket._sessionId;
-            if (boundSessionId) {
-                if (boundSessionId !== sessionId) {
-                    void window.showErrorMessage(
-                        `Cannot attach R session ${sessionId}: this IPC connection is already bound to session ${boundSessionId}. Reconnect using a new IPC connection.`,
-                    );
-                    socket.destroy();
-                }
-                // An attach notification is only accepted once per socket. Treat a
-                // repeated handshake for the same session as an idempotent no-op.
-                return;
-            }
-
-            const rPid =
-                typeof params.pid === 'string' || typeof params.pid === 'number'
-                    ? String(params.pid)
-                    : '';
-            pendingSessionAttachments.get(sessionId)?.controller.abort();
-            const pendingAttachment: PendingSessionAttachment = {
-                socket,
-                controller: new AbortController(),
-            };
-            pendingSessionAttachments.set(sessionId, pendingAttachment);
-            const selectionRevision = sessionSelectionRevision;
-            const selectedTerminal = window.activeTerminal;
-
-            // Register the connection before any await. Finding its terminal can
-            // take seconds (a process-table query on Windows), and the session
-            // must be usable while that runs; the terminal is associated after.
-            const previous = sessions.get(sessionId);
-            // A reconnect from the same local R process keeps its native terminal,
-            // so selecting that terminal still selects the session meanwhile.
-            const inherited =
-                previous &&
-                rPid &&
-                previous.pid === rPid &&
-                isLocalHost(host) &&
-                previous.host === (host || 'unknown')
-                    ? terminalRegistry.forSession(previous)
-                    : undefined;
-            const inheritedTerminalPid = previous?.socket._terminalPid;
-            if (previous) {
-                terminalRegistry.releaseSession(previous);
-            }
-            const session = new Session(
-                sessionId,
-                host || 'unknown',
-                typeof params.sess_version === 'string' ? params.sess_version : 'unknown',
-                socket._pipePath ?? globalPipePath ?? '',
-                socket,
-            );
-            session.connectionId = crypto.randomBytes(16).toString('hex');
-            session.attachmentId = attachmentId;
-            session.rVer = String(params.version);
-            session.pid = rPid;
-            session.info = (params.info as SessionInfo | undefined) ?? {
-                version: session.rVer,
-                command: '',
-                start_time: '',
-            };
-            session.sessionDir = params.tempdir;
-            session.workingDir = params.wd;
-            let lookupDone!: () => void;
-            socket._terminalLookup = new Promise<void>((resolve) => {
-                lookupDone = resolve;
-            });
-            socket._sessionId = sessionId;
-            sessions.set(sessionId, session);
-            const changes: RSessionConnectionChange[] = [];
-            const disconnected = previous ? invalidateSessionConnection(previous) : undefined;
-            if (disconnected) {
-                changes.push(disconnected);
-            }
-            if (previous && previous.socket !== socket) {
-                previous.socket.destroy();
-            }
-            // Only an attach that would look up its terminal inherits it, and
-            // only while the terminal is still eligible: one that gained a
-            // terminal integration since must go through that integration.
-            // The lookup below confirms or releases this provisional binding.
-            const provisional =
-                autoActivate &&
-                inherited?.kind === 'native' &&
-                isNativeTerminalEligible(inherited.terminal) &&
-                terminalRegistry.attachNative(inherited.terminal, session)
-                    ? terminalRegistry.forSession(session)
-                    : undefined;
-            if (provisional && inheritedTerminalPid) {
-                socket._terminalPid = inheritedTerminalPid;
-            }
-            // Replacing the selected connection keeps the user's logical choice.
-            const replacesSelection = previous !== undefined && activeSession === previous;
-            let activation: Promise<void> = replacesSelection
-                ? activateSession(session)
-                : Promise.resolve();
-            // The lookup below can take seconds; observe a rejection now and
-            // still surface it when the activation is awaited.
-            activation.catch(() => undefined);
-            const isCurrentAttachment = () =>
-                sessions.get(sessionId) === session &&
-                session.socket === socket &&
-                socket._sessionId === sessionId &&
-                isLiveSessionSocket(socket) &&
-                !pendingAttachment.controller.signal.aborted;
-            // Start the lookup before notifying listeners, so its ownership snapshot
-            // detects a terminal a listener binds explicitly.
-            let lookupFailed = false;
-            const discovery =
-                autoActivate && rPid && isLocalHost(host)
-                    ? findLocalTerminal(rPid, pendingAttachment.controller.signal).catch(
-                          (error: unknown) => {
-                              lookupFailed = true;
-                              console.error(
-                                  `[startSessionWatcher] terminal lookup for session ${sessionId} failed`,
-                                  error,
-                              );
-                              return undefined;
-                          },
-                      )
-                    : Promise.resolve(undefined);
-            const connected = createSessionReference(session);
-            if (connected) {
-                changes.push(Object.freeze({ kind: 'connected', session: connected }));
-            }
-            enqueueSessionConnectionChanges(changes);
-            purgeAddinPickerItems();
-
-            let candidate: NativeTerminalCandidate | undefined;
-            try {
-                candidate = await discovery;
-            } finally {
-                if (pendingSessionAttachments.get(sessionId) === pendingAttachment) {
-                    pendingSessionAttachments.delete(sessionId);
-                }
-            }
-            if (!isCurrentAttachment()) {
-                lookupDone();
-                await activation;
-                return;
-            }
-            const native = candidate?.isCurrent() ? candidate : undefined;
-            if (native && terminalRegistry.attachNative(native.terminal, session)) {
-                socket._terminalPid = Number(native.pid);
-            } else if (
-                provisional &&
-                (!lookupFailed || !isNativeTerminalEligible(provisional.terminal)) &&
-                terminalRegistry.forSession(session) === provisional
-            ) {
-                // The lookup ruled out the inherited terminal, for example
-                // because a connected R process is between it and this one, or
-                // the terminal gained an integration while the lookup failed.
-                // A binding made during the lookup is kept.
-                terminalRegistry.releaseSession(session);
-                socket._terminalPid = undefined;
-            }
-            const terminalPid =
-                terminalRegistry.forSession(session)?.kind === 'native'
-                    ? socket._terminalPid
-                    : undefined;
-
-            const canUseLegacyUiEffects =
-                autoActivate &&
-                selectionRevision === sessionSelectionRevision &&
-                selectedTerminal === window.activeTerminal;
-            if (!replacesSelection && autoActivate) {
-                activation = activateAttachedSession(
-                    session,
-                    previous,
-                    selectionRevision,
-                    selectedTerminal,
-                );
-            }
-            // Capture after the synchronous activation decision, so a later
-            // user or listener selection cancels stale effects.
-            const committedSelectionRevision = sessionSelectionRevision;
-
-            console.info(
-                `[startSessionWatcher] attach session ${sessionId} (${host || 'unknown'}:${rPid || 'unknown'}), terminal PID: ${terminalPid ?? 'unassociated'}`,
-            );
-            lookupDone();
-            await activation;
-            const mayApplyUiEffects = () =>
-                activeSession === session ||
-                (canUseLegacyUiEffects && sessionSelectionRevision === committedSelectionRevision);
-            if (!isLiveSessionSocket(socket) || !isCurrentSocket(socket) || !mayApplyUiEffects()) {
-                return;
-            }
-            if (typeof params.plot_url === 'string' && params.plot_url) {
-                await globalPlotManager?.showHttpgdPlot(params.plot_url, session);
-            }
-            if (isLiveSessionSocket(socket) && isCurrentSocket(socket) && mayApplyUiEffects()) {
-                scheduleWorkspaceRefresh(0);
-            }
-            break;
-        }
-
         case 'workspace_updated': {
             const target = socket._sessionId && sessions.get(socket._sessionId);
             if (target && target.socket === socket) {
@@ -4434,15 +4529,6 @@ async function handleRequest(message: Record<string, unknown>, socket?: IpcSocke
 
         try {
             switch (method) {
-                case 'jdv/address': {
-                    // The per-session jdv transport; sess connects jdv to it when View() is used.
-                    const owner = sessions.get(socket?._sessionId ?? '');
-                    if (!owner) {
-                        throw new Error('The jdv transport requires an attached session');
-                    }
-                    result = { address: await getJdvAddress(owner.sessionId) };
-                    break;
-                }
                 case 'rstudioapi/active_editor_context':
                     result = rstudioapi.activeEditorContext();
                     break;
@@ -4547,7 +4633,6 @@ export async function cleanupSession(sessionId: string, closingSocket?: IpcSocke
     }
     workspaceRefreshes.get(session)?.dispose();
     sessions.delete(sessionId);
-    disposeJdvHost(sessionId);
     terminalRegistry.releaseSession(session);
     const disconnected = invalidateSessionConnection(session);
     if (pipeClient === session.socket) {

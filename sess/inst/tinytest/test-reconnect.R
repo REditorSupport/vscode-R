@@ -283,10 +283,10 @@ local({
   registration$pid <- Sys.getpid()
   registration$endpoint <- socket
   options(vscodeR.terminalStartup = registration)
-  env$.transport_disconnect <- sess:::.transport_disconnect
-  environment(env$.transport_disconnect) <- env
-  env$notify_client <- function(...) {
-    env$.transport_disconnect(silent = TRUE, reconnect = TRUE)
+  env$ipc_write <- function(data, disconnect_on_error = TRUE) {
+    expect_identical(data$method, "attach")
+    expect_false(disconnect_on_error)
+    FALSE
   }
   server <- processx::conn_create_unix_socket(socket, encoding = "")
   on.exit(try(close(server), silent = TRUE), add = TRUE)

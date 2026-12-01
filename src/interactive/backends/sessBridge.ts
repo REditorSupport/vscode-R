@@ -1,3 +1,9 @@
+import {
+    SESS_PROTOCOL_VERSION,
+    acknowledgeSessAttach,
+    isSessRequestId,
+    rejectSessAttach,
+} from '../../sessProtocol';
 import * as net from 'net';
 import { randomUUID } from 'crypto';
 import { localEndpoint, listenLocal } from '../transport';
@@ -80,31 +86,67 @@ export class SessBridge {
         });
     }
     private connectSess(socket: net.Socket): void {
-        let attached = false;
+        let sessionId: string | undefined;
         this.parse(socket, (message) => {
             if (message.method === 'attach') {
-                const params = object(message.params);
+                if (!socket.writable) {
+                    return;
+                }
+                const id = message.id;
+                const reject = (reason: string) =>
+                    socket.end(rejectSessAttach(id, reason), () => socket.destroy());
+                if (message.jsonrpc !== '2.0' || !isSessRequestId(id)) {
+                    reject('Expected a JSON-RPC 2.0 attach request with an id.');
+                    return;
+                }
                 if (
-                    params.protocol_version !== 2 ||
-                    params.interactive_token !== this.token ||
-                    (this.sess && this.sess !== socket)
+                    !message.params ||
+                    typeof message.params !== 'object' ||
+                    Array.isArray(message.params)
                 ) {
+                    reject('Expected an attach metadata object.');
+                    return;
+                }
+                const params = object(message.params);
+                if (params.protocol_version !== SESS_PROTOCOL_VERSION) {
+                    reject(`Unsupported sess protocol version; expected ${SESS_PROTOCOL_VERSION}.`);
+                    return;
+                }
+                if (params.interactive_token !== this.token) {
+                    reject('Invalid Interactive session token.');
+                    return;
+                }
+                const requestedSession =
+                    typeof params.session_id === 'string' ? params.session_id.trim() : '';
+                if (!requestedSession) {
+                    reject('Missing or invalid session_id.');
+                    return;
+                }
+                if (sessionId && sessionId !== requestedSession) {
+                    reject('This connection is already attached to another session.');
+                    return;
+                }
+                if (this.sess && this.sess !== socket) {
                     socket.destroy();
                     return;
                 }
+                socket.write(acknowledgeSessAttach(id));
+                if (sessionId) {
+                    return;
+                }
                 this.sess = socket;
-                attached = true;
+                sessionId = requestedSession;
                 this.emit({
                     type: 'metadata',
                     metadata: {
                         rPid: Number(params.pid),
                         rVersion: String(params.version),
-                        runtimeSessionId: String(params.session_id),
+                        runtimeSessionId: sessionId,
                     },
                 });
                 return;
             }
-            if (!attached || this.sess !== socket) {
+            if (!sessionId || this.sess !== socket || !socket.writable) {
                 return;
             }
             if (typeof message.id === 'number' && !message.method) {
