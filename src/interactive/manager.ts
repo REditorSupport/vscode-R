@@ -1842,10 +1842,13 @@ export class InteractiveManager
                 return;
             }
             const hasControl = client.control;
-            disposeInteractiveJdvHostOnControlLoss(hadControl, hasControl, () =>
-                disposeJdvHost(hostKey),
-            );
-            hadControl = hasControl;
+            // A queued loss notice can precede a successful claim on this socket.
+            if (!client.claimingControl) {
+                disposeInteractiveJdvHostOnControlLoss(hadControl, hasControl, () =>
+                    disposeJdvHost(hostKey),
+                );
+                hadControl = hasControl;
+            }
             this.updateStatus();
             this.changes.fire(undefined);
         });
@@ -2720,7 +2723,11 @@ export class InteractiveManager
         const client = view.client;
         const params = object(data.params ?? {});
         try {
-            const result = await session.handleEditorRequest(String(data.method), params);
+            // Protocol 1 agents already running before the extension update still ask R's client.
+            const result =
+                data.method === 'jdv/address'
+                    ? { address: await this.jdvAddress(view) }
+                    : await session.handleEditorRequest(String(data.method), params);
             await client.request('clientReply', { id: data.id, result });
         } catch (error) {
             await client
@@ -2782,10 +2789,10 @@ export class InteractiveManager
         path: unknown[],
         title: string,
     ): Promise<void> {
-        // R cannot wait for a reply to its own request while answering this inspection,
-        // so the listener address is handed over instead of being requested.
-        const address = await this.jdvAddress(view);
-        const opened = await view.client.request<boolean>('inspect', {
+        const client = view.client;
+        // Existing protocol 1 agents still need an address on explicit opens.
+        const address = client.usesLeaseRevisions ? undefined : await this.jdvAddress(view);
+        const opened = await client.request<boolean>('inspect', {
             method: 'jdv_open_viewer',
             params: { handle_id: data.handleId, path, title, address },
         });
@@ -3436,9 +3443,6 @@ export class InteractiveManager
             if (answer !== 'Restart Session' || view.disposed) {
                 return;
             }
-            disposeJdvHost(
-                interactiveJdvHostKey(view.client.manifest.id, view.client.manifest.generation),
-            );
             const storage = path.join(this.root, view.client.manifest.id);
             let config = JSON.parse(
                 fs.readFileSync(path.join(storage, 'config.json'), 'utf8'),
@@ -3522,6 +3526,9 @@ export class InteractiveManager
             } else if (view.client.manifest.status !== 'exited') {
                 throw new Error('Reconnect to the R session before restarting it.');
             }
+            disposeJdvHost(
+                interactiveJdvHostKey(view.client.manifest.id, view.client.manifest.generation),
+            );
             await view.chain;
             await view.outputQueue.flush();
             for (const { task } of view.executions.values()) {

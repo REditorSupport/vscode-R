@@ -74,8 +74,6 @@ export type BackendEvent = (
 
 export interface DispatchOptions {
     signal?: AbortSignal;
-    /** Read the controller's address immediately before writing the evaluation. */
-    jdvAddress?: () => string | undefined;
 }
 
 export interface SessionBackend {
@@ -89,6 +87,7 @@ export interface SessionBackend {
      * then rejects with {@link DispatchNotSentError}; it has no effect after.
      */
     dispatch(submission: Submission, options?: DispatchOptions): Promise<void>;
+    setJdvRoute?(revision: number, address?: string): void;
     inspect(request: InspectionRequest): Promise<unknown>;
     replyInput(reply: InputReply): Promise<void>;
     replyClientRequest(id: string, reply: ClientReply): Promise<void>;

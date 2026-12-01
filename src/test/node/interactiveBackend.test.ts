@@ -5,8 +5,13 @@ import * as path from 'path';
 import { randomUUID } from 'crypto';
 import { createServer } from 'http';
 import * as net from 'net';
+import * as sinon from 'sinon';
 import { spawn } from 'child_process';
 import { localEndpoint } from '../../interactive/transport';
+import { JsonLines } from '../../interactive/framing';
+import { SESS_PROTOCOL_VERSION } from '../../sessProtocol';
+import { SessBridge } from '../../interactive/backends/sessBridge';
+import { disposeInteractiveJdvHostOnControlLoss } from '../../interactive/jdvAddress';
 import { SessionAgent } from '../../interactive/agent';
 import { AgentClient } from '../../interactive/client';
 import { readSessionManifest } from '../../interactive/launcher';
@@ -40,6 +45,16 @@ import { ARF_METHOD_NOT_FOUND, ArfRpcError } from '../../interactive/arf';
 import { INSPECTION_SELECTORS, inspectionFailure } from '../../interactive/backends/arfInspection';
 import { SessBackend } from '../../interactive/backends/sessBackend';
 
+async function until(predicate: () => boolean): Promise<void> {
+    const deadline = Date.now() + 3000;
+    while (!predicate()) {
+        if (Date.now() > deadline) {
+            throw new Error('Timed out waiting for backend event');
+        }
+        await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+}
+
 class FakeBackend implements SessionBackend {
     readonly ownership = 'managed' as const;
     readonly capabilities = { inspection: true, interrupt: true, restart: true, stdin: true };
@@ -72,11 +87,13 @@ class FakeBackend implements SessionBackend {
     }
     /** The cancellation signal of the latest dispatch. */
     signal?: AbortSignal;
-    jdvAddress?: () => string | undefined;
+    jdvAddress?: string;
+    setJdvRoute(_revision: number, address?: string): void {
+        this.jdvAddress = address;
+    }
     dispatch(submission: Submission, options?: DispatchOptions): Promise<void> {
         this.submissions.push(submission);
         this.signal = options?.signal;
-        this.jdvAddress = options?.jdvAddress;
         return this.dispatchResult();
     }
     inspect(request: InspectionRequest): Promise<unknown> {
@@ -188,15 +205,6 @@ suite('Interactive backend contract', function () {
         await agent?.close();
         fs.rmSync(root, { recursive: true, force: true });
     });
-    async function until(predicate: () => boolean): Promise<void> {
-        const deadline = Date.now() + 3000;
-        while (!predicate()) {
-            if (Date.now() > deadline) {
-                throw new Error('Timed out waiting for backend event');
-            }
-            await new Promise((resolve) => setTimeout(resolve, 5));
-        }
-    }
     async function submit(): Promise<string> {
         const id = randomUUID();
         await client.request('submit', { submission: { id, code: 'side_effect()' } });
@@ -925,7 +933,7 @@ suite('Interactive backend contract', function () {
             next.close();
         }
     });
-    test('dispatch reads the address of the live lease without persisting it', async () => {
+    test('pushes the live lease address without persisting it', async () => {
         const firstAddress = '/tmp/first-jdv.sock';
         const nextAddress = '/tmp/next-jdv.sock';
         let released = 0;
@@ -944,25 +952,25 @@ suite('Interactive backend contract', function () {
             assert.strictEqual(released, 1);
             const id = await submit();
             await until(() => backend.jdvAddress !== undefined);
-            assert.strictEqual(backend.jdvAddress?.(), firstAddress);
+            assert.strictEqual(backend.jdvAddress, firstAddress);
 
             // arf can still be opening its connection when ownership changes.
             assert.strictEqual(await next.claim(true), true);
             await until(() => !client.control);
-            assert.strictEqual(backend.jdvAddress?.(), nextAddress);
+            assert.strictEqual(backend.jdvAddress, nextAddress);
             const { manifest } = await next.snapshot();
             assert.ok(!JSON.stringify(manifest).includes(nextAddress));
             assert.ok(!JSON.stringify(await record(id)).includes(firstAddress));
             assert.ok(!JSON.stringify(await record(id)).includes(nextAddress));
 
             next.close();
-            await until(() => backend.jdvAddress?.() === undefined);
+            await until(() => backend.jdvAddress === undefined);
         } finally {
             next.close();
         }
     });
 
-    test('shares control by client ID and dispatches to the last registered listener', async () => {
+    test('shares control by client ID and publishes the last registered listener', async () => {
         const first = '/tmp/first-jdv.sock';
         const second = '/tmp/second-jdv.sock';
         const helper = new AgentClient(client.manifest, client.clientId);
@@ -977,23 +985,23 @@ suite('Interactive backend contract', function () {
             assert.strictEqual(await helper.claim(), true);
             await submit();
             await until(() => backend.jdvAddress !== undefined);
-            assert.strictEqual(backend.jdvAddress?.(), first);
+            assert.strictEqual(backend.jdvAddress, first);
             assert.strictEqual(client.control, true);
 
             assert.strictEqual(await helper.request('claim', { jdvAddress: second }), true);
-            assert.strictEqual(backend.jdvAddress?.(), second);
+            assert.strictEqual(backend.jdvAddress, second);
             assert.strictEqual(client.control, true);
             await helper.request('detach');
             assert.strictEqual(
                 (await client.request<{ control: boolean }>('heartbeat')).control,
                 false,
             );
-            assert.strictEqual(backend.jdvAddress?.(), undefined);
+            assert.strictEqual(backend.jdvAddress, undefined);
 
             await client.claim();
             assert.strictEqual(await helper.request('claim', { jdvAddress: second }), true);
             helper.close();
-            await until(() => backend.jdvAddress?.() === undefined);
+            await until(() => backend.jdvAddress === undefined);
             assert.strictEqual(
                 (await client.request<{ control: boolean }>('heartbeat')).control,
                 true,
@@ -1003,12 +1011,88 @@ suite('Interactive backend contract', function () {
             await other.connect({ claim: false });
             assert.strictEqual(await other.claim(true), true);
             await until(() => !client.control && !helper.control);
-            assert.strictEqual(backend.jdvAddress?.(), undefined);
+            assert.strictEqual(backend.jdvAddress, undefined);
         } finally {
             helper.close();
             other.close();
         }
     });
+
+    test('clears the jdv route when the lease expires without more client requests', async () => {
+        const clock = sinon.useFakeTimers({
+            toFake: ['Date', 'setTimeout', 'clearTimeout'],
+            shouldClearNativeTimers: true,
+        });
+        try {
+            const address = '/tmp/expires-jdv.sock';
+            assert.strictEqual(await client.request('claim', { jdvAddress: address }), true);
+            assert.strictEqual(backend.jdvAddress, address);
+            await clock.tickAsync(60001);
+            assert.strictEqual(backend.jdvAddress, undefined);
+        } finally {
+            clock.restore();
+        }
+        await until(() => !client.control);
+    });
+
+    for (const lossFirst of [true, false]) {
+        test(`keeps the listener for the newest lease when control loss is delivered ${lossFirst ? 'before' : 'after'} claim success`, async () => {
+            const otherAddress = '/tmp/other-jdv.sock';
+            const candidateAddress = '/tmp/candidate-jdv.sock';
+            let disposed = false;
+            const dispose = () => {
+                disposed = true;
+            };
+            const candidate = new AgentClient(client.manifest, undefined, () =>
+                Promise.resolve({ address: candidateAddress, dispose }),
+            );
+            const other = new AgentClient(client.manifest);
+            try {
+                await candidate.connect();
+                assert.strictEqual(await candidate.claim(true), true);
+                disposed = false;
+                let hadControl = candidate.control;
+                candidate.on('activity', () => {
+                    if (!candidate.claimingControl) {
+                        disposeInteractiveJdvHostOnControlLoss(
+                            hadControl,
+                            candidate.control,
+                            dispose,
+                        );
+                        hadControl = candidate.control;
+                    }
+                });
+                await other.connect({ claim: false });
+                await candidate.request('claim', { force: true, jdvAddress: '/tmp/old-jdv.sock' });
+                const { socket } = candidate as unknown as { socket: net.Socket };
+                socket.pause();
+                const takeOther = () =>
+                    other.request('claim', { force: true, jdvAddress: otherAddress });
+                if (lossFirst) {
+                    await takeOther();
+                }
+                const leaseAddress = () =>
+                    (agent as unknown as { lease?: { jdv?: { address: string } } }).lease?.jdv
+                        ?.address;
+                const claim = candidate.claim(true);
+                // The agent has processed the claim while A's replies are held.
+                await until(() => leaseAddress() === candidateAddress);
+                if (!lossFirst) {
+                    await takeOther();
+                }
+                socket.resume();
+                const claimed = await claim;
+                if (lossFirst) {
+                    assert.strictEqual(claimed, true);
+                }
+                await until(() => candidate.control === lossFirst && disposed === !lossFirst);
+                assert.strictEqual(leaseAddress(), lossFirst ? candidateAddress : otherAddress);
+            } finally {
+                candidate.close();
+                other.close();
+            }
+        });
+    }
 
     test('observer requests and stale generations cannot invoke the backend', async () => {
         const observer = new AgentClient(client.manifest);
@@ -2000,6 +2084,96 @@ suite('Interactive backend contract', function () {
             await session.close();
         }
     });
+    test('waits for the latest jdv route before writing to arf and resends on sess reconnect', async () => {
+        const session = await adopt({});
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'r-jdv-route-'));
+        let disconnected = false;
+        const bridge = new SessBridge(
+            directory,
+            'route-test',
+            (event) => {
+                disconnected ||= event.type === 'unavailable';
+            },
+            () => {},
+            () => {},
+        );
+        const sockets: net.Socket[] = [];
+        const attach = () => {
+            const socket = net.createConnection(bridge.endpoint);
+            sockets.push(socket);
+            const messages: Record<string, unknown>[] = [];
+            const parser = new JsonLines((message) => messages.push(message));
+            socket.on('data', (chunk: Buffer) => parser.push(chunk));
+            const send = (message: Record<string, unknown>) =>
+                socket.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
+            send({
+                id: 'attach',
+                method: 'attach',
+                params: {
+                    protocol_version: SESS_PROTOCOL_VERSION,
+                    interactive_token: 'route-test',
+                    session_id: 'r',
+                },
+            });
+            return {
+                socket,
+                messages,
+                ack: (request: Record<string, unknown>) => send({ id: request.id, result: true }),
+            };
+        };
+        const evaluations = () =>
+            session.methods.filter((method) => method.endsWith('evaluate')).length;
+        try {
+            await bridge.start();
+            bridge.setJdvRoute(1, '/tmp/first.sock');
+            const r = attach();
+            await until(() => r.messages.length === 2);
+            assert.deepStrictEqual(r.messages[1]?.params, {
+                revision: 1,
+                address: '/tmp/first.sock',
+            });
+            const before = evaluations();
+            let checkedRoute = 0;
+            const submitted = session.adapter.dispatch(
+                { id: randomUUID(), code: 'queued()' },
+                undefined,
+                () => {
+                    checkedRoute++;
+                    return bridge.pendingJdvRoute();
+                },
+            );
+            await until(() => checkedRoute === 1);
+            bridge.setJdvRoute(2, '/tmp/second.sock');
+            await until(() => r.messages.length === 3);
+            r.ack(r.messages[1]);
+            await until(() => checkedRoute === 2);
+            assert.strictEqual(evaluations(), before);
+            r.ack(r.messages[2]);
+            await submitted;
+            assert.strictEqual(evaluations(), before + 1);
+
+            bridge.setJdvRoute(3);
+            await until(() => r.messages.length === 4);
+            assert.deepStrictEqual(r.messages[3]?.params, { revision: 3 });
+            r.ack(r.messages[3]);
+            await bridge.pendingJdvRoute();
+            r.socket.destroy();
+            await until(() => disconnected);
+            const reconnected = attach();
+            await until(() => reconnected.messages.length === 2);
+            assert.deepStrictEqual(reconnected.messages[1]?.params, { revision: 3 });
+            reconnected.ack(reconnected.messages[1]);
+            await bridge.pendingJdvRoute();
+        } finally {
+            for (const socket of sockets) {
+                socket.destroy();
+            }
+            bridge.dispose();
+            fs.rmSync(directory, { recursive: true, force: true });
+            await session.close();
+        }
+    });
+
     test('an adopted execution is interrupted on the connection that started it', async () => {
         const session = await adopt({}, undefined, (method) =>
             method === 'evaluate' ? { result: { status: 'ok', execution_id: 7 } } : undefined,

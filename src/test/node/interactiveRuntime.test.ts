@@ -5,6 +5,8 @@ import * as path from 'path';
 import { execFile, spawn } from 'child_process';
 import { promisify, stripVTControlCharacters } from 'util';
 import { randomUUID } from 'crypto';
+import { DatabaseSync } from 'node:sqlite';
+import { disposeInteractiveJdvHostOnControlLoss } from '../../interactive/jdvAddress';
 import { arfRequest, discoverArf, probeArfSession } from '../../interactive/arf';
 import { SessionAgent } from '../../interactive/agentMain';
 import { AgentClient } from '../../interactive/client';
@@ -45,6 +47,7 @@ suite('Interactive real R runtime', function () {
     let client: AgentClient;
     let manifest: SessionManifest;
     let events: SessionEvent[];
+    let historyDirectory: string;
 
     suiteSetup(async () => {
         temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'r-interactive-runtime-'));
@@ -100,7 +103,18 @@ suite('Interactive real R runtime', function () {
             maxJournalBytes: 16 * 1024 * 1024,
         };
         agent = new SessionAgent(config);
-        manifest = await agent.start();
+        historyDirectory = path.join(temporary, 'arf-history', id);
+        const previousHistoryDirectory = process.env.ARF_HISTORY_DIR;
+        process.env.ARF_HISTORY_DIR = historyDirectory;
+        try {
+            manifest = await agent.start();
+        } finally {
+            if (previousHistoryDirectory === undefined) {
+                delete process.env.ARF_HISTORY_DIR;
+            } else {
+                process.env.ARF_HISTORY_DIR = previousHistoryDirectory;
+            }
+        }
         client = new AgentClient(manifest);
         await client.connect();
         client.on('event', (event: SessionEvent) => events.push(event));
@@ -866,7 +880,6 @@ sess::display("display-${cell}", "text/plain"); cat("stderr-${cell}\\n", file=st
                     view: params.view,
                     generation: params.generation,
                     nrow: 3,
-                    address: host.address,
                 });
             }
             const page = await peer.requestWithBody('stream/next', {
@@ -1127,6 +1140,7 @@ huge`);
             disconnected: () => undefined,
         });
         try {
+            assert.strictEqual(await client.request('claim', { jdvAddress: host.address }), true);
             const id = await submit('opened <- list(a=1, df=data.frame(z=1:3)); opened');
             assert.strictEqual((await finished(id)).state, 'success');
             const output = events.find(
@@ -1139,7 +1153,6 @@ huge`);
                     handle_id: output.data.handleId,
                     path: [{ type: 'index', index: 2 }],
                     title: 'Cell: List$df',
-                    address: host.address,
                 },
             });
             assert.strictEqual(viewer as unknown, true);
@@ -1181,6 +1194,14 @@ huge`);
             Promise.resolve({ address: second.address, dispose: () => undefined }),
         );
         const gate = path.join(root, `jdv-handoff-${randomUUID()}`);
+        let hadControl = client.control;
+        const disposeOnControlLoss = () => {
+            disposeInteractiveJdvHostOnControlLoss(hadControl, client.control, () =>
+                first.dispose(),
+            );
+            hadControl = client.control;
+        };
+        client.on('activity', disposeOnControlLoss);
         try {
             assert.strictEqual(await client.request('claim', { jdvAddress: first.address }), true);
             await observer.connect();
@@ -1197,7 +1218,15 @@ huge`);
             assert.ok(output);
 
             const blocking = await submit(
-                `while (!file.exists(${rString(gate)})) Sys.sleep(0.02); utils::View(controlled$df, "in flight")`,
+                `local({
+                    previous <- sess:::.sess_env$attach_jdv
+                    while (!file.exists(${rString(gate)})) Sys.sleep(0.02)
+                    deadline <- Sys.time() + 2
+                    while (identical(previous, sess:::.sess_env$attach_jdv) && Sys.time() < deadline) {
+                        later::run_now(0.02)
+                    }
+                    utils::View(controlled$df, "in flight")
+                })`,
             );
             await until(() =>
                 events.some((event) => event.executionId === blocking && event.type === 'started'),
@@ -1212,7 +1241,7 @@ huge`);
             await until(() => !client.control);
             fs.writeFileSync(gate, '');
             assert.strictEqual((await finished(blocking)).state, 'success');
-            assert.strictEqual(await openedAt('in flight'), 'first');
+            assert.strictEqual(await openedAt('in flight'), 'second');
             assert.strictEqual((await finished(viewed)).state, 'success');
             assert.strictEqual(await openedAt('queued before handoff'), 'second');
 
@@ -1222,11 +1251,18 @@ huge`);
                     handle_id: output.data.handleId,
                     path: [{ type: 'index', index: 1 }],
                     title: 'explicit viewer after handoff',
-                    address: second.address,
                 },
             });
             assert.strictEqual(reopened, true);
             assert.strictEqual(await openedAt('explicit viewer after handoff'), 'second');
+            assert.strictEqual(
+                await observer.request('inspect', {
+                    method: 'workspace_view',
+                    params: { name: 'controlled', path: [{ kind: 'index', value: 1, name: 'df' }] },
+                }),
+                true,
+            );
+            assert.strictEqual(await openedAt('controlled$df'), 'second');
             assert.ok(
                 !events.some(
                     (event) =>
@@ -1235,9 +1271,48 @@ huge`);
             );
         } finally {
             fs.writeFileSync(gate, '');
+            client.off('activity', disposeOnControlLoss);
             observer.close();
             first.dispose();
             second.dispose();
+        }
+    });
+
+    test('keeps the jdv listener address out of the managed arf history database', async () => {
+        const host = await JdvHost.create({
+            viewOpen: () => undefined,
+            viewClosed: () => undefined,
+            viewUpdateFailed: () => undefined,
+            viewTracking: () => undefined,
+            disconnected: () => undefined,
+        });
+        try {
+            assert.strictEqual(await client.request('claim', { jdvAddress: host.address }), true);
+            const code = 'cat("history route regression")';
+            assert.strictEqual((await finished(await submit(code))).state, 'success');
+            await client.request('stop');
+            const history = new DatabaseSync(path.join(historyDirectory, 'r.db'), {
+                readOnly: true,
+            });
+            try {
+                const commands = history.prepare('SELECT command_line FROM history').all();
+                assert.ok(
+                    commands.some(
+                        ({ command_line }) =>
+                            String(command_line).includes('sess:::interactive_execute') &&
+                            String(command_line).includes('history route regression'),
+                    ),
+                    'arf should have written the dispatched wrapper to history',
+                );
+                for (const { command_line } of commands) {
+                    assert.ok(!String(command_line).includes(host.address));
+                    assert.ok(!String(command_line).includes('vscr-jdv-'));
+                }
+            } finally {
+                history.close();
+            }
+        } finally {
+            host.dispose();
         }
     });
 
@@ -1257,6 +1332,7 @@ huge`);
             disconnected: () => undefined,
         });
         try {
+            assert.strictEqual(await client.request('claim', { jdvAddress: host.address }), true);
             const id = await submit(
                 '`[[.review_list` <- function(x, i, ...) stop("review_list [[ called"); review <- structure(list(table=data.frame(z=1:3)), class="review_list"); outer <- list(review=review); outer',
             );
@@ -1276,7 +1352,6 @@ huge`);
                         { type: 'index', index: 1 },
                     ],
                     title: 'Cell: List$review$table',
-                    address: host.address,
                 },
             });
             assert.strictEqual(nested as unknown, true);
@@ -1294,7 +1369,6 @@ huge`);
                     handle_id: output.data.handleId,
                     path: [],
                     title: 'Interactive root',
-                    address: host.address,
                 },
             });
             assert.strictEqual(root as unknown, true);
@@ -3301,6 +3375,11 @@ ggplot(diamonds, aes(x = carat, y = price, color = cut)) +
                 );
                 await completed('utils::View(data.frame(a = 1:3), "adopted jdv")');
                 await waitFor(() => opened.includes('adopted jdv'));
+                await arfRequest(endpoint, 'evaluate', {
+                    code: 'utils::View(data.frame(a = 1:3), "adopted outside a cell")',
+                    visible: true,
+                });
+                await waitFor(() => opened.includes('adopted outside a cell'));
                 assert.ok(
                     !observed.some(
                         (event) =>

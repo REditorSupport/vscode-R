@@ -62,6 +62,8 @@ export class SessionAgent {
         until: number;
         jdv?: { socket: net.Socket; address: string };
     };
+    private leaseRevision = 0;
+    private leaseTimer?: NodeJS.Timeout;
     private manifest: SessionManifest;
     private backend: SessionBackend;
     private unsubscribe: () => void;
@@ -393,6 +395,7 @@ export class SessionAgent {
             this.clients.delete(client);
             if (this.lease?.jdv?.socket === socket) {
                 this.lease.jdv = undefined;
+                this.publishLease();
             }
             if (this.manifest.status === 'exited' && !this.clients.size && !this.stopped) {
                 this.closeAfterExit(true);
@@ -401,13 +404,37 @@ export class SessionAgent {
         });
     }
 
+    private publishLease(lostClient?: string): void {
+        const revision = ++this.leaseRevision;
+        const jdv = this.lease?.jdv;
+        this.backend.setJdvRoute?.(revision, jdv?.address);
+        if (lostClient !== undefined) {
+            for (const client of this.clients) {
+                if (client.authenticated && client.id === lostClient && !client.socket.destroyed) {
+                    this.send(client.socket, { control: false, leaseRevision: revision });
+                }
+            }
+        }
+    }
+
+    private renewLease(): void {
+        const lease = this.lease!;
+        lease.until = Date.now() + 60000;
+        clearTimeout(this.leaseTimer);
+        this.leaseTimer = setTimeout(() => {
+            this.lease = undefined;
+            this.publishLease(lease.client);
+        }, 60000);
+        this.leaseTimer.unref();
+    }
+
     private requireControl(client: Client): void {
         if (!this.lease || this.lease.client !== client.id || this.lease.until < Date.now()) {
             throw new Error(
                 'This window is observing the session. Take control before changing it.',
             );
         }
-        this.lease.until = Date.now() + 60000;
+        this.renewLease();
     }
 
     private async handleClient(client: Client, request: Record<string, unknown>): Promise<void> {
@@ -460,7 +487,7 @@ export class SessionAgent {
                     const sameWindow = previous?.client === client.id;
                     this.lease = {
                         client: client.id,
-                        until: Date.now() + 60000,
+                        until: 0,
                         // Helper connections can renew control without replacing the listener.
                         jdv:
                             address !== undefined
@@ -469,30 +496,26 @@ export class SessionAgent {
                                   ? previous.jdv
                                   : undefined,
                     };
-                    if (previous && !sameWindow) {
-                        for (const other of this.clients) {
-                            if (
-                                other.authenticated &&
-                                other.id === previous.client &&
-                                !other.socket.destroyed
-                            ) {
-                                this.send(other.socket, { control: false });
-                            }
-                        }
+                    this.renewLease();
+                    if (!sameWindow || this.lease.jdv !== previous?.jdv) {
+                        this.publishLease(sameWindow ? undefined : previous?.client);
                     }
-                    result = true;
                 } else {
                     result = false;
+                }
+                if (params.leaseRevision === true) {
+                    result = { accepted: result, leaseRevision: this.leaseRevision };
                 }
                 break;
             }
             case 'heartbeat':
-                if (this.lease?.client === client.id) {
-                    this.lease.until = Date.now() + 60000;
+                if (this.lease?.client === client.id && this.lease.until >= Date.now()) {
+                    this.renewLease();
                 }
                 result = {
                     status: this.manifest.status,
-                    control: this.lease?.client === client.id,
+                    control: this.lease?.client === client.id && this.lease.until >= Date.now(),
+                    leaseRevision: this.leaseRevision,
                     queued: this.queue.length,
                 };
                 break;
@@ -690,9 +713,13 @@ export class SessionAgent {
                     }
                     throw new Error('R is busy; cached data remains available. Retry when idle.');
                 }
+                const inspectionParams = object(params.params ?? {});
+                if (method === 'jdv_open_viewer') {
+                    delete inspectionParams.address;
+                }
                 result = await this.backend.inspect({
                     method,
-                    params: object(params.params ?? {}),
+                    params: inspectionParams,
                     timeout: 5000,
                 });
                 break;
@@ -753,6 +780,8 @@ export class SessionAgent {
                 client.subscribed = false;
                 if (this.lease?.client === client.id) {
                     this.lease = undefined;
+                    clearTimeout(this.leaseTimer);
+                    this.publishLease(client.id);
                 }
                 break;
             case 'stop':
@@ -1128,12 +1157,6 @@ export class SessionAgent {
         this.dispatchAbort = abort;
         const attempt = this.backend.dispatch(record, {
             signal: abort.signal,
-            jdvAddress: () => {
-                const lease = this.lease;
-                return lease?.jdv && lease.until >= Date.now() && !lease.jdv.socket.destroyed
-                    ? lease.jdv.address
-                    : undefined;
-            },
         });
         let settled!: () => void;
         this.dispatchAttempt = new Promise((resolve) => {
@@ -1311,6 +1334,7 @@ export class SessionAgent {
         this.workspaceRefresh.dispose();
         this.unsubscribe();
         clearTimeout(this.externalTimer);
+        clearTimeout(this.leaseTimer);
         clearTimeout(this.redispatchTimer);
         clearTimeout(this.handleCloseTimer);
         this.assets.close();

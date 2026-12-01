@@ -703,7 +703,7 @@ export class Arf {
     async dispatch(
         submission: Submission,
         signal?: AbortSignal,
-        jdvAddress?: () => string | undefined,
+        pendingJdvRoute?: (signal?: AbortSignal) => Promise<void> | undefined,
     ): Promise<void> {
         if (this.failure) {
             throw this.failure;
@@ -723,6 +723,15 @@ export class Arf {
                 `arf could not be reached: ${error instanceof Error ? error.message : String(error)}`,
             );
         }
+        try {
+            let pending = pendingJdvRoute?.(signal);
+            while (pending) {
+                await pending;
+                pending = pendingJdvRoute?.(signal);
+            }
+        } catch (error) {
+            throw new DispatchNotSentError(`jdv route could not be applied: ${String(error)}`);
+        }
         if (this.process.adopted && connection.closed) {
             // The request would be rejected before it is written.
             throw new DispatchNotSentError(
@@ -733,8 +742,7 @@ export class Arf {
         if (signal?.aborted) {
             throw new DispatchNotSentError('The code was cancelled before it was sent');
         }
-        const address = jdvAddress?.();
-        const code = `sess:::interactive_execute(${rString(submission.id)}, ${rString(submission.code)}, jsonlite::fromJSON(${rString(JSON.stringify(submission.source ?? null))}, simplifyVector=FALSE), ${address ? rString(address) : 'NULL'})`;
+        const code = `sess:::interactive_execute(${rString(submission.id)}, ${rString(submission.code)}, jsonlite::fromJSON(${rString(JSON.stringify(submission.source ?? null))}, simplifyVector=FALSE))`;
         this.started = false;
         this.execution = {
             submission: submission.id,

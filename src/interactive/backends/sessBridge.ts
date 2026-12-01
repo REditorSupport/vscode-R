@@ -28,6 +28,9 @@ export class SessBridge {
         { socket: net.Socket; id: unknown; timer: NodeJS.Timeout }
     >();
     private counter = 0;
+    private jdvRoute?: { revision: number; address?: string };
+    private appliedJdvRevision?: number;
+    private applyingJdvRoute?: Promise<void>;
     private closed = false;
     constructor(
         private directory: string,
@@ -131,10 +134,12 @@ export class SessBridge {
                     return;
                 }
                 socket.write(acknowledgeSessAttach(id));
+                this.sess = socket;
+                this.appliedJdvRevision = undefined;
+                this.pushJdvRoute();
                 if (sessionId) {
                     return;
                 }
-                this.sess = socket;
                 sessionId = requestedSession;
                 this.emit({
                     type: 'metadata',
@@ -197,6 +202,8 @@ export class SessBridge {
                 return;
             }
             this.sess = undefined;
+            this.appliedJdvRevision = undefined;
+            this.applyingJdvRoute = undefined;
             this.rejectPending();
             for (const [id, request] of this.requests) {
                 clearTimeout(request.timer);
@@ -210,6 +217,58 @@ export class SessBridge {
             }
         });
     }
+    setJdvRoute(revision: number, address?: string): void {
+        this.jdvRoute = { revision, address };
+        this.pushJdvRoute();
+    }
+
+    private pushJdvRoute(): void {
+        const route = this.jdvRoute;
+        if (!this.sess || !route) {
+            return;
+        }
+        const applying = this.request('jdv_route', route).then((applied) => {
+            if (applied !== true) {
+                throw new Error('R did not acknowledge the jdv route');
+            }
+            if (this.applyingJdvRoute === applying) {
+                this.appliedJdvRevision = route.revision;
+            }
+        });
+        this.applyingJdvRoute = applying;
+        void applying.catch(() => {
+            if (this.applyingJdvRoute === applying) {
+                this.applyingJdvRoute = undefined;
+            }
+        });
+    }
+
+    pendingJdvRoute(signal?: AbortSignal): Promise<void> | undefined {
+        if (!this.jdvRoute || this.appliedJdvRevision === this.jdvRoute.revision) {
+            return;
+        }
+        if (signal?.aborted) {
+            return Promise.reject(new Error('Dispatch cancelled'));
+        }
+        if (!this.applyingJdvRoute) {
+            this.pushJdvRoute();
+        }
+        const applying = this.applyingJdvRoute;
+        if (!applying) {
+            return Promise.reject(new Error('R session is disconnected'));
+        }
+        if (!signal) {
+            return applying;
+        }
+        return new Promise<void>((resolve, reject) => {
+            const abort = () => reject(new Error('Dispatch cancelled'));
+            signal.addEventListener('abort', abort, { once: true });
+            void applying.then(resolve, reject).finally(() => {
+                signal.removeEventListener('abort', abort);
+            });
+        });
+    }
+
     request(method: string, params: Record<string, unknown>, timeout = 10000): Promise<unknown> {
         const socket = this.sess;
         if (this.closed || !socket || socket.destroyed) {

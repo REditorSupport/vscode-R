@@ -19,8 +19,17 @@ export class AgentClient extends EventEmitter {
     private incomingPageBytes = 0;
     private closing = false;
     private ready = false;
-    private controlRevision = 0;
+    private legacyControlRevision = 0;
+    private leaseRevision = -1;
+    private claimAttempt?: Promise<boolean>;
+    get claimingControl(): boolean {
+        return this.claimAttempt !== undefined;
+    }
     control = false;
+    get usesLeaseRevisions(): boolean {
+        return this.leaseRevision >= 0;
+    }
+
     get connected(): boolean {
         return this.ready && this.socket !== undefined && !this.socket.destroyed;
     }
@@ -39,6 +48,8 @@ export class AgentClient extends EventEmitter {
     async connect(options: { claim?: boolean; timeout?: number } = {}): Promise<void> {
         this.close();
         this.eventDelivery = Promise.resolve();
+        this.legacyControlRevision = 0;
+        this.leaseRevision = -1;
         this.closing = false;
         const socket = net.createConnection(this.manifest.endpoint);
         this.socket = socket;
@@ -78,8 +89,10 @@ export class AgentClient extends EventEmitter {
                 return;
             }
             if (message.control === false && this.socket === socket) {
-                this.controlRevision++;
-                this.control = false;
+                if (typeof message.leaseRevision !== 'number') {
+                    this.legacyControlRevision++;
+                }
+                this.applyControl(false, message.leaseRevision);
                 this.emit('activity');
                 return;
             }
@@ -195,14 +208,21 @@ export class AgentClient extends EventEmitter {
         this.assertConnection(socket);
         this.ready = true;
         this.heartbeat = setInterval(() => {
-            const revision = this.controlRevision;
-            void this.request<{ control: boolean; status: SessionManifest['status'] }>('heartbeat')
+            const legacyRevision = this.legacyControlRevision;
+            void this.request<{
+                control: boolean;
+                status: SessionManifest['status'];
+                leaseRevision?: number;
+            }>('heartbeat')
                 .then((value) => {
                     if (this.socket !== socket || socket.destroyed) {
                         return;
                     }
-                    if (revision === this.controlRevision) {
-                        this.control = value.control;
+                    if (
+                        value.leaseRevision !== undefined ||
+                        legacyRevision === this.legacyControlRevision
+                    ) {
+                        this.applyControl(value.control, value.leaseRevision);
                     }
                     this.manifest.status = value.status;
                     this.emit('activity');
@@ -213,25 +233,57 @@ export class AgentClient extends EventEmitter {
         this.emit('activity');
     }
 
+    private applyControl(control: boolean, revision: unknown): boolean {
+        if (typeof revision === 'number') {
+            if (revision < this.leaseRevision) {
+                return false;
+            }
+            this.leaseRevision = revision;
+        }
+        this.control = control;
+        return true;
+    }
+
     async claim(force = false, timeout?: number): Promise<boolean> {
         const socket = this.socket;
         if (!socket || socket.destroyed) {
             throw new Error('Session agent is disconnected');
         }
+        while (this.claimAttempt) {
+            await this.claimAttempt.catch(() => undefined);
+            this.assertConnection(socket);
+        }
+        const attempt = this.claimOnSocket(socket, force, timeout);
+        this.claimAttempt = attempt;
+        try {
+            return await attempt;
+        } finally {
+            this.claimAttempt = undefined;
+            this.emit('activity');
+        }
+    }
+
+    private async claimOnSocket(
+        socket: net.Socket,
+        force: boolean,
+        timeout?: number,
+    ): Promise<boolean> {
         const listener = await this.jdvListener?.(this.manifest).catch(() => undefined);
         let claimed = false;
         try {
             this.assertConnection(socket);
-            const revision = this.controlRevision;
-            const accepted = await this.request<boolean>(
-                'claim',
-                { force, jdvAddress: listener?.address },
-                timeout,
-            );
+            const legacyRevision = this.legacyControlRevision;
+            const result = await this.request<
+                boolean | { accepted: boolean; leaseRevision: number }
+            >('claim', { force, jdvAddress: listener?.address, leaseRevision: true }, timeout);
             this.assertConnection(socket);
-            claimed = accepted && revision === this.controlRevision;
-            this.control = claimed;
-            this.emit('activity');
+            if (typeof result === 'boolean') {
+                claimed = result && legacyRevision === this.legacyControlRevision;
+                this.control = claimed;
+            } else {
+                claimed =
+                    this.applyControl(result.accepted, result.leaseRevision) && result.accepted;
+            }
             return claimed;
         } finally {
             if (!claimed) {

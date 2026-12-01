@@ -200,6 +200,9 @@ export class SessBackend implements SessionBackend {
             `${rString(this.options.library)}, ${rString(bootstrap)}, ${support}, managed=${this.ownership === 'managed' ? 'TRUE' : 'FALSE'})`;
         await this.frontend.bootstrap(code);
     }
+    setJdvRoute(revision: number, address?: string): void {
+        this.bridge.setJdvRoute(revision, address);
+    }
     async dispatch(submission: Submission, options?: DispatchOptions): Promise<void> {
         await this.startup;
         if (this.closed) {
@@ -210,7 +213,9 @@ export class SessBackend implements SessionBackend {
         this.stderrFlushed = false;
         this.outputDrained = false;
         try {
-            await this.frontend.dispatch(submission, options?.signal, options?.jdvAddress);
+            await this.frontend.dispatch(submission, options?.signal, (signal) =>
+                this.bridge.pendingJdvRoute(signal),
+            );
         } catch (error) {
             if (error instanceof DispatchNotSentError) {
                 this.current = undefined;
@@ -222,7 +227,15 @@ export class SessBackend implements SessionBackend {
             this.finish(this.completion);
         }
     }
-    inspect(request: InspectionRequest): Promise<unknown> {
+    async inspect(request: InspectionRequest): Promise<unknown> {
+        if (request.method === 'workspace_view') {
+            // Workspace opens can run over arf, independently of the sess socket.
+            let pending = this.bridge.pendingJdvRoute();
+            while (pending) {
+                await pending;
+                pending = this.bridge.pendingJdvRoute();
+            }
+        }
         // An adopted session that does not publish the handlers keeps the socket,
         // as do the methods that are never published.
         return this.frontend.callsInspection() && !socketInspectionMethod(request.method)

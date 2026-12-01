@@ -1502,9 +1502,7 @@ handle_dataview_dispose <- function(params) {
 # viewer should be used instead: jdv is missing, too old or opted out, VS Code
 # offers no transport, or jdv is already connected elsewhere or owned by an
 # embedding host.
-# Every failure, whether a jdv_error (jdv_error_in_use, jdv_error_connect_failed)
-# or the transport request itself failing, means the same fallback, so errors
-# are not told apart.
+# A connection failure falls back to the sess data viewer.
 .jdv_connect <- function(address = NULL) {
   if (identical(getOption("sess.dataviewer", "auto"), "sess") || !.jdv_supported()) {
     return(FALSE)
@@ -1515,7 +1513,9 @@ handle_dataview_dispose <- function(params) {
       owned <- identical(connection$state, "connected") &&
         is.character(.sess_env$jdv_address) &&
         identical(connection$address, .sess_env$jdv_address)
-      if (!owned && !identical(connection$state, "disconnected")) {
+      # jdv_connect() can finish cleaning up a closing transport after its peer
+      # disconnected. It still refuses a transport that is in use.
+      if (!owned && !connection$state %in% c("disconnected", "closing")) {
         return(FALSE)
       }
       address <- address %||% .sess_env$attach_jdv[["address"]]

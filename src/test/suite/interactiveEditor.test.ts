@@ -1883,6 +1883,29 @@ suite('Interactive VS Code integration', function () {
             listener.dispose();
         }
     });
+    test('answers jdv/address from an existing protocol 1 Interactive session', async () => {
+        const manifest = manifests[0];
+        await vscode.commands.executeCommand('r.interactive.open', manifest);
+        const manager = interactiveManager() as unknown as {
+            views: Map<string, { client: AgentClient }>;
+            clientRequest(
+                view: { client: AgentClient },
+                data: Record<string, unknown>,
+            ): Promise<void>;
+        };
+        const view = manager.views.get(`${manifest.id}:${manifest.generation}`);
+        assert.ok(view?.client.control);
+        const request = sinon.stub(view.client, 'request');
+        const reply = request.withArgs('clientReply').resolves();
+        try {
+            await manager.clientRequest(view, { id: 1, method: 'jdv/address' });
+            sinon.assert.calledOnce(reply);
+            const [, response] = reply.firstCall.args;
+            assert.ok((response?.result as { address?: string } | undefined)?.address);
+        } finally {
+            request.restore();
+        }
+    });
     test('observer execution consistently reports errors from native input, cells and source commands', async () => {
         await vscode.commands.executeCommand('r.interactive.open', manifests[0]);
         const manager = interactiveManager() as InteractiveManager;
@@ -5194,8 +5217,20 @@ par(mfrow=c(1,1))`,
                     path.join(root, 'missing-restart-node'),
                     vscode.ConfigurationTarget.Global,
                 );
+            const manager = interactiveManager() as unknown as {
+                views: Map<string, { client: AgentClient }>;
+                jdvAddress(view: { client: AgentClient }): Promise<string>;
+            };
+            const view = manager.views.get(`${original.id}:${original.generation}`);
+            assert.ok(view);
+            const listenerBeforePreflight = await manager.jdvAddress(view);
             await restartPhase('missing Node override', () =>
                 vscode.commands.executeCommand('r.interactive.restart', notebook.uri),
+            );
+            assert.strictEqual(
+                await manager.jdvAddress(view),
+                listenerBeforePreflight,
+                'Restart preflight must preserve the registered jdv listener',
             );
             sinon.assert.calledOnce(interactiveErrors);
             assert.match(interactiveErrors.firstCall.args[0], /r\.interactive\.nodePath/);
