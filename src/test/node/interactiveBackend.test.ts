@@ -1112,6 +1112,38 @@ suite('Interactive backend contract', function () {
         });
     }
 
+    test('a claim whose reply times out reconnects with a live jdv listener', async () => {
+        const addresses: string[] = [];
+        const disposed: string[] = [];
+        const candidate = new AgentClient(client.manifest, undefined, () => {
+            const address = `/tmp/candidate-${addresses.length}-jdv.sock`;
+            addresses.push(address);
+            return Promise.resolve({
+                address,
+                dispose: () => {
+                    disposed.push(address);
+                },
+            });
+        });
+        try {
+            await candidate.connect({ claim: false });
+            const { socket } = candidate as unknown as { socket: net.Socket };
+            socket.pause();
+            const disconnected = new Promise((resolve) => candidate.once('disconnect', resolve));
+            // The agent registers the listener, but its reply is not read in time.
+            await assert.rejects(candidate.claim(true, 300), /timed out/);
+            await disconnected;
+            assert.deepStrictEqual(disposed, [addresses[0]]);
+            await until(() => backend.jdvAddress === undefined);
+
+            await candidate.connect();
+            assert.strictEqual(candidate.control, true);
+            assert.strictEqual(backend.jdvAddress, addresses[1]);
+        } finally {
+            candidate.close();
+        }
+    });
+
     test('observer requests and stale generations cannot invoke the backend', async () => {
         const observer = new AgentClient(client.manifest);
         await observer.connect();

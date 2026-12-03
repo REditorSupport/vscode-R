@@ -5,6 +5,9 @@ import { JsonLines } from './framing';
 import { AGENT_PROTOCOL, AgentSnapshot, SessionEvent, SessionManifest } from './protocol';
 import { MessagePage, pageReference } from './messagePages';
 
+/** A request whose reply did not arrive in time; the agent may still have handled it. */
+export class AgentRequestTimeout extends Error {}
+
 export class AgentClient extends EventEmitter {
     private socket?: net.Socket;
     private counter = 0;
@@ -275,7 +278,19 @@ export class AgentClient extends EventEmitter {
             const legacyRevision = this.legacyControlRevision;
             const result = await this.request<
                 boolean | { accepted: boolean; leaseRevision: number }
-            >('claim', { force, jdvAddress: listener?.address, leaseRevision: true }, timeout);
+            >(
+                'claim',
+                { force, jdvAddress: listener?.address, leaseRevision: true },
+                timeout,
+            ).catch((error: unknown) => {
+                if (error instanceof AgentRequestTimeout) {
+                    // The agent may have registered the listener disposed
+                    // below. Closing the connection makes it drop that
+                    // listener; reconnecting claims again without force.
+                    socket.destroy();
+                }
+                throw error;
+            });
             this.assertConnection(socket);
             if (typeof result === 'boolean') {
                 claimed = result && legacyRevision === this.legacyControlRevision;
@@ -377,7 +392,7 @@ export class AgentClient extends EventEmitter {
             const timer = setTimeout(() => {
                 this.pending.delete(id);
                 reject(
-                    new Error(
+                    new AgentRequestTimeout(
                         `Session request '${method}' timed out; submitted code may still be running`,
                     ),
                 );
