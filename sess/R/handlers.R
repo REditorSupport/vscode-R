@@ -1660,13 +1660,17 @@ handle_dataview_dispose <- function(params) {
 # sess only adds the gates: the VS Code setting `r.session.viewers.trackVariables`
 # (passed to connect() as `track_variables`, default on), which
 # `options(sess.dataviewer.track = TRUE/FALSE)` overrides in both directions.
-.jdv_track_binding <- function(expression, env) {
+# View() calls this before it evaluates its argument, so a jdv that is installed
+# but not loaded yet is loaded here, without installing one. That happens before
+# View() knows whether the value can use jdv at all (an Arrow source without
+# nanoarrow cannot), as tracking must look at the binding before it is forced.
+.jdv_track_binding <- function(expression, env, prepare = .jdv_tool_preparer()) {
   track <- getOption("sess.dataviewer.track", .sess_env$track_variables %||% TRUE)
   if (
     !is.symbol(expression) ||
       !nzchar(as.character(expression)) ||
       !isTRUE(track) ||
-      !isNamespaceLoaded("jdv")
+      !.jdv_supported(prepare = prepare)
   ) {
     return(NULL)
   }

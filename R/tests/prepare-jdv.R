@@ -220,6 +220,7 @@ local({
       old_loaded = old_library,
       arrow = old_library,
       compatible = valid_library,
+      first_view = valid_library,
       consent
     )
     .libPaths(c(user, .Library), include.site = FALSE)
@@ -235,7 +236,7 @@ local({
     state$con <- pipe[[2L]]
     state$tempdir <- root
     state$latest_plot_path <- file.path(root, "plot.png")
-    state$attach_jdv <- list(address = "fixture-address")
+    state$attach_jdv <- if (mode != "no_route") list(address = "fixture-address")
     state$jdv_offer_declined <- NULL
     sess:::.configure_jdv_tools(list(
       tool_root = tool_root,
@@ -272,6 +273,27 @@ local({
       decision <- if (mode %in% c("declined", "detached")) "decline" else "approve"
       child <- responder(consent, decision, log)
     }
+    if (mode == "no_route") {
+      # Without a listener to open at, jdv is neither loaded nor offered.
+      child <- responder(consent, "approve", log)
+      View(root_value, title = "no route")
+      stopifnot(!isNamespaceLoaded("jdv"), getOption("test.jdv.plans") == 0L)
+      stopifnot(!file.exists(log), !length(list.files(consent)))
+      payload <- processx::conn_read_chars(pipe[[1L]])
+      stopifnot(grepl('"method":"dataview"', payload, fixed = TRUE))
+      return(invisible())
+    }
+    if (mode == "first_view") {
+      # The first direct View() loads an installed jdv before forcing its
+      # argument, so it follows the variable without installing anything.
+      stopifnot(!isNamespaceLoaded("jdv"))
+      View(root_value, title = "first")
+      opened <- getOption("test.jdv.open")
+      stopifnot(identical(opened$title, "first"), getOption("test.jdv.plans") == 0L)
+      stopifnot(identical(opened$binding$name, "root_value"))
+      stopifnot(identical(opened$binding$env, environment()))
+      return(invisible())
+    }
     if (mode == "detached") {
       stale <- file.path(consent, ".jdv-consent-live-dead")
       stopifnot(file.create(stale), Sys.setFileTime(stale, Sys.time() - 10))
@@ -302,6 +324,10 @@ local({
       stopifnot(identical(getOption("test.jdv.open")$address, "fixture-address"))
     }
     messages <- capture.output(View(root_value, title = "root"), type = "message")
+    if (mode == "approved") {
+      # Known limitation: the View() that installs jdv does not follow the variable.
+      stopifnot(is.null(getOption("test.jdv.open")$binding))
+    }
     if (!is.null(child)) {
       child$wait(2000)
       stopifnot(child$get_exit_status() == 0L)
@@ -351,6 +377,8 @@ local({
     "failed",
     "old_loaded",
     "compatible",
+    "first_view",
+    "no_route",
     "arrow",
     "detached"
   )) {

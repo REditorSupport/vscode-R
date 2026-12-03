@@ -126,12 +126,19 @@ runtime_start <- function(
       owner <- as.character(expression)
     }
     force(title)
-    jdv_enabled <- !identical(getOption("sess.dataviewer", "auto"), "sess")
+    # jdv needs a listener to open views at, so without a route View() neither
+    # loads nor offers to install it.
+    jdv_enabled <- !identical(getOption("sess.dataviewer", "auto"), "sess") &&
+      !is.null(.jdv_route_address())
+    prepare <- if (jdv_enabled) tryCatch(.jdv_tool_preparer(), error = function(e) NULL)
     # Installation eligibility depends on the evaluated value. After forcing x,
     # base R cannot distinguish an ordinary binding from a promise this call
-    # forced. The View() that installs jdv skips tracking; later calls can use
-    # the loaded jdv to inspect the binding before forcing x.
-    binding <- if (jdv_enabled) .jdv_track_binding(original_expression, parent.frame())
+    # forced. A compatible jdv that is already installed is loaded to inspect
+    # the binding before forcing x, but the View() that installs jdv skips
+    # tracking.
+    binding <- if (jdv_enabled) {
+      .jdv_track_binding(original_expression, parent.frame(), prepare)
+    }
     view_type <- if (dataview_is_table(x)) {
       "table"
     } else if (listview_supported(x)) {
@@ -146,8 +153,7 @@ runtime_start <- function(
         jdv_enabled &&
         (!arrow || requireNamespace("nanoarrow", quietly = TRUE))
     ) {
-      # Select and load jdv only after the value passes the Arrow eligibility check.
-      prepare <- tryCatch(.jdv_tool_preparer(), error = function(e) NULL)
+      # Install jdv only after the value passes the Arrow eligibility check.
       can_install <- is.null(.sess_env$view_owner) && !isTRUE(.sess_env$answering_request)
       if (
         .jdv_supported(prepare = prepare) ||
