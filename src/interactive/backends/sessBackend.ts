@@ -215,6 +215,9 @@ export class SessBackend implements SessionBackend {
         this.outputDrained = false;
         try {
             // A route that R failed to apply earlier is tried once more per dispatch.
+            // If sess stops answering while arf still runs cells, every cell then
+            // waits for the route request to time out (10 seconds) before it runs.
+            // A retry interval per failed revision would avoid repeating that wait.
             let retry = true;
             await this.frontend.dispatch(submission, options?.signal, {
                 pending: (signal) => {
