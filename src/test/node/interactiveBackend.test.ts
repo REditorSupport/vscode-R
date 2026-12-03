@@ -42,7 +42,11 @@ import {
 } from '../../interactive/backendRegistry';
 import { Arf } from '../../interactive/backends/arf';
 import { ARF_METHOD_NOT_FOUND, ArfRpcError } from '../../interactive/arf';
-import { INSPECTION_SELECTORS, inspectionFailure } from '../../interactive/backends/arfInspection';
+import {
+    INSPECTION_SELECTORS,
+    InspectionError,
+    inspectionFailure,
+} from '../../interactive/backends/arfInspection';
 import { SessBackend } from '../../interactive/backends/sessBackend';
 import { claimControl } from '../agentClaim';
 
@@ -2038,6 +2042,89 @@ suite('Interactive backend contract', function () {
             }
         }
         assert.strictEqual(requests.length, 2);
+    });
+
+    test('viewer opens over arf wait for the jdv route within their start deadline', async () => {
+        const requests: InspectionRequest[] = [];
+        let route: { promise: Promise<void>; resolve(): void } | undefined;
+        const backend = sessBackend('managed');
+        const internals = backend as unknown as { frontend: unknown; bridge: unknown };
+        const bridge = internals.bridge as { dispose(): void };
+        internals.frontend = {
+            callsInspection: () => true,
+            inspect: (request: InspectionRequest) => {
+                requests.push(request);
+                return Promise.resolve('opened');
+            },
+            dispose: () => undefined,
+        };
+        internals.bridge = {
+            pendingJdvRoute: () => route?.promise,
+            dispose: () => bridge.dispose(),
+        };
+        const pendingRoute = () => {
+            let resolve!: () => void;
+            const promise = new Promise<void>((done) => (resolve = done));
+            route = {
+                promise,
+                resolve: () => {
+                    route = undefined;
+                    resolve();
+                },
+            };
+            return route;
+        };
+        try {
+            for (const method of [
+                'workspace_view',
+                'listview_view',
+                'listview_navigate',
+            ] as const) {
+                const applied = pendingRoute();
+                const opened = backend.inspect({ method, params: {}, timeout: 1000 });
+                await new Promise((resolve) => setTimeout(resolve, 50));
+                assert.strictEqual(requests.length, 0, method);
+                applied.resolve();
+                assert.strictEqual(await opened, 'opened');
+                const sent = requests.pop()!;
+                assert.strictEqual(sent.method, method);
+                // arf gets only what is left of the start deadline.
+                assert.ok(sent.startBy !== undefined && sent.startBy - Date.now() < 1000);
+            }
+
+            // A route acknowledged after the deadline does not open a late viewer.
+            pendingRoute();
+            await assert.rejects(
+                backend.inspect({ method: 'workspace_view', params: {}, timeout: 100 }),
+                (error: unknown) =>
+                    error instanceof InspectionError && error.kind === 'queue_timeout',
+            );
+            route!.resolve();
+
+            // Nor does a request whose window lost control while it waited.
+            let current = true;
+            const applied = pendingRoute();
+            const moved = backend.inspect({
+                method: 'listview_view',
+                params: {},
+                timeout: 1000,
+                current: () => current,
+            });
+            current = false;
+            applied.resolve();
+            await assert.rejects(moved, /Control of the session changed/);
+            assert.strictEqual(requests.length, 0);
+
+            // Other inspections do not wait for the route.
+            pendingRoute();
+            assert.strictEqual(
+                await backend.inspect({ method: 'workspace', params: {} }),
+                'opened',
+            );
+            route!.resolve();
+        } finally {
+            await backend.dispose();
+        }
     });
 
     /** Stands in for the adopted R process, which Stop must never terminate. */

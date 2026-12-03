@@ -38,6 +38,13 @@ export interface InspectionRequest {
      * request when it passes. A request waits at most as long again to start.
      */
     timeout?: number;
+    /**
+     * Epoch milliseconds by which the request must have started. Set by the
+     * first layer that makes the request wait, so later waits count towards it.
+     */
+    startBy?: number;
+    /** Whether a request that waited may still run, checked before it is sent. */
+    current?: () => boolean;
 }
 export interface InputReply {
     value: string;

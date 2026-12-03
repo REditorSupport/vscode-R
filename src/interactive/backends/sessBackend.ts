@@ -20,7 +20,10 @@ import { SessBridge } from './sessBridge';
 import { SessGraphics } from './sessGraphics';
 import { Arf } from './arf';
 import { rString } from './rCode';
-import { exposeInspectionExpression } from './arfInspection';
+import { exposeInspectionExpression, InspectionError } from './arfInspection';
+
+/** Inspections that can open a jdv viewer at R's current route. */
+const VIEWER_OPENING_METHODS = new Set(['workspace_view', 'listview_view', 'listview_navigate']);
 
 export interface SessOptions {
     frontend: 'r' | 'arf';
@@ -228,12 +231,21 @@ export class SessBackend implements SessionBackend {
         }
     }
     async inspect(request: InspectionRequest): Promise<unknown> {
-        if (request.method === 'workspace_view') {
-            // Workspace opens can run over arf, independently of the sess socket.
-            let pending = this.bridge.pendingJdvRoute();
-            while (pending) {
-                await pending;
-                pending = this.bridge.pendingJdvRoute();
+        if (VIEWER_OPENING_METHODS.has(request.method)) {
+            // These can open a viewer over arf, independently of the sess
+            // socket, so they first wait for R to apply the latest jdv route.
+            // The wait counts towards the time the request has to start.
+            const startBy = request.startBy ?? Date.now() + (request.timeout ?? 5000);
+            request = { ...request, startBy };
+            await this.untilJdvRouteApplied(startBy);
+            if (Date.now() >= startBy) {
+                throw new InspectionError(
+                    'queue_timeout',
+                    `R inspection '${request.method}' waited for the jdv viewer route past its start deadline`,
+                );
+            }
+            if (request.current && !request.current()) {
+                throw new Error('Control of the session changed before the viewer could open');
             }
         }
         // An adopted session that does not publish the handlers keeps the socket,
@@ -241,6 +253,21 @@ export class SessBackend implements SessionBackend {
         return this.frontend.callsInspection() && !socketInspectionMethod(request.method)
             ? this.frontend.inspect(request)
             : this.bridge.request(request.method, request.params, request.timeout ?? 5000);
+    }
+    private async untilJdvRouteApplied(startBy: number): Promise<void> {
+        let pending = this.bridge.pendingJdvRoute();
+        while (pending && Date.now() < startBy) {
+            let timer: NodeJS.Timeout | undefined;
+            const expired = new Promise<void>((resolve) => {
+                timer = setTimeout(resolve, startBy - Date.now());
+            });
+            try {
+                await Promise.race([pending, expired]);
+            } finally {
+                clearTimeout(timer);
+            }
+            pending = this.bridge.pendingJdvRoute();
+        }
     }
     replyInput(_reply: InputReply): Promise<void> {
         return Promise.reject(

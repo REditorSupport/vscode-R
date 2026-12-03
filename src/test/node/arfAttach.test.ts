@@ -492,6 +492,32 @@ suite('arf inspection calls', () => {
         assert.strictEqual(inspectionFailure(lost, 'hover', limits), lost);
     });
 
+    test('a request keeps the start deadline set by an earlier wait', async () => {
+        const sent: CallLimits[] = [];
+        const transport = new InspectionCalls((_selector, _args, limits) => {
+            sent.push(limits);
+            return Promise.resolve({ value: JSON.stringify({ version: 1, result: true }) });
+        });
+        const expired = await failure(
+            transport.request({
+                method: 'workspace_view',
+                params: {},
+                timeout: 5000,
+                startBy: Date.now() - 1,
+            }),
+        );
+        assert.strictEqual(expired.kind, 'queue_timeout');
+        assert.strictEqual(sent.length, 0);
+        await transport.request({
+            method: 'workspace_view',
+            params: {},
+            timeout: 5000,
+            startBy: Date.now() + 1000,
+        });
+        assert.ok(sent[0].queue <= 1000);
+        assert.strictEqual(sent[0].execution, 5000);
+    });
+
     test('sends one call at a time and shares identical read-only requests', async () => {
         let socket!: net.Socket;
         await withInspection(

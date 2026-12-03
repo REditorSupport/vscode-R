@@ -284,20 +284,24 @@ export class InspectionCalls {
             execution: timeout,
             transport: 2 * timeout + TRANSPORT_MARGIN,
         };
-        const job = { request, key, limits, startBy: Date.now() + timeout } as Job;
+        const startBy = request.startBy ?? Date.now() + timeout;
+        const job = { request, key, limits, startBy } as Job;
         job.promise = new Promise((resolve, reject) => {
             job.resolve = resolve;
             job.reject = reject;
         });
-        job.timer = setTimeout(() => {
-            this.drop(job);
-            job.reject(
-                new InspectionError(
-                    'queue_timeout',
-                    `R inspection '${request.method}' waited ${timeout} ms for earlier requests`,
-                ),
-            );
-        }, timeout);
+        job.timer = setTimeout(
+            () => {
+                this.drop(job);
+                job.reject(
+                    new InspectionError(
+                        'queue_timeout',
+                        `R inspection '${request.method}' waited ${timeout} ms for earlier requests`,
+                    ),
+                );
+            },
+            Math.max(0, startBy - Date.now()),
+        );
         this.waiting.push(job);
         this.pump();
         return job.promise;
