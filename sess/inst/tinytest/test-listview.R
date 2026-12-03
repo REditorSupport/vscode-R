@@ -123,11 +123,13 @@ local({
   views <- runtime$dataviews
   expect_true(grepl(
     "Take control",
-    refused("listview_view", list(view_id = list_id, index = 2L, path = list(), open_view = FALSE))
+    refused("listview_view", list(view_id = list_id, index = 2L, path = list(), open_view = FALSE)),
+    fixed = TRUE
   ))
   expect_true(grepl(
     "Take control",
-    refused("listview_navigate", list(view_id = list_id, path = list(2L), open_view = FALSE))
+    refused("listview_navigate", list(view_id = list_id, path = list(2L), open_view = FALSE)),
+    fixed = TRUE
   ))
   expect_identical(runtime$dataviews, views)
   expect_true(request("workspace_view", list(name = root)))
