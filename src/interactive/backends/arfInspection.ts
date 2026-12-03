@@ -226,6 +226,8 @@ export type CallTransport = (
     selector: string,
     args: string,
     limits: CallLimits,
+    /** Called once the call can be sent; returns its final limits or throws to drop it. */
+    beforeSend?: () => CallLimits,
 ) => Promise<unknown>;
 
 /**
@@ -324,6 +326,29 @@ export class InspectionCalls {
         }
     }
 
+    /**
+     * The limits for sending a request now. The time spent waiting counts
+     * towards the wait to start, so arf gets only what is left of it. A request
+     * that may no longer run, such as a viewer open after control moved, fails.
+     */
+    private startLimits(job: Job): CallLimits {
+        if (job.request.current && !job.request.current()) {
+            throw new Error('Control of the session changed before the viewer could open');
+        }
+        const queue = Math.ceil(job.startBy - Date.now());
+        if (queue < 1) {
+            throw new InspectionError(
+                'queue_timeout',
+                `R inspection '${job.request.method}' did not start within ${job.limits.execution} ms`,
+            );
+        }
+        return {
+            queue,
+            execution: job.limits.execution,
+            transport: queue + job.limits.execution + TRANSPORT_MARGIN,
+        };
+    }
+
     private pump(): void {
         if (this.running || this.closed) {
             return;
@@ -333,29 +358,29 @@ export class InspectionCalls {
             return;
         }
         clearTimeout(job.timer);
-        // The time spent waiting here counts towards the wait to start, so arf
-        // gets only what is left of it.
-        const queue = Math.ceil(job.startBy - Date.now());
-        if (queue < 1) {
-            job.reject(
-                new InspectionError(
-                    'queue_timeout',
-                    `R inspection '${job.request.method}' waited ${job.limits.queue} ms for earlier requests`,
-                ),
-            );
+        let limits: CallLimits;
+        try {
+            limits = this.startLimits(job);
+        } catch (error) {
+            job.reject(error);
             this.pump();
             return;
         }
-        job.limits = {
-            queue,
-            execution: job.limits.execution,
-            transport: queue + job.limits.execution + TRANSPORT_MARGIN,
-        };
+        job.limits = limits;
         this.running = job;
         const { method, params } = job.request;
         void Promise.resolve()
             .then(() =>
-                this.transport(inspectionSelector(method), JSON.stringify(params), job.limits),
+                this.transport(
+                    inspectionSelector(method),
+                    JSON.stringify(params),
+                    job.limits,
+                    () => {
+                        // Reaching arf can take time too: check again just before sending.
+                        job.limits = this.startLimits(job);
+                        return job.limits;
+                    },
+                ),
             )
             .then(decodeInspectionResult, (error: unknown) => {
                 const failure = inspectionFailure(error, method, job.limits);

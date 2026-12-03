@@ -1168,6 +1168,12 @@ suite('Interactive backend contract', function () {
                 },
             });
         });
+        const routes: (string | undefined)[] = [];
+        const setJdvRoute = backend.setJdvRoute.bind(backend);
+        backend.setJdvRoute = (revision, address) => {
+            routes.push(address);
+            setJdvRoute(revision, address);
+        };
         try {
             await candidate.connect({ claim: false });
             const { socket } = candidate as unknown as { socket: net.Socket };
@@ -1175,6 +1181,8 @@ suite('Interactive backend contract', function () {
             const disconnected = new Promise((resolve) => candidate.once('disconnect', resolve));
             // The agent registers the listener, but its reply is not read in time.
             await assert.rejects(candidate.claim(true, 300), /timed out/);
+            // The agent accepted the claim; only its reply was lost.
+            assert.ok(routes.includes(addresses[0]));
             await disconnected;
             assert.deepStrictEqual(disposed, [addresses[0]]);
             await until(() => backend.jdvAddress === undefined);
@@ -2069,9 +2077,14 @@ suite('Interactive backend contract', function () {
             },
             dispose: () => undefined,
         };
+        let routeAccepted = true;
         internals.bridge = {
             pendingJdvRoute: () => route?.promise,
-            jdvRouteApplied: () => route === undefined,
+            jdvRouteApplied: () => route === undefined && routeAccepted,
+            request: (method: InspectionRequest['method']) => {
+                requests.push({ method, params: {} });
+                return Promise.resolve('opened');
+            },
             dispose: () => bridge.dispose(),
         };
         const pendingRoute = () => {
@@ -2091,6 +2104,7 @@ suite('Interactive backend contract', function () {
                 'workspace_view',
                 'listview_view',
                 'listview_navigate',
+                'jdv_open_viewer',
             ] as const) {
                 const applied = pendingRoute();
                 const opened = backend.inspect({ method, params: {}, timeout: 1000 });
@@ -2100,8 +2114,10 @@ suite('Interactive backend contract', function () {
                 assert.strictEqual(await opened, 'opened');
                 const sent = requests.pop()!;
                 assert.strictEqual(sent.method, method);
-                // arf gets only what is left of the start deadline.
-                assert.ok(sent.startBy !== undefined && sent.startBy - Date.now() < 1000);
+                if (method !== 'jdv_open_viewer') {
+                    // arf gets only what is left of the start deadline.
+                    assert.ok(sent.startBy !== undefined && sent.startBy - Date.now() < 1000);
+                }
             }
 
             // A route acknowledged after the deadline does not open a late viewer.
@@ -2126,6 +2142,16 @@ suite('Interactive backend contract', function () {
             applied.resolve();
             await assert.rejects(moved, /Control of the session changed/);
             assert.strictEqual(requests.length, 0);
+
+            // A route that R rejected leaves the previous one in place, so no
+            // viewer opens, even over the sess socket.
+            routeAccepted = false;
+            await assert.rejects(
+                backend.inspect({ method: 'jdv_open_viewer', params: {}, timeout: 1000 }),
+                /has not applied the current jdv viewer route/,
+            );
+            assert.strictEqual(requests.length, 0);
+            routeAccepted = true;
 
             // Other inspections do not wait for the route.
             pendingRoute();

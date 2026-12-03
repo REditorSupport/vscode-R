@@ -74,13 +74,14 @@ or the listener disconnects. R acknowledges each update, and the agent waits
 for the current acknowledgement before writing a queued cell to arf. If R
 rejects an update or does not acknowledge it in time while sess stays
 connected, the cell still runs: it carries the revision of the route it
-expects, and R opens no viewer from it until it has applied that revision. Code
+expects, and R opens no viewer from it until it has applied that revision or a
+later one. Explicit viewer opens refuse a route that R has not applied. Code
 outside a cell, such as input at an adopted arf console, has no such check.
 Row-count hints name the listener they belong to, so the agent sends them live
 to the window that owns it and never journals them. Workspace
 and list-view opens, which can reach R over arf rather than the sess socket,
-wait for it as well within their start deadline, and are dropped if control
-moved while they waited. Running
+and explicit viewer opens wait for it as well within their start deadline, and
+are dropped if control moved before they are sent. Running
 cells and console input use the address R has applied when they open a viewer.
 A viewer open during handoff may fall back while R is still applying the update.
 The route is held in memory and synchronized on sess reconnect.

@@ -518,6 +518,35 @@ suite('arf inspection calls', () => {
         assert.strictEqual(sent[0].execution, 5000);
     });
 
+    test('checks a request again once arf can be reached, just before sending it', async () => {
+        const sent: CallLimits[] = [];
+        const transport = new InspectionCalls(async (_selector, _args, limits, beforeSend) => {
+            // Reaching arf takes a while, as attaching again can.
+            await new Promise((resolve) => setTimeout(resolve, 100));
+            sent.push(beforeSend ? beforeSend() : limits);
+            return { value: JSON.stringify({ version: 1, result: true }) };
+        });
+        let current = true;
+        const moved = transport.request({
+            method: 'workspace_view',
+            params: {},
+            timeout: 5000,
+            current: () => current,
+        });
+        current = false;
+        await assert.rejects(moved, /Control of the session changed/);
+        const late = await failure(
+            transport.request({
+                method: 'workspace_view',
+                params: {},
+                timeout: 5000,
+                startBy: Date.now() + 50,
+            }),
+        );
+        assert.strictEqual(late.kind, 'queue_timeout');
+        assert.strictEqual(sent.length, 0);
+    });
+
     test('sends one call at a time and shares identical read-only requests', async () => {
         let socket!: net.Socket;
         await withInspection(

@@ -892,7 +892,7 @@ sess::display("display-${cell}", "text/plain"); cat("stderr-${cell}\\n", file=st
             } else {
                 assert.deepStrictEqual(hints, []);
             }
-            // The hint is live only: neither the replayed events nor the
+            // The hint is live only: neither the delivered events nor the
             // journal files keep the listener address.
             assert.ok(!JSON.stringify(events).includes(host.address));
             const storage = path.join(root, manifest.id, manifest.generation);

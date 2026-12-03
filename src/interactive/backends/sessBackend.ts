@@ -23,7 +23,12 @@ import { rString } from './rCode';
 import { exposeInspectionExpression, InspectionError } from './arfInspection';
 
 /** Inspections that can open a jdv viewer at R's current route. */
-const VIEWER_OPENING_METHODS = new Set(['workspace_view', 'listview_view', 'listview_navigate']);
+const VIEWER_OPENING_METHODS = new Set([
+    'workspace_view',
+    'listview_view',
+    'listview_navigate',
+    'jdv_open_viewer',
+]);
 
 export interface SessOptions {
     frontend: 'r' | 'arf';
@@ -239,8 +244,10 @@ export class SessBackend implements SessionBackend {
     }
     async inspect(request: InspectionRequest): Promise<unknown> {
         if (VIEWER_OPENING_METHODS.has(request.method)) {
-            // These can open a viewer over arf, independently of the sess
-            // socket, so they first wait for R to apply the latest jdv route.
+            // These open a viewer at the route R has applied, so they first
+            // wait for R to apply the latest one. Over arf they run
+            // independently of the sess socket, and over the socket a route
+            // that R rejected would still leave the previous one in place.
             // The wait counts towards the time the request has to start.
             const startBy = request.startBy ?? Date.now() + (request.timeout ?? 5000);
             request = { ...request, startBy };

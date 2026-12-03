@@ -54,8 +54,8 @@ export class Arf {
     private attach?: ArfAttachConnection;
     private attaching?: Promise<Record<string, unknown>>;
     private handlerApi?: ArfHandlerApi;
-    private inspections = new InspectionCalls((selector, args, limits) =>
-        this.callHandler(selector, args, limits),
+    private inspections = new InspectionCalls((selector, args, limits, beforeSend) =>
+        this.callHandler(selector, args, limits, beforeSend),
     );
     private sessionId?: string;
     private execution?: Execution;
@@ -452,11 +452,13 @@ export class Arf {
     private async callHandler(
         selector: string,
         args: string,
-        limits: CallLimits,
+        initialLimits: CallLimits,
+        beforeSend?: () => CallLimits,
     ): Promise<unknown> {
         // A long-lived connection drops a call that has not started when it
         // closes, so disposal does not leave inspections queued in R.
         const connection = await this.attached();
+        const limits = beforeSend?.() ?? initialLimits;
         return connection.request(
             'call',
             {

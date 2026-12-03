@@ -734,14 +734,14 @@ export class SessionAgent {
                 if (method === 'jdv_open_viewer') {
                     delete inspectionParams.address;
                 }
-                // A viewer opened after control moved would reach a window
-                // that did not ask for it.
-                const leaseClient = this.lease?.client;
+                // A viewer opened after control moved, even back to this
+                // window, would use a route the request did not wait for.
+                const leaseRevision = this.leaseRevision;
                 result = await this.backend.inspect({
                     method,
                     params: inspectionParams,
                     timeout: 5000,
-                    current: () => this.lease?.client === leaseClient,
+                    current: () => this.leaseRevision === leaseRevision,
                 });
                 break;
             }
