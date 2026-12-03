@@ -30,6 +30,13 @@ export const SOCKET_INSPECTION_METHODS = [
 export type InspectionMethod =
     | (typeof INSPECTION_METHODS)[number]
     | (typeof SOCKET_INSPECTION_METHODS)[number];
+/** Inspections that can open a jdv viewer at R's current route. */
+export const VIEWER_OPENING_METHODS: ReadonlySet<InspectionMethod> = new Set([
+    'workspace_view',
+    'listview_view',
+    'listview_navigate',
+    'jdv_open_viewer',
+]);
 export interface InspectionRequest {
     method: InspectionMethod;
     params: Record<string, unknown>;
@@ -43,7 +50,7 @@ export interface InspectionRequest {
      * first layer that makes the request wait, so later waits count towards it.
      */
     startBy?: number;
-    /** Whether a request that waited may still run, checked before it is sent. */
+    /** Whether a viewer open that waited may still run, checked before it is sent. */
     current?: () => boolean;
 }
 export interface InputReply {

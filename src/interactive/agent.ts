@@ -14,6 +14,7 @@ import {
     DispatchNotSentError,
     SessionBackend,
     StopRefusedError,
+    VIEWER_OPENING_METHODS,
     inspectionMethod,
 } from './backend';
 import {
@@ -736,12 +737,15 @@ export class SessionAgent {
                 }
                 // A viewer opened after control moved, even back to this
                 // window, would use a route the request did not wait for.
+                // Reading is not affected by who controls the session.
                 const leaseRevision = this.leaseRevision;
                 result = await this.backend.inspect({
                     method,
                     params: inspectionParams,
                     timeout: 5000,
-                    current: () => this.leaseRevision === leaseRevision,
+                    current: VIEWER_OPENING_METHODS.has(method)
+                        ? () => this.leaseRevision === leaseRevision
+                        : undefined,
                 });
                 break;
             }

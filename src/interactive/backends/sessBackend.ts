@@ -15,20 +15,13 @@ import {
     ResizePlotRequest,
     SessionBackend,
     socketInspectionMethod,
+    VIEWER_OPENING_METHODS,
 } from '../backend';
 import { SessBridge } from './sessBridge';
 import { SessGraphics } from './sessGraphics';
 import { Arf } from './arf';
 import { rString } from './rCode';
 import { exposeInspectionExpression, InspectionError } from './arfInspection';
-
-/** Inspections that can open a jdv viewer at R's current route. */
-const VIEWER_OPENING_METHODS = new Set([
-    'workspace_view',
-    'listview_view',
-    'listview_navigate',
-    'jdv_open_viewer',
-]);
 
 export interface SessOptions {
     frontend: 'r' | 'arf';

@@ -520,9 +520,14 @@ suite('arf inspection calls', () => {
 
     test('checks a request again once arf can be reached, just before sending it', async () => {
         const sent: CallLimits[] = [];
+        let reaching!: () => void;
+        let reached!: () => void;
+        const entered = new Promise<void>((resolve) => (reaching = resolve));
+        const connection = new Promise<void>((resolve) => (reached = resolve));
         const transport = new InspectionCalls(async (_selector, _args, limits, beforeSend) => {
             // Reaching arf takes a while, as attaching again can.
-            await new Promise((resolve) => setTimeout(resolve, 100));
+            reaching();
+            await connection;
             sent.push(beforeSend ? beforeSend() : limits);
             return { value: JSON.stringify({ version: 1, result: true }) };
         });
@@ -533,8 +538,20 @@ suite('arf inspection calls', () => {
             timeout: 5000,
             current: () => current,
         });
+        await entered;
         current = false;
+        reached();
         await assert.rejects(moved, /Control of the session changed/);
+        assert.strictEqual(sent.length, 0);
+    });
+
+    test('checks the start deadline again once arf can be reached', async () => {
+        const sent: CallLimits[] = [];
+        const transport = new InspectionCalls(async (_selector, _args, limits, beforeSend) => {
+            await new Promise((resolve) => setTimeout(resolve, 100));
+            sent.push(beforeSend ? beforeSend() : limits);
+            return { value: JSON.stringify({ version: 1, result: true }) };
+        });
         const late = await failure(
             transport.request({
                 method: 'workspace_view',

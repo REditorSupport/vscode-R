@@ -1251,6 +1251,10 @@ suite('Interactive backend contract', function () {
                 requests.map((request) => request.method),
                 ['jdv_handle_request', 'jdv_handle_close'],
             );
+            // Only a viewer open lapses when control moves; reading does not.
+            assert.strictEqual(requests[0].current, undefined);
+            await client.request('inspect', { method: 'workspace_view', params: { name: 'x' } });
+            assert.strictEqual(requests[2].current?.(), true);
         } finally {
             observer.close();
         }
