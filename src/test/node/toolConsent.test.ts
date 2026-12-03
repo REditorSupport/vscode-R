@@ -333,6 +333,7 @@ suite('managed package consent bridge', () => {
             await waitForFile(path.join(directory, `${'1'.repeat(32)}.response`)),
             'cancel\n',
         );
+        await settled();
         // A prompt closed without a choice frees the offer for every window.
         choice = 'notNow';
         assert.strictEqual(
