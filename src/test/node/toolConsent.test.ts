@@ -1,5 +1,6 @@
 import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs/promises';
+import * as fsSync from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import {
@@ -189,6 +190,7 @@ suite('managed package consent bridge', () => {
             await waitForFile(path.join(directory, `${firstId}.response`)),
             'decline\n',
         );
+        await settled();
         assert.strictEqual(dismissed.size, 0);
         assert.deepStrictEqual([...sessionState.promptedPackages], ['jgd']);
         assert.strictEqual(first.canPrompt(['jgd'], 'once'), false);
@@ -319,8 +321,9 @@ suite('managed package consent bridge', () => {
         }
         // The other window shares this host's once offers, but the user has
         // not decided this one yet, so R must not remember a refusal.
+        await writeRequest('2'.repeat(32), 'once', undefined, otherDirectory);
         assert.strictEqual(
-            await answerFor('2'.repeat(32), 'once', 'jgd', otherDirectory),
+            await waitForFile(path.join(otherDirectory, `${'2'.repeat(32)}.response`)),
             'cancel\n',
         );
         assert.strictEqual(prompts.length, 1);
@@ -413,6 +416,7 @@ suite('managed package consent bridge', () => {
             await waitForFile(path.join(otherDirectory, `${'7'.repeat(32)}.response`)),
             'approve\n',
         );
+        await settled();
         assert.deepStrictEqual([...sessionState.promptedPackages], ['jgd']);
     });
 
@@ -439,8 +443,56 @@ suite('managed package consent bridge', () => {
         assert.ok(state.promptingPackages?.has('jgd') || state.promptedPackages.has('jgd'));
         await stopped;
         assert.strictEqual(await waitForFile(path.join(directory, `${id}.response`)), 'decline\n');
+        await settled();
         assert.ok(state.promptedPackages.has('jgd'));
         assert.ok(!state.promptingPackages?.has('jgd'));
+    });
+
+    test("Don't ask again is kept only with the refusal R receives", async () => {
+        let saved = 0;
+        let responseSeen = false;
+        const id = '9'.repeat(31) + '8';
+        const broker = new ToolConsentService({
+            directory,
+            isEnabled: () => true,
+            isPromptEnabled: (name) => !dismissed.has(name),
+            sessionState,
+            rememberPromptDismissal: (name) => {
+                // The refusal is already readable when the choice is stored.
+                responseSeen = fsSync.existsSync(path.join(directory, `${id}.response`));
+                saved += 1;
+                dismissed.add(name);
+                return Promise.resolve();
+            },
+            prompt: () => Promise.resolve('dontAskAgain'),
+            intervalMs: 5,
+        });
+        services.push(broker);
+        await broker.start();
+        assert.strictEqual(await answerFor(id, 'once', 'jgd'), 'decline\n');
+        assert.strictEqual(saved, 1);
+        assert.ok(responseSeen);
+    });
+
+    test("stopping before Don't ask again is answered keeps no preference", async () => {
+        let finishPrompt!: (value: ToolConsentChoice) => void;
+        const broker = service(
+            () =>
+                new Promise<ToolConsentChoice>((resolve) => {
+                    finishPrompt = resolve;
+                }),
+        );
+        await broker.start();
+        const id = 'a'.repeat(31) + 'b';
+        await writeRequest(id, 'once');
+        while (prompts.length === 0) {
+            await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+        await broker.stop();
+        finishPrompt('dontAskAgain');
+        assert.strictEqual(await waitForFile(path.join(directory, `${id}.response`)), 'cancel\n');
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        assert.strictEqual(dismissed.size, 0);
     });
 
     test('a failed automatic dismissal save never grants installation', async () => {
@@ -471,6 +523,7 @@ suite('managed package consent bridge', () => {
                 await waitForFile(path.join(hostDirectory, `${id}.response`)),
                 expected[result],
             );
+            await settled();
             assert.strictEqual(dismissed.size, 0);
             // A prompt closed without a choice may be shown again in this host.
             assert.strictEqual(sessionState.promptedPackages.size, result === 'dismiss' ? 0 : 1);
@@ -515,6 +568,15 @@ suite('managed package consent bridge', () => {
         assert.strictEqual(dismissals, 0);
     });
 
+    /** Waits until no once prompt is held, so its outcome has been recorded. */
+    async function settled(): Promise<void> {
+        const deadline = Date.now() + 3000;
+        while (sessionState.promptingPackages?.size && Date.now() < deadline) {
+            await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+        assert.ok(!sessionState.promptingPackages?.size, 'A once prompt is still held');
+    }
+
     async function answerFor(
         id: string,
         policy: Policy,
@@ -522,7 +584,9 @@ suite('managed package consent bridge', () => {
         requestDirectory = directory,
     ): Promise<string> {
         await writeRequest(id, policy, undefined, requestDirectory, packageName);
-        return waitForFile(path.join(requestDirectory, `${id}.response`));
+        const response = await waitForFile(path.join(requestDirectory, `${id}.response`));
+        await settled();
+        return response;
     }
 
     test('automatic prompts are tracked per package within one host session', async () => {

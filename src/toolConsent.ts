@@ -266,9 +266,19 @@ export class ToolConsentService {
         this.holds.add(hold);
         let published: ConsentResponse = 'cancel';
         try {
-            const response = await this.decide(request, names, once, hold);
+            const choice = await this.decide(request, hold);
             hold.publishing = !hold.stopped;
-            published = await respond(response);
+            published = await respond(choice.response);
+            // Don't ask again is kept only once R has the refusal it goes with.
+            if (once && choice.dontAskAgain && published === 'decline') {
+                try {
+                    for (const name of names) {
+                        await this.options.rememberPromptDismissal(name);
+                    }
+                } catch {
+                    // The user still declined this request.
+                }
+            }
         } finally {
             if (this.holds.delete(hold)) {
                 this.release(hold);
@@ -287,10 +297,8 @@ export class ToolConsentService {
 
     private async decide(
         request: ToolConsentRequest,
-        names: string[],
-        once: boolean,
         hold: ConsentHold,
-    ): Promise<ConsentResponse> {
+    ): Promise<{ response: ConsentResponse; dontAskAgain: boolean }> {
         let choice: ToolConsentChoice = 'dismiss';
         try {
             choice = await this.options.prompt(request);
@@ -299,17 +307,11 @@ export class ToolConsentService {
         }
         // A request that a stop ended stays ended, even if the service runs again.
         if (hold.stopped || !this.running || !this.options.isEnabled() || choice === 'dismiss') {
-            return 'cancel';
+            return { response: 'cancel', dontAskAgain: false };
         }
-        if (once && choice === 'dontAskAgain') {
-            try {
-                for (const name of names) {
-                    await this.options.rememberPromptDismissal(name);
-                }
-            } catch {
-                // The user still declined this request.
-            }
-        }
-        return choice === 'install' ? 'approve' : 'decline';
+        return {
+            response: choice === 'install' ? 'approve' : 'decline',
+            dontAskAgain: choice === 'dontAskAgain',
+        };
     }
 }
