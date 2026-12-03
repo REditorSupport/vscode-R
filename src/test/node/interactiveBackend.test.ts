@@ -1549,6 +1549,8 @@ suite('Interactive backend contract', function () {
         calls: Record<string, unknown>[];
         /** Methods requested over HTTP and, prefixed with `attach:`, over attach connections. */
         methods: string[];
+        /** The code of each evaluate request on an attach connection. */
+        evaluated: string[];
         /**
          * Serve another arf from now on, as a socket path reused by a new
          * session would. Open connections close unless `keepConnections`.
@@ -1565,6 +1567,7 @@ suite('Interactive backend contract', function () {
     }> {
         const calls: Record<string, unknown>[] = [];
         const methods: string[] = [];
+        const evaluated: string[] = [];
         let sessionId = 'fake';
         const http = createServer((request, response) => {
             let body = '';
@@ -1631,6 +1634,11 @@ suite('Interactive backend contract', function () {
                     } else {
                         const method = String(message.method);
                         methods.push(`attach:${method}`);
+                        if (method === 'evaluate') {
+                            evaluated.push(
+                                String((message.params as Record<string, unknown>).code),
+                            );
+                        }
                         const result =
                             method === 'session' ? sessionMetadata?.() : { status: 'ok' };
                         socket.write(
@@ -1663,6 +1671,7 @@ suite('Interactive backend contract', function () {
             endpoint,
             calls,
             methods,
+            evaluated,
             replace: (id, keepConnections = false) => {
                 sessionId = id;
                 if (!keepConnections) {
@@ -1694,6 +1703,7 @@ suite('Interactive backend contract', function () {
         arf: Awaited<ReturnType<typeof fakeAttachedArf>>;
         calls: Record<string, unknown>[];
         methods: string[];
+        evaluated: string[];
         close(): Promise<void>;
     }> {
         const arf = await fakeAttachedArf(handlerApi, sessionMetadata, answer);
@@ -1713,6 +1723,7 @@ suite('Interactive backend contract', function () {
             arf,
             calls: arf.calls,
             methods: arf.methods,
+            evaluated: arf.evaluated,
             close: async () => {
                 await adapter.dispose();
                 await arf.close();
@@ -2060,6 +2071,7 @@ suite('Interactive backend contract', function () {
         };
         internals.bridge = {
             pendingJdvRoute: () => route?.promise,
+            jdvRouteApplied: () => route === undefined,
             dispose: () => bridge.dispose(),
         };
         const pendingRoute = () => {
@@ -2261,7 +2273,12 @@ suite('Interactive backend contract', function () {
         }
     });
     test('waits for the latest jdv route before writing to arf and resends on sess reconnect', async () => {
-        const session = await adopt({});
+        let execution = 0;
+        const session = await adopt({}, undefined, (method) =>
+            method === 'evaluate'
+                ? { result: { status: 'ok', execution_id: ++execution } }
+                : undefined,
+        );
         const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'r-jdv-route-'));
         let disconnected = false;
         const bridge = new SessBridge(
@@ -2310,13 +2327,18 @@ suite('Interactive backend contract', function () {
             });
             const before = evaluations();
             let checkedRoute = 0;
-            const submitted = session.adapter.dispatch(
-                { id: randomUUID(), code: 'queued()' },
-                undefined,
-                () => {
+            const route = (retry = false) => ({
+                pending: (signal?: AbortSignal) => {
                     checkedRoute++;
-                    return bridge.pendingJdvRoute();
+                    return bridge.pendingJdvRoute(signal, retry);
                 },
+                revision: () => bridge.jdvRouteRevision(),
+            });
+            const queued = randomUUID();
+            const submitted = session.adapter.dispatch(
+                { id: queued, code: 'queued()' },
+                undefined,
+                route(),
             );
             await until(() => checkedRoute === 1);
             bridge.setJdvRoute(2, '/tmp/second.sock');
@@ -2326,18 +2348,52 @@ suite('Interactive backend contract', function () {
             assert.strictEqual(evaluations(), before);
             r.ack(r.messages[2]);
             await submitted;
+            session.adapter.finished(queued);
             assert.strictEqual(evaluations(), before + 1);
+            assert.match(session.evaluated.at(-1)!, /, jdv_revision=2\)$/);
 
-            bridge.setJdvRoute(3);
+            // A route that R rejects does not hold code back: the code carries
+            // the revision, so R does not open a viewer at an older route.
+            bridge.setJdvRoute(3, '/tmp/rejected.sock');
             await until(() => r.messages.length === 4);
-            assert.deepStrictEqual(r.messages[3]?.params, { revision: 3 });
-            r.ack(r.messages[3]);
+            r.socket.write(
+                JSON.stringify({
+                    jsonrpc: '2.0',
+                    id: r.messages[3].id,
+                    error: { code: -32000, message: 'Invalid jdv listener address' },
+                }) + '\n',
+            );
+            const next = randomUUID();
+            await session.adapter.dispatch({ id: next, code: 'next()' }, undefined, route());
+            session.adapter.finished(next);
+            assert.strictEqual(evaluations(), before + 2);
+            assert.match(session.evaluated.at(-1)!, /, jdv_revision=3\)$/);
+            assert.strictEqual(bridge.jdvRouteApplied(), false);
+            // The next dispatch tries the failed route once more.
+            const retried = session.adapter.dispatch(
+                { id: randomUUID(), code: 'retried()' },
+                undefined,
+                route(true),
+            );
+            await until(() => r.messages.length === 5);
+            assert.deepStrictEqual(r.messages[4]?.params, {
+                revision: 3,
+                address: '/tmp/rejected.sock',
+            });
+            r.ack(r.messages[4]);
+            await retried;
+            assert.strictEqual(bridge.jdvRouteApplied(), true);
+
+            bridge.setJdvRoute(4);
+            await until(() => r.messages.length === 6);
+            assert.deepStrictEqual(r.messages[5]?.params, { revision: 4 });
+            r.ack(r.messages[5]);
             await bridge.pendingJdvRoute();
             r.socket.destroy();
             await until(() => disconnected);
             const reconnected = attach();
             await until(() => reconnected.messages.length === 2);
-            assert.deepStrictEqual(reconnected.messages[1]?.params, { revision: 3 });
+            assert.deepStrictEqual(reconnected.messages[1]?.params, { revision: 4 });
             reconnected.ack(reconnected.messages[1]);
             await bridge.pendingJdvRoute();
         } finally {

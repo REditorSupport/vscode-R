@@ -762,7 +762,10 @@ dispatch_message <- function(line) {
           if (!is.null(p$address) && !.ipc_json_string(p$address)) {
             stop("Invalid jdv listener address")
           }
-          .set_jdv_route(if (!is.null(p$address)) list(address = p$address))
+          if (!is.numeric(p$revision) || length(p$revision) != 1L || is.na(p$revision)) {
+            stop("Invalid jdv route revision")
+          }
+          .set_jdv_route(list(address = p$address, revision = p$revision))
           TRUE
         },
         "jdv_handle_request" = function(p) handle_jdv_request(p),

@@ -1518,7 +1518,7 @@ handle_dataview_dispose <- function(params) {
       if (!owned && !connection$state %in% c("disconnected", "closing")) {
         return(FALSE)
       }
-      address <- address %||% .sess_env$attach_jdv[["address"]]
+      address <- address %||% .jdv_route_address()
       if (!is.character(address) || length(address) != 1L || is.na(address) || !nzchar(address)) {
         return(FALSE)
       }
@@ -1536,6 +1536,21 @@ handle_dataview_dispose <- function(params) {
     },
     error = function(e) FALSE
   )
+}
+
+# The listener address of the current route, or NULL when there is none to use.
+# Interactive code is dispatched with the route revision the agent expected; if
+# R has not applied that revision, for example because the update failed, the
+# applied route may belong to a window that lost control and is not used.
+# Known limitation: View() outside dispatched code, such as at the console of an
+# adopted arf, has no expected revision and uses whatever route R has applied.
+.jdv_route_address <- function() {
+  route <- .sess_env$attach_jdv
+  expected <- .sess_env$interactive_jdv_revision
+  if (!is.null(expected) && !isTRUE(route[["revision"]] >= expected)) {
+    return(NULL)
+  }
+  route[["address"]]
 }
 
 # Close the connection that .jdv_connect() opened, with all of its views.

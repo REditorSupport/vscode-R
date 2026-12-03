@@ -216,9 +216,16 @@ export class SessBackend implements SessionBackend {
         this.stderrFlushed = false;
         this.outputDrained = false;
         try {
-            await this.frontend.dispatch(submission, options?.signal, (signal) =>
-                this.bridge.pendingJdvRoute(signal),
-            );
+            // A route that R failed to apply earlier is tried once more per dispatch.
+            let retry = true;
+            await this.frontend.dispatch(submission, options?.signal, {
+                pending: (signal) => {
+                    const pending = this.bridge.pendingJdvRoute(signal, retry);
+                    retry = false;
+                    return pending;
+                },
+                revision: () => this.bridge.jdvRouteRevision(),
+            });
         } catch (error) {
             if (error instanceof DispatchNotSentError) {
                 this.current = undefined;
@@ -247,6 +254,10 @@ export class SessBackend implements SessionBackend {
             if (request.current && !request.current()) {
                 throw new Error('Control of the session changed before the viewer could open');
             }
+            if (!this.bridge.jdvRouteApplied()) {
+                // R may still hold the route of a window that lost control.
+                throw new Error('R has not applied the current jdv viewer route; try again');
+            }
         }
         // An adopted session that does not publish the handlers keeps the socket,
         // as do the methods that are never published.
@@ -255,7 +266,8 @@ export class SessBackend implements SessionBackend {
             : this.bridge.request(request.method, request.params, request.timeout ?? 5000);
     }
     private async untilJdvRouteApplied(startBy: number): Promise<void> {
-        let pending = this.bridge.pendingJdvRoute();
+        // A route that R failed to apply is tried once more per open.
+        let pending = this.bridge.pendingJdvRoute(undefined, true);
         while (pending && Date.now() < startBy) {
             let timer: NodeJS.Timeout | undefined;
             const expired = new Promise<void>((resolve) => {

@@ -158,3 +158,32 @@ local({
     expect_warning(expect_null(sess:::.read_discovery(path, warn = TRUE)), "Invalid jgdSocket")
   }
 })
+
+# Dispatched Interactive code uses only a route at least as new as the one the
+# agent expected; code outside a dispatch uses the route R has applied.
+local({
+  runtime <- sess:::.sess_env
+  previous_route <- runtime$attach_jdv
+  previous_revision <- runtime$interactive_jdv_revision
+  on.exit(
+    {
+      runtime$attach_jdv <- previous_route
+      runtime$interactive_jdv_revision <- previous_revision
+    },
+    add = TRUE
+  )
+  runtime$interactive_jdv_revision <- NULL
+  runtime$attach_jdv <- list(address = "/tmp/terminal-jdv.sock")
+  expect_identical(sess:::.jdv_route_address(), "/tmp/terminal-jdv.sock")
+
+  runtime$attach_jdv <- list(address = "/tmp/previous-jdv.sock", revision = 2)
+  expect_identical(sess:::.jdv_route_address(), "/tmp/previous-jdv.sock")
+  runtime$interactive_jdv_revision <- 3
+  expect_null(sess:::.jdv_route_address())
+  runtime$attach_jdv <- list(address = "/tmp/current-jdv.sock", revision = 3)
+  expect_identical(sess:::.jdv_route_address(), "/tmp/current-jdv.sock")
+  runtime$attach_jdv <- list(address = "/tmp/next-jdv.sock", revision = 4)
+  expect_identical(sess:::.jdv_route_address(), "/tmp/next-jdv.sock")
+  runtime$attach_jdv <- list(address = NULL, revision = 4)
+  expect_null(sess:::.jdv_route_address())
+})

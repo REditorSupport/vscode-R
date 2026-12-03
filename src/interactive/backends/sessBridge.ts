@@ -30,7 +30,10 @@ export class SessBridge {
     private counter = 0;
     private jdvRoute?: { revision: number; address?: string };
     private appliedJdvRevision?: number;
+    /** A revision that R rejected or did not acknowledge in time. */
+    private failedJdvRevision?: number;
     private applyingJdvRoute?: Promise<void>;
+    private jdvRouteAttempt?: object;
     private closed = false;
     constructor(
         private directory: string,
@@ -136,6 +139,7 @@ export class SessBridge {
                 socket.write(acknowledgeSessAttach(id));
                 this.sess = socket;
                 this.appliedJdvRevision = undefined;
+                this.failedJdvRevision = undefined;
                 this.pushJdvRoute();
                 if (sessionId) {
                     return;
@@ -204,6 +208,7 @@ export class SessBridge {
             this.sess = undefined;
             this.appliedJdvRevision = undefined;
             this.applyingJdvRoute = undefined;
+            this.jdvRouteAttempt = undefined;
             this.rejectPending();
             for (const [id, request] of this.requests) {
                 clearTimeout(request.timer);
@@ -224,27 +229,63 @@ export class SessBridge {
 
     private pushJdvRoute(): void {
         const route = this.jdvRoute;
-        if (!this.sess || !route) {
+        const socket = this.sess;
+        if (!socket || !route) {
             return;
         }
-        const applying = this.request('jdv_route', route).then((applied) => {
-            if (applied !== true) {
-                throw new Error('R did not acknowledge the jdv route');
-            }
-            if (this.applyingJdvRoute === applying) {
-                this.appliedJdvRevision = route.revision;
-            }
-        });
+        this.failedJdvRevision = undefined;
+        const attempt = {};
+        this.jdvRouteAttempt = attempt;
+        const applying = this.request('jdv_route', route)
+            .then((applied) => {
+                if (applied !== true) {
+                    throw new Error('R did not acknowledge the jdv route');
+                }
+                if (this.jdvRouteAttempt === attempt) {
+                    this.appliedJdvRevision = route.revision;
+                }
+            })
+            .catch((error: unknown) => {
+                if (this.sess !== socket || socket.destroyed) {
+                    throw error;
+                }
+                // R is still connected but rejected the route or did not
+                // answer in time. Code still runs: R checks the revision it is
+                // given before opening a viewer, so it cannot use an older route.
+                if (this.jdvRouteAttempt === attempt) {
+                    this.failedJdvRevision = route.revision;
+                }
+            })
+            .finally(() => {
+                if (this.jdvRouteAttempt === attempt) {
+                    this.jdvRouteAttempt = undefined;
+                    this.applyingJdvRoute = undefined;
+                }
+            });
         this.applyingJdvRoute = applying;
-        void applying.catch(() => {
-            if (this.applyingJdvRoute === applying) {
-                this.applyingJdvRoute = undefined;
-            }
-        });
+        void applying.catch(() => undefined);
     }
 
-    pendingJdvRoute(signal?: AbortSignal): Promise<void> | undefined {
-        if (!this.jdvRoute || this.appliedJdvRevision === this.jdvRoute.revision) {
+    /** The route revision that dispatched code must have R apply before it opens a viewer. */
+    jdvRouteRevision(): number | undefined {
+        return this.jdvRoute?.revision;
+    }
+
+    /** Whether R has acknowledged the current route, so a viewer opens at it. */
+    jdvRouteApplied(): boolean {
+        return !this.jdvRoute || this.appliedJdvRevision === this.jdvRoute.revision;
+    }
+
+    /**
+     * Resolves once R has applied the current route or failed to; rejects only
+     * when R is disconnected. A failed route is tried again by the next caller
+     * that passes `retry`, such as the next dispatch.
+     */
+    pendingJdvRoute(signal?: AbortSignal, retry = false): Promise<void> | undefined {
+        if (this.jdvRouteApplied()) {
+            return;
+        }
+        if (this.failedJdvRevision === this.jdvRoute!.revision && !retry) {
             return;
         }
         if (signal?.aborted) {

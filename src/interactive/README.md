@@ -71,7 +71,13 @@ establish completion. Other transport failures remain ambiguous without retries.
 The editor registers its jdv listener with its control claim. The agent sends the
 current lease's address to R over SessBridge and clears it when the lease ends
 or the listener disconnects. R acknowledges each update, and the agent waits
-for the current acknowledgement before writing a queued cell to arf. Workspace
+for the current acknowledgement before writing a queued cell to arf. If R
+rejects an update or does not acknowledge it in time while sess stays
+connected, the cell still runs: it carries the revision of the route it
+expects, and R opens no viewer from it until it has applied that revision. Code
+outside a cell, such as input at an adopted arf console, has no such check.
+Row-count hints name the listener they belong to, so the agent sends them live
+to the window that owns it and never journals them. Workspace
 and list-view opens, which can reach R over arf rather than the sess socket,
 wait for it as well within their start deadline, and are dropped if control
 moved while they waited. Running

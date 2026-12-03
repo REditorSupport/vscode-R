@@ -703,7 +703,12 @@ export class Arf {
     async dispatch(
         submission: Submission,
         signal?: AbortSignal,
-        pendingJdvRoute?: (signal?: AbortSignal) => Promise<void> | undefined,
+        jdvRoute?: {
+            /** Waits while R applies the current jdv route; rejects if R is disconnected. */
+            pending(signal?: AbortSignal): Promise<void> | undefined;
+            /** The route revision R must have applied before the code opens a viewer. */
+            revision(): number | undefined;
+        },
     ): Promise<void> {
         if (this.failure) {
             throw this.failure;
@@ -724,10 +729,10 @@ export class Arf {
             );
         }
         try {
-            let pending = pendingJdvRoute?.(signal);
+            let pending = jdvRoute?.pending(signal);
             while (pending) {
                 await pending;
-                pending = pendingJdvRoute?.(signal);
+                pending = jdvRoute?.pending(signal);
             }
         } catch (error) {
             throw new DispatchNotSentError(`jdv route could not be applied: ${String(error)}`);
@@ -742,7 +747,8 @@ export class Arf {
         if (signal?.aborted) {
             throw new DispatchNotSentError('The code was cancelled before it was sent');
         }
-        const code = `sess:::interactive_execute(${rString(submission.id)}, ${rString(submission.code)}, jsonlite::fromJSON(${rString(JSON.stringify(submission.source ?? null))}, simplifyVector=FALSE))`;
+        const revision = jdvRoute?.revision();
+        const code = `sess:::interactive_execute(${rString(submission.id)}, ${rString(submission.code)}, jsonlite::fromJSON(${rString(JSON.stringify(submission.source ?? null))}, simplifyVector=FALSE)${revision === undefined ? '' : `, jdv_revision=${revision}`})`;
         this.started = false;
         this.execution = {
             submission: submission.id,
