@@ -3,6 +3,7 @@
 import {
     SESS_PROTOCOL_VERSION,
     type SessAttachJdv,
+    type SessAttachTools,
     acknowledgeSessAttach,
     isSessRequestId,
     rejectSessAttach,
@@ -267,6 +268,7 @@ interface PendingSessionAttachment {
     settled?: boolean;
 }
 const nativeJdvAttachments = new WeakMap<IpcSocket, SessAttachJdv>();
+const nativeToolAttachments = new WeakMap<IpcSocket, SessAttachTools>();
 const pendingSessionAttachments = new Map<string, PendingSessionAttachment>();
 function nativeJdvHostKey(connectionId: string): string {
     return `native:${connectionId}`;
@@ -4145,7 +4147,13 @@ async function handleAttach(message: Record<string, unknown>, socket: IpcSocket)
                 `Cannot attach R session ${sessionId}: this IPC connection is already bound to session ${boundSessionId}. Reconnect using a new IPC connection.`,
             );
         } else {
-            socket.write(acknowledgeSessAttach(id, nativeJdvAttachments.get(socket)));
+            socket.write(
+                acknowledgeSessAttach(
+                    id,
+                    nativeJdvAttachments.get(socket),
+                    nativeToolAttachments.get(socket),
+                ),
+            );
         }
         return;
     }
@@ -4178,6 +4186,9 @@ async function handleAttach(message: Record<string, unknown>, socket: IpcSocket)
     const selectedTerminal = window.activeTerminal;
 
     const jdv = await prepareNativeJdv(sessionId, hostKey, pendingAttachment);
+    const tools: SessAttachTools = {
+        consent_directory: (await ensureAttachToolConsentService()) || null,
+    };
     if (
         pendingSessionAttachments.get(sessionId) !== pendingAttachment ||
         !isLiveSessionSocket(socket) ||
@@ -4229,8 +4240,9 @@ async function handleAttach(message: Record<string, unknown>, socket: IpcSocket)
     socket._terminalLookup = new Promise<void>((resolve) => {
         lookupDone = resolve;
     });
-    socket.write(acknowledgeSessAttach(id, jdv));
+    socket.write(acknowledgeSessAttach(id, jdv, tools));
     nativeJdvAttachments.set(socket, jdv);
+    nativeToolAttachments.set(socket, tools);
     pendingAttachment.releaseHost = undefined;
     if (pendingAttachment.supersedes) {
         cancelSessionAttachment(pendingAttachment.supersedes);

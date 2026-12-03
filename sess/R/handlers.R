@@ -1499,6 +1499,16 @@ handle_dataview_dispose <- function(params) {
   }
 }
 
+# The consent directory of the host that accepted the latest attachment. NULL
+# means that host has no consent service, so View() does not offer to install.
+.set_jdv_consent_directory <- function(directory) {
+  config <- .sess_env$jdv_tools
+  if (!is.null(config)) {
+    config$consent_directory <- directory %||% ""
+    .sess_env$jdv_tools <- config
+  }
+}
+
 .jdv_tool_preparer <- function() {
   config <- .sess_env$jdv_tools
   if (is.null(config)) {

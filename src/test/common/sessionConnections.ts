@@ -86,8 +86,16 @@ function observeAttachReply(
 
 function attachJdv(reply: Record<string, unknown> | undefined): NonNullable<SessAttachJdv> {
     assert.strictEqual(reply?.jsonrpc, '2.0');
-    const result = reply?.result as { jdv?: SessAttachJdv } | undefined;
+    const result = reply?.result as
+        | { jdv?: SessAttachJdv; tools?: { consent_directory?: unknown } }
+        | undefined;
     assert.ok(result?.jdv, 'The native attach response should describe the jdv listener');
+    // A terminal that reattaches after a window reload takes the new host's consent directory.
+    const directory = result.tools?.consent_directory;
+    assert.ok(
+        directory === null || (typeof directory === 'string' && directory.length > 0),
+        'The native attach response should name the tool consent directory',
+    );
     return result.jdv;
 }
 
