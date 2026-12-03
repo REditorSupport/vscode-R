@@ -12,8 +12,12 @@ export type ToolConsentPolicy = 'always' | 'once';
 export type ToolConsentChoice = 'install' | 'notNow' | 'dontAskAgain' | 'dismiss';
 
 export interface ToolConsentSessionState {
-    /** Packages already offered under the `once` policy in this extension host. */
+    /** Packages whose `once` offer was decided in this extension host. */
     promptedPackages: Set<string>;
+    /** Packages whose `once` offer the user declined in this extension host. */
+    declinedPackages?: Set<string>;
+    /** Packages whose `once` prompt is open in this extension host. */
+    promptingPackages?: Set<string>;
 }
 
 export interface ToolPackagePlan {
@@ -111,8 +115,8 @@ export function parseToolConsentRequest(id: string, content: string): ToolConsen
 export class ToolConsentService {
     private readonly bridge: FileConsentService<ToolConsentRequest>;
     private running = false;
-    /** Packages whose once prompt is open. */
-    private readonly prompting = new Set<string>();
+    /** Once prompts this service has open, released when it stops. */
+    private readonly holds = new Set<Set<string>>();
     private markerTimer?: NodeJS.Timeout;
     private readonly jdvMarker?: string;
 
@@ -155,6 +159,12 @@ export class ToolConsentService {
 
     stop(): Promise<void> {
         this.running = false;
+        // Stopping answers open requests with cancel, so their prompts no
+        // longer hold the once offer, even before the user closes them.
+        for (const held of this.holds) {
+            this.release(held);
+        }
+        this.holds.clear();
         clearInterval(this.markerTimer);
         this.refreshJdvMarker();
         return this.bridge.stop();
@@ -187,14 +197,29 @@ export class ToolConsentService {
             return (
                 policy === 'always' ||
                 (this.options.isPromptEnabled(name) &&
-                    !this.options.sessionState.promptedPackages.has(name))
+                    !this.options.sessionState.promptedPackages.has(name) &&
+                    !this.prompting.has(name))
             );
         });
     }
 
+    private get prompting(): Set<string> {
+        return (this.options.sessionState.promptingPackages ??= new Set());
+    }
+
+    private get declined(): Set<string> {
+        return (this.options.sessionState.declinedPackages ??= new Set());
+    }
+
+    private release(held: Set<string>): void {
+        for (const name of held) {
+            this.prompting.delete(name);
+        }
+    }
+
     private async processRequest(
         request: ToolConsentRequest,
-        respond: (response: ConsentResponse) => Promise<void>,
+        respond: (response: ConsentResponse) => Promise<ConsentResponse>,
     ): Promise<void> {
         const names = request.packages.map((item) => item.name);
         const once = request.policy === 'once';
@@ -202,41 +227,42 @@ export class ToolConsentService {
             await respond('cancel');
             return;
         }
-        if (once && names.some((name) => this.prompting.has(name))) {
-            // The once prompt for this package is still open; this request is not decided.
-            await respond('cancel');
-            return;
-        }
         if (!this.canPrompt(names, request.policy)) {
-            // Already offered in this host, or the user asked not to be asked again.
-            await respond('decline');
+            // Only a refusal by the user, or a package that is never offered, is
+            // answered as one. A once prompt that is open, or an offer that was
+            // approved, leaves this undecided.
+            const refused = names.some(
+                (name) =>
+                    !isToolPackageName(name) ||
+                    (once && (!this.options.isPromptEnabled(name) || this.declined.has(name))),
+            );
+            await respond(refused ? 'decline' : 'cancel');
             return;
         }
-        // Holding the once slot while the prompt is shown keeps a second
-        // request from showing it again; an undecided prompt releases it.
-        const held = once
-            ? names.filter((name) => !this.options.sessionState.promptedPackages.has(name))
-            : [];
-        for (const name of held) {
-            this.options.sessionState.promptedPackages.add(name);
-        }
-        let response: ConsentResponse = 'cancel';
+        // The once offer is held while its prompt is open, so another request
+        // in this host does not show it again.
+        const held = new Set(once ? names : []);
         for (const name of held) {
             this.prompting.add(name);
         }
+        this.holds.add(held);
+        let published: ConsentResponse = 'cancel';
         try {
-            response = await this.decide(request, names, once);
+            published = await respond(await this.decide(request, names, once));
         } finally {
-            for (const name of held) {
-                this.prompting.delete(name);
+            if (this.holds.delete(held)) {
+                this.release(held);
             }
-            if (response === 'cancel') {
+            // The offer is used up only by the decision that R received.
+            if (published !== 'cancel') {
                 for (const name of held) {
-                    this.options.sessionState.promptedPackages.delete(name);
+                    this.options.sessionState.promptedPackages.add(name);
+                    if (published === 'decline') {
+                        this.declined.add(name);
+                    }
                 }
             }
         }
-        await respond(response);
     }
 
     private async decide(

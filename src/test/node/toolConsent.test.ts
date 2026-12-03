@@ -300,6 +300,92 @@ suite('managed package consent bridge', () => {
         );
     });
 
+    test('a once prompt open in one window leaves the request of another undecided', async () => {
+        let finishPrompt!: (value: ToolConsentChoice) => void;
+        const first = service(
+            () =>
+                new Promise((resolve) => {
+                    finishPrompt = resolve;
+                }),
+        );
+        const otherDirectory = path.join(directory, 'other-window');
+        await fs.mkdir(otherDirectory);
+        const second = service(undefined, otherDirectory);
+        await first.start();
+        await second.start();
+        await writeRequest('1'.repeat(32), 'once');
+        while (prompts.length === 0) {
+            await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+        // The other window shares this host's once offers, but the user has
+        // not decided this one yet, so R must not remember a refusal.
+        assert.strictEqual(
+            await answerFor('2'.repeat(32), 'once', 'jgd', otherDirectory),
+            'cancel\n',
+        );
+        assert.strictEqual(prompts.length, 1);
+        finishPrompt('dismiss');
+        assert.strictEqual(
+            await waitForFile(path.join(directory, `${'1'.repeat(32)}.response`)),
+            'cancel\n',
+        );
+        // A prompt closed without a choice frees the offer for every window.
+        choice = 'notNow';
+        assert.strictEqual(
+            await answerFor('3'.repeat(32), 'once', 'jgd', otherDirectory),
+            'decline\n',
+        );
+        assert.strictEqual(prompts.length, 2);
+        // After the user's refusal, every window answers decline.
+        assert.strictEqual(await answerFor('4'.repeat(32), 'once', 'jgd'), 'decline\n');
+        assert.strictEqual(prompts.length, 2);
+    });
+
+    test('an approval that R does not receive leaves the once offer unused', async () => {
+        let finishPrompt!: (value: ToolConsentChoice) => void;
+        const broker = service(
+            () =>
+                new Promise((resolve) => {
+                    finishPrompt = resolve;
+                }),
+        );
+        await broker.start();
+        const id = '5'.repeat(32);
+        await writeRequest(id, 'once');
+        while (prompts.length === 0) {
+            await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+        await fs.writeFile(
+            path.join(directory, `${id}.request`),
+            requestContent(id, 'once', '1.3.0'),
+        );
+        finishPrompt('install');
+        assert.strictEqual(await waitForFile(path.join(directory, `${id}.response`)), 'cancel\n');
+        assert.strictEqual(sessionState.promptedPackages.size, 0);
+        assert.strictEqual(broker.canPrompt(['jgd'], 'once'), true);
+    });
+
+    test('stopping frees the once offer while its prompt is still open', async () => {
+        const first = service(() => new Promise<ToolConsentChoice>(() => undefined));
+        const otherDirectory = path.join(directory, 'next-window');
+        await fs.mkdir(otherDirectory);
+        const second = service(undefined, otherDirectory);
+        await first.start();
+        await second.start();
+        await writeRequest('6'.repeat(32), 'once');
+        while (prompts.length === 0) {
+            await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+        assert.strictEqual(second.canPrompt(['jgd'], 'once'), false);
+        await first.stop();
+        assert.strictEqual(
+            await waitForFile(path.join(directory, `${'6'.repeat(32)}.response`)),
+            'cancel\n',
+        );
+        // The dialog never closed, yet the window that took over may offer again.
+        assert.strictEqual(second.canPrompt(['jgd'], 'once'), true);
+    });
+
     test('a failed automatic dismissal save never grants installation', async () => {
         failPreferenceSave = true;
         choice = 'dontAskAgain';
@@ -397,8 +483,9 @@ suite('managed package consent bridge', () => {
             prompts.map((request) => request.packages[0].name),
             ['jgd', 'rstudioapi'],
         );
-        // Each package is offered once per host session.
-        assert.strictEqual(await answerFor('e'.repeat(32), 'once', 'rstudioapi'), 'decline\n');
+        // Each package is offered once per host session. An offer that was
+        // approved is not repeated, but that is not the user's refusal.
+        assert.strictEqual(await answerFor('e'.repeat(32), 'once', 'rstudioapi'), 'cancel\n');
         assert.strictEqual(await answerFor('f'.repeat(32), 'once', 'jgd'), 'decline\n');
         assert.strictEqual(prompts.length, 2);
         assert.deepStrictEqual([...sessionState.promptedPackages].sort(), ['jgd', 'rstudioapi']);

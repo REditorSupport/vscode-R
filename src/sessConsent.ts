@@ -54,7 +54,7 @@ export class SessConsentService {
 
     private async processRequest(
         request: SessConsentRequest,
-        respond: (response: ConsentResponse) => Promise<void>,
+        respond: (response: ConsentResponse) => Promise<unknown>,
     ): Promise<void> {
         if (request.revision !== this.options.expectedRevision || !this.options.isEnabled()) {
             await respond('decline');

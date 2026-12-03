@@ -15,9 +15,10 @@ export interface FileConsentServiceOptions<Request> {
     maxBytes: number;
     isEnabled: () => boolean;
     parseRequest: (id: string, content: string) => Request;
+    /** `respond` resolves to the response actually published, which can differ from the one given. */
     processRequest: (
         request: Request,
-        respond: (response: ConsentResponse) => Promise<void>,
+        respond: (response: ConsentResponse) => Promise<ConsentResponse>,
     ) => Promise<void>;
     intervalMs?: number;
     /**
@@ -34,7 +35,7 @@ export class FileConsentService<Request> {
     private readonly pending = new Map<string, Promise<void>>();
     private readonly seen = new Set<string>();
     private readonly contents = new Map<string, string>();
-    private readonly responses = new Set<string>();
+    private readonly responses = new Map<string, Promise<ConsentResponse>>();
     private readonly activeWrites = new Set<Promise<void>>();
 
     constructor(private readonly options: FileConsentServiceOptions<Request>) {}
@@ -155,25 +156,25 @@ export class FileConsentService<Request> {
         }
     }
 
-    private async respond(id: string, response: ConsentResponse): Promise<void> {
-        if (this.responses.has(id)) {
-            return;
+    /** Publishes the first response for a request and resolves to what was published. */
+    private respond(id: string, response: ConsentResponse): Promise<ConsentResponse> {
+        const existing = this.responses.get(id);
+        if (existing) {
+            return existing;
         }
-        this.responses.add(id);
         const write = this.publishResponse(id, response, this.contents.get(id));
-        this.activeWrites.add(write);
-        try {
-            await write;
-        } finally {
-            this.activeWrites.delete(write);
-        }
+        this.responses.set(id, write);
+        const tracked = write.then(() => undefined);
+        this.activeWrites.add(tracked);
+        void tracked.finally(() => this.activeWrites.delete(tracked));
+        return write;
     }
 
     private async publishResponse(
         id: string,
         response: ConsentResponse,
         expectedContent: string | undefined,
-    ): Promise<void> {
+    ): Promise<ConsentResponse> {
         const finalPath = path.join(this.options.directory, `${id}.response`);
         const temporaryPath = path.join(
             this.options.directory,
@@ -198,7 +199,8 @@ export class FileConsentService<Request> {
                 }
             }
             if (!publish) {
-                await fs.writeFile(temporaryPath, `${this.undecided}\n`, {
+                response = this.undecided;
+                await fs.writeFile(temporaryPath, `${response}\n`, {
                     encoding: 'utf8',
                     mode: 0o600,
                 });
@@ -206,8 +208,11 @@ export class FileConsentService<Request> {
             }
             fsSync.renameSync(temporaryPath, finalPath);
             await this.setOwnerOnlyPermissions(finalPath, 0o600);
+            return response;
         } catch {
             await fs.rm(temporaryPath, { force: true }).catch(() => undefined);
+            // Nothing was published; R gives up when its wait ends.
+            return this.undecided;
         }
     }
 
