@@ -238,6 +238,7 @@ suite('managed package consent bridge', () => {
             await waitForFile(path.join(directory, `${firstId}.response`)),
             'decline\n',
         );
+        await settled();
         assert.deepStrictEqual([...dismissed], ['jgd']);
         assert.strictEqual(broker.canPrompt(['jgd'], 'once'), false);
         assert.strictEqual(broker.canPrompt(['jgd'], 'always'), true);
@@ -364,6 +365,7 @@ suite('managed package consent bridge', () => {
         );
         finishPrompt('install');
         assert.strictEqual(await waitForFile(path.join(directory, `${id}.response`)), 'cancel\n');
+        await settled();
         assert.strictEqual(sessionState.promptedPackages.size, 0);
         assert.strictEqual(broker.canPrompt(['jgd'], 'once'), true);
     });
@@ -398,6 +400,7 @@ suite('managed package consent bridge', () => {
             await waitForFile(path.join(directory, `${'6'.repeat(32)}.response`)),
             'cancel\n',
         );
+        await settled();
         // The dialog never closed, yet the window that took over may offer again.
         assert.strictEqual(second.canPrompt(['jgd'], 'once'), true);
         await writeRequest('7'.repeat(32), 'once', undefined, otherDirectory);
@@ -491,6 +494,7 @@ suite('managed package consent bridge', () => {
         await broker.stop();
         finishPrompt('dontAskAgain');
         assert.strictEqual(await waitForFile(path.join(directory, `${id}.response`)), 'cancel\n');
+        await settled();
         await new Promise((resolve) => setTimeout(resolve, 50));
         assert.strictEqual(dismissed.size, 0);
     });
@@ -503,6 +507,7 @@ suite('managed package consent bridge', () => {
         const id = '9'.repeat(32);
         await writeRequest(id, 'once');
         assert.strictEqual(await waitForFile(path.join(directory, `${id}.response`)), 'decline\n');
+        await settled();
         assert.strictEqual(prompts.length, 1);
         assert.strictEqual(dismissed.size, 0);
     });
