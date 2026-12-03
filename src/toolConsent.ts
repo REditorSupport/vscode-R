@@ -111,6 +111,8 @@ export function parseToolConsentRequest(id: string, content: string): ToolConsen
 export class ToolConsentService {
     private readonly bridge: FileConsentService<ToolConsentRequest>;
     private running = false;
+    /** Packages whose once prompt is open. */
+    private readonly prompting = new Set<string>();
     private markerTimer?: NodeJS.Timeout;
     private readonly jdvMarker?: string;
 
@@ -129,6 +131,7 @@ export class ToolConsentService {
             isEnabled: options.isEnabled,
             parseRequest: parseToolConsentRequest,
             processRequest: (request, respond) => this.processRequest(request, respond),
+            undecided: 'cancel',
         });
     }
 
@@ -195,24 +198,60 @@ export class ToolConsentService {
     ): Promise<void> {
         const names = request.packages.map((item) => item.name);
         const once = request.policy === 'once';
+        if (!this.running || !this.options.isEnabled()) {
+            await respond('cancel');
+            return;
+        }
+        if (once && names.some((name) => this.prompting.has(name))) {
+            // The once prompt for this package is still open; this request is not decided.
+            await respond('cancel');
+            return;
+        }
         if (!this.canPrompt(names, request.policy)) {
+            // Already offered in this host, or the user asked not to be asked again.
             await respond('decline');
             return;
         }
-        if (once) {
-            for (const name of names) {
-                this.options.sessionState.promptedPackages.add(name);
+        // Holding the once slot while the prompt is shown keeps a second
+        // request from showing it again; an undecided prompt releases it.
+        const held = once
+            ? names.filter((name) => !this.options.sessionState.promptedPackages.has(name))
+            : [];
+        for (const name of held) {
+            this.options.sessionState.promptedPackages.add(name);
+        }
+        let response: ConsentResponse = 'cancel';
+        for (const name of held) {
+            this.prompting.add(name);
+        }
+        try {
+            response = await this.decide(request, names, once);
+        } finally {
+            for (const name of held) {
+                this.prompting.delete(name);
+            }
+            if (response === 'cancel') {
+                for (const name of held) {
+                    this.options.sessionState.promptedPackages.delete(name);
+                }
             }
         }
+        await respond(response);
+    }
+
+    private async decide(
+        request: ToolConsentRequest,
+        names: string[],
+        once: boolean,
+    ): Promise<ConsentResponse> {
         let choice: ToolConsentChoice = 'dismiss';
         try {
             choice = await this.options.prompt(request);
         } catch {
             choice = 'dismiss';
         }
-        if (!this.running || !this.options.isEnabled()) {
-            await respond('decline');
-            return;
+        if (!this.running || !this.options.isEnabled() || choice === 'dismiss') {
+            return 'cancel';
         }
         if (once && choice === 'dontAskAgain') {
             try {
@@ -220,11 +259,9 @@ export class ToolConsentService {
                     await this.options.rememberPromptDismissal(name);
                 }
             } catch {
-                await respond('decline');
-                return;
+                // The user still declined this request.
             }
         }
-        const accepted = choice === 'install' && this.running && this.options.isEnabled();
-        await respond(accepted ? 'approve' : 'decline');
+        return choice === 'install' ? 'approve' : 'decline';
     }
 }

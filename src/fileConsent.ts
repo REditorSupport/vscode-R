@@ -3,7 +3,11 @@ import * as fsSync from 'node:fs';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';
 
-export type ConsentResponse = 'approve' | 'decline';
+/**
+ * `decline` is the user's refusal. `cancel` ends a request that was never
+ * decided, for example because the service stopped, so it is not remembered.
+ */
+export type ConsentResponse = 'approve' | 'decline' | 'cancel';
 
 export interface FileConsentServiceOptions<Request> {
     directory: string;
@@ -16,6 +20,11 @@ export interface FileConsentServiceOptions<Request> {
         respond: (response: ConsentResponse) => Promise<void>,
     ) => Promise<void>;
     intervalMs?: number;
+    /**
+     * Written when a request ends without a decision. Readers that only
+     * understand approve and decline keep the default, `decline`.
+     */
+    undecided?: 'decline' | 'cancel';
 }
 
 /** Polls a private request directory and publishes a single-use decision. */
@@ -29,6 +38,10 @@ export class FileConsentService<Request> {
     private readonly activeWrites = new Set<Promise<void>>();
 
     constructor(private readonly options: FileConsentServiceOptions<Request>) {}
+
+    private get undecided(): ConsentResponse {
+        return this.options.undecided ?? 'decline';
+    }
 
     async start(): Promise<void> {
         if (!this.stopped) {
@@ -48,7 +61,7 @@ export class FileConsentService<Request> {
             clearInterval(this.timer);
             this.timer = undefined;
         }
-        await Promise.all([...this.pending.keys()].map((id) => this.respond(id, 'decline')));
+        await Promise.all([...this.pending.keys()].map((id) => this.respond(id, this.undecided)));
         await Promise.all(this.activeWrites);
         this.seen.clear();
     }
@@ -101,30 +114,30 @@ export class FileConsentService<Request> {
             content = await this.readBoundedRequest(requestPath);
         } catch {
             if (!this.stopped) {
-                await this.respond(id, 'decline');
+                await this.respond(id, this.undecided);
             }
             return;
         }
         this.contents.set(id, content);
         if (this.stopped) {
-            await this.respond(id, 'decline');
+            await this.respond(id, this.undecided);
             return;
         }
         let request: Request;
         try {
             request = this.options.parseRequest(id, content);
         } catch {
-            await this.respond(id, 'decline');
+            await this.respond(id, this.undecided);
             return;
         }
         if (!this.options.isEnabled()) {
-            await this.respond(id, 'decline');
+            await this.respond(id, this.undecided);
             return;
         }
         try {
             await this.options.processRequest(request, (response) => this.respond(id, response));
         } catch {
-            await this.respond(id, 'decline');
+            await this.respond(id, this.undecided);
         }
     }
 
@@ -175,7 +188,7 @@ export class FileConsentService<Request> {
             await this.setOwnerOnlyPermissions(temporaryPath, 0o600);
             const requestPath = path.join(this.options.directory, `${id}.request`);
             let publish =
-                response === 'decline' ||
+                response !== 'approve' ||
                 (!this.stopped && this.options.isEnabled() && fsSync.existsSync(requestPath));
             if (publish && response === 'approve' && expectedContent !== undefined) {
                 try {
@@ -185,7 +198,10 @@ export class FileConsentService<Request> {
                 }
             }
             if (!publish) {
-                await fs.writeFile(temporaryPath, 'decline\n', { encoding: 'utf8', mode: 0o600 });
+                await fs.writeFile(temporaryPath, `${this.undecided}\n`, {
+                    encoding: 'utf8',
+                    mode: 0o600,
+                });
                 await this.setOwnerOnlyPermissions(temporaryPath, 0o600);
             }
             fsSync.renameSync(temporaryPath, finalPath);

@@ -117,6 +117,11 @@
         on_decline()
         return(FALSE)
       }
+      # The request ended undecided, for example because VS Code stopped the
+      # consent service or the user closed the prompt; a later one may ask again.
+      if (identical(response, "cancel")) {
+        return(FALSE)
+      }
       stop("Invalid response to the managed tool consent request.", call. = FALSE)
     }
     if (Sys.time() >= deadline) {

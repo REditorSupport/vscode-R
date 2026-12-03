@@ -283,10 +283,11 @@ suite('managed package consent bridge', () => {
         }
         assert.strictEqual(prompts.length, 1);
         const promptedId = prompts[0].id;
+        // The other request is not refused: it was never shown.
         const declinedId = promptedId === firstId ? secondId : firstId;
         assert.strictEqual(
             await waitForFile(path.join(directory, `${declinedId}.response`)),
-            'decline\n',
+            'cancel\n',
         );
         await fs.writeFile(
             path.join(directory, `${promptedId}.request`),
@@ -295,7 +296,7 @@ suite('managed package consent bridge', () => {
         finishPrompt('install');
         assert.strictEqual(
             await waitForFile(path.join(directory, `${promptedId}.response`)),
-            'decline\n',
+            'cancel\n',
         );
     });
 
@@ -322,12 +323,14 @@ suite('managed package consent bridge', () => {
             await broker.start();
             const id = String(index + 1).repeat(32);
             await writeRequest(id, 'once', undefined, hostDirectory);
-            const expected = result === 'install' ? 'approve\n' : 'decline\n';
+            const expected = { install: 'approve\n', notNow: 'decline\n', dismiss: 'cancel\n' };
             assert.strictEqual(
                 await waitForFile(path.join(hostDirectory, `${id}.response`)),
-                expected,
+                expected[result],
             );
             assert.strictEqual(dismissed.size, 0);
+            // A prompt closed without a choice may be shown again in this host.
+            assert.strictEqual(sessionState.promptedPackages.size, result === 'dismiss' ? 0 : 1);
         }
     });
 
@@ -363,7 +366,8 @@ suite('managed package consent bridge', () => {
         await started;
         await broker.stop();
         finishPrompt('install');
-        assert.strictEqual(await waitForFile(path.join(directory, `${id}.response`)), 'decline\n');
+        // Stopping is not the user's refusal, so R may offer again later.
+        assert.strictEqual(await waitForFile(path.join(directory, `${id}.response`)), 'cancel\n');
         assert.strictEqual(prompts.length, 1);
         assert.strictEqual(dismissals, 0);
     });
