@@ -4096,7 +4096,8 @@ async function handleAttach(message: Record<string, unknown>, socket: IpcSocket)
     if (protocolVersion !== SESS_PROTOCOL_VERSION) {
         const found = protocolVersion === undefined ? 'missing' : JSON.stringify(protocolVersion);
         reject(
-            `Cannot attach R session: unsupported sess protocol version ${found}; this extension requires protocol version ${SESS_PROTOCOL_VERSION}.`,
+            `Cannot attach R session: unsupported sess protocol version ${found}; this extension requires protocol version ${SESS_PROTOCOL_VERSION}. ` +
+                'Restart R terminals that VS Code started; in other R consoles, update sess to a version that supports this protocol.',
         );
         return;
     }

@@ -1875,6 +1875,11 @@ suite('Session Communication', () => {
                 String(showError.firstCall.args[0]),
                 /unsupported sess protocol version 1; this extension requires protocol version 3/,
             );
+            // An R process that predates the update is told how to recover.
+            assert.match(
+                String(showError.firstCall.args[0]),
+                /Restart R terminals that VS Code started/,
+            );
             assert.notStrictEqual(session.activeSession?.sessionId, 'legacy-session');
         } finally {
             client.destroy();
