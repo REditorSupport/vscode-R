@@ -283,6 +283,21 @@ local({
       stopifnot(grepl('"method":"dataview"', payload, fixed = TRUE))
       return(invisible())
     }
+    if (mode == "route_lost") {
+      # The listener goes away while View() evaluates its argument, so jdv is
+      # not offered even though the route was there when View() began.
+      child <- responder(consent, "approve", log)
+      View(
+        local({
+          state$attach_jdv <- NULL
+          root_value
+        }),
+        title = "route lost"
+      )
+      stopifnot(!isNamespaceLoaded("jdv"), getOption("test.jdv.plans") == 0L)
+      stopifnot(!file.exists(log), !length(list.files(consent)))
+      return(invisible())
+    }
     if (mode == "first_view") {
       # The first direct View() loads an installed jdv before forcing its
       # argument, so it follows the variable without installing anything.
@@ -379,6 +394,7 @@ local({
     "compatible",
     "first_view",
     "no_route",
+    "route_lost",
     "arrow",
     "detached"
   )) {

@@ -591,12 +591,11 @@ connect <- function(
   }
   if ("tools" %in% names(result)) {
     tools <- result[["tools"]]
+    if (!.ipc_json_object(tools) || !"consent_directory" %in% names(tools)) {
+      return(FALSE)
+    }
     directory <- tools[["consent_directory"]]
-    if (
-      !.ipc_json_object(tools) ||
-        !"consent_directory" %in% names(tools) ||
-        !(is.null(directory) || .ipc_json_string(directory))
-    ) {
+    if (!(is.null(directory) || .ipc_json_string(directory))) {
       return(FALSE)
     }
   }

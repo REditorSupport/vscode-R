@@ -4,6 +4,8 @@ expect_true(sess:::.valid_attach_result(list(jdv = NULL, tools = list(consent_di
 expect_true(sess:::.valid_attach_result(list(jdv = NULL, tools = list(consent_directory = NULL))))
 expect_false(sess:::.valid_attach_result(list(jdv = NULL, tools = list())))
 expect_false(sess:::.valid_attach_result(list(jdv = NULL, tools = list(consent_directory = 1L))))
+expect_false(sess:::.valid_attach_result(list(jdv = NULL, tools = TRUE)))
+expect_false(sess:::.valid_attach_result(list(jdv = NULL, tools = "/c")))
 
 local({
   if (!requireNamespace("processx", quietly = TRUE) || .Platform$OS.type == "windows") {

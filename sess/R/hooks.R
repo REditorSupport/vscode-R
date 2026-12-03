@@ -153,8 +153,11 @@ runtime_start <- function(
         jdv_enabled &&
         (!arrow || requireNamespace("nanoarrow", quietly = TRUE))
     ) {
-      # Install jdv only after the value passes the Arrow eligibility check.
-      can_install <- is.null(.sess_env$view_owner) && !isTRUE(.sess_env$answering_request)
+      # Install jdv only after the value passes the Arrow eligibility check, and
+      # while there is still a listener: evaluating x can take a while.
+      can_install <- is.null(.sess_env$view_owner) &&
+        !isTRUE(.sess_env$answering_request) &&
+        !is.null(.jdv_route_address())
       if (
         .jdv_supported(prepare = prepare) ||
           (can_install && .jdv_supported(install = TRUE, prepare = prepare))
