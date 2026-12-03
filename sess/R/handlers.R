@@ -374,13 +374,17 @@ listview_navigation <- function(location) {
   )
 }
 
-handle_listview_navigate <- function(view_id, path = list()) {
+# `open_view = FALSE` comes from an Interactive window that does not control the
+# session: it may move within a list but not open a viewer, which would open at
+# the controlling window's jdv listener.
+handle_listview_navigate <- function(view_id, path = list(), open_view = TRUE) {
   state <- dataview_get_state(view_id)
   if (!identical(state$type, "list")) {
     stop("Not a list view")
   }
   location <- listview_location(state, path)
   if (dataview_is_table(location$data)) {
+    listview_require_open(open_view)
     return(workspace_show_view(location$data, location$title, state$owner %||% state$title))
   }
   if (!listview_supported(location$data)) {
@@ -670,7 +674,7 @@ get_workspace_children <- function(name = NULL, path = list(), start = 1L, view_
   )
 }
 
-handle_listview_view <- function(view_id, index, path = list()) {
+handle_listview_view <- function(view_id, index, path = list(), open_view = TRUE) {
   state <- .sess_env$dataviews[[as.character(view_id)]]
   if (is.null(state) || !identical(state$type, "list")) {
     return(FALSE)
@@ -683,7 +687,14 @@ handle_listview_view <- function(view_id, index, path = list()) {
   if (listview_supported(location$data)) {
     return(listview_navigation(location))
   }
+  listview_require_open(open_view)
   workspace_show_view(location$data, location$title, state$owner %||% state$title)
+}
+
+listview_require_open <- function(open_view) {
+  if (!isTRUE(open_view)) {
+    stop("Take control of this session to open this item.", call. = FALSE)
+  }
 }
 
 # Hover and completion for the socket session. Requests are resolved with the

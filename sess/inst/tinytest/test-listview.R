@@ -102,6 +102,34 @@ local({
   expect_equal(back$title, root)
   expect_equal(back$path, list())
   expect_length(runtime$dataviews, 2L)
+
+  # An Interactive window without control moves within the list, but does not
+  # open a viewer, which would appear at the controlling window.
+  observed <- request(
+    "listview_view",
+    list(view_id = list_id, index = 1L, path = list(1L), open_view = FALSE)
+  )
+  expect_equal(observed$title, paste0(root, "$a$b"))
+  refused <- function(method, params) {
+    # The handler error is also reported as a warning.
+    suppressWarnings(sess:::dispatch_message(as.character(jsonlite::toJSON(
+      list(jsonrpc = "2.0", id = "list-test", method = method, params = params),
+      auto_unbox = TRUE
+    ))))
+    replies <- Filter(function(message) identical(message$id, "list-test"), read_messages())
+    expect_length(replies, 1L)
+    replies[[1L]]$error$message %||% ""
+  }
+  views <- runtime$dataviews
+  expect_true(grepl(
+    "Take control",
+    refused("listview_view", list(view_id = list_id, index = 2L, path = list(), open_view = FALSE))
+  ))
+  expect_true(grepl(
+    "Take control",
+    refused("listview_navigate", list(view_id = list_id, path = list(2L), open_view = FALSE))
+  ))
+  expect_identical(runtime$dataviews, views)
   expect_true(request("workspace_view", list(name = root)))
   expect_identical(id("list"), list_id)
   expect_identical(runtime$dataviews[[list_id]]$data, x)

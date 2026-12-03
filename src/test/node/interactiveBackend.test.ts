@@ -1292,6 +1292,30 @@ suite('Interactive backend contract', function () {
             assert.strictEqual(requests[0].current, undefined);
             await client.request('inspect', { method: 'workspace_view', params: { name: 'x' } });
             assert.strictEqual(requests[2].current?.(), true);
+
+            // An observer opens no Workspace item, with or without a path.
+            await assert.rejects(
+                observer.request('inspect', { method: 'workspace_view', params: { name: 'x' } }),
+                /observing/,
+            );
+            // It moves within a list view, but R is told not to open a viewer,
+            // whatever the window asked for, and the request never lapses.
+            for (const method of ['listview_view', 'listview_navigate']) {
+                await observer.request('inspect', {
+                    method,
+                    params: { view_id: 'v', index: 1, open_view: true },
+                });
+                const sent = requests.pop()!;
+                assert.strictEqual(sent.params.open_view, false, method);
+                assert.strictEqual(sent.current, undefined, method);
+                await client.request('inspect', {
+                    method,
+                    params: { view_id: 'v', index: 1, open_view: false },
+                });
+                const opened = requests.pop()!;
+                assert.strictEqual(opened.params.open_view, true, method);
+                assert.strictEqual(opened.current?.(), true, method);
+            }
         } finally {
             observer.close();
         }
@@ -2194,10 +2218,18 @@ suite('Interactive backend contract', function () {
             assert.strictEqual(requests.length, 0);
             routeAccepted = true;
 
-            // Other inspections do not wait for the route.
+            // Other inspections do not wait for the route, nor does a list
+            // view request that R must not answer with a viewer.
             pendingRoute();
             assert.strictEqual(
                 await backend.inspect({ method: 'workspace', params: {} }),
+                'opened',
+            );
+            assert.strictEqual(
+                await backend.inspect({
+                    method: 'listview_navigate',
+                    params: { view_id: 'v', open_view: false },
+                }),
                 'opened',
             );
             route!.resolve();

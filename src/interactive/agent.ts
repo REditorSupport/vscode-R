@@ -14,7 +14,7 @@ import {
     DispatchNotSentError,
     SessionBackend,
     StopRefusedError,
-    VIEWER_OPENING_METHODS,
+    opensViewer,
     inspectionMethod,
 } from './backend';
 import {
@@ -441,8 +441,12 @@ export class SessionAgent {
         this.leaseTimer.unref();
     }
 
+    private controls(client: Client): boolean {
+        return !!this.lease && this.lease.client === client.id && this.lease.until >= Date.now();
+    }
+
     private requireControl(client: Client): void {
-        if (!this.lease || this.lease.client !== client.id || this.lease.until < Date.now()) {
+        if (!this.controls(client)) {
             throw new Error(
                 'This window is observing the session. Take control before changing it.',
             );
@@ -718,16 +722,18 @@ export class SessionAgent {
                 // Opening a viewer and closing a handle change what every client
                 // of the session sees, while reading a page does not.
                 const inspectionParams = object(params.params ?? {});
-                const workspaceOpen =
-                    method === 'workspace_view' &&
-                    Array.isArray(inspectionParams.path) &&
-                    inspectionParams.path.length > 0;
                 if (
-                    workspaceOpen ||
+                    method === 'workspace_view' ||
                     method === 'jdv_open_viewer' ||
                     method === 'jdv_handle_close'
                 ) {
                     this.requireControl(client);
+                }
+                if (method === 'listview_view' || method === 'listview_navigate') {
+                    // Moving within a list is a read, but reaching a table opens a
+                    // viewer at the controlling window's route, so R opens one only
+                    // for the window in control. This does not renew the lease.
+                    inspectionParams.open_view = this.controls(client);
                 }
                 if (this.current) {
                     // A cleared output must not keep its value alive. R releases
@@ -751,7 +757,7 @@ export class SessionAgent {
                     method,
                     params: inspectionParams,
                     timeout: 5000,
-                    current: VIEWER_OPENING_METHODS.has(method)
+                    current: opensViewer(method, inspectionParams)
                         ? () => this.leaseRevision === leaseRevision
                         : undefined,
                 });

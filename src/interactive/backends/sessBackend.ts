@@ -15,7 +15,7 @@ import {
     ResizePlotRequest,
     SessionBackend,
     socketInspectionMethod,
-    VIEWER_OPENING_METHODS,
+    opensViewer,
 } from '../backend';
 import { SessBridge } from './sessBridge';
 import { SessGraphics } from './sessGraphics';
@@ -252,7 +252,7 @@ export class SessBackend implements SessionBackend {
         }
     }
     async inspect(request: InspectionRequest): Promise<unknown> {
-        if (VIEWER_OPENING_METHODS.has(request.method)) {
+        if (opensViewer(request.method, request.params)) {
             // These open a viewer at the route R has applied, so they first
             // wait for R to apply the latest one. Over arf they run
             // independently of the sess socket, and over the socket a route
