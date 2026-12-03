@@ -366,10 +366,23 @@ suite('managed package consent bridge', () => {
     });
 
     test('stopping frees the once offer while its prompt is still open', async () => {
-        const first = service(() => new Promise<ToolConsentChoice>(() => undefined));
+        let finishFirst!: (value: ToolConsentChoice) => void;
+        const first = service(
+            () =>
+                new Promise<ToolConsentChoice>((resolve) => {
+                    finishFirst = resolve;
+                }),
+        );
         const otherDirectory = path.join(directory, 'next-window');
         await fs.mkdir(otherDirectory);
-        const second = service(undefined, otherDirectory);
+        let finishSecond!: (value: ToolConsentChoice) => void;
+        const second = service(
+            () =>
+                new Promise<ToolConsentChoice>((resolve) => {
+                    finishSecond = resolve;
+                }),
+            otherDirectory,
+        );
         await first.start();
         await second.start();
         await writeRequest('6'.repeat(32), 'once');
@@ -384,6 +397,50 @@ suite('managed package consent bridge', () => {
         );
         // The dialog never closed, yet the window that took over may offer again.
         assert.strictEqual(second.canPrompt(['jgd'], 'once'), true);
+        await writeRequest('7'.repeat(32), 'once', undefined, otherDirectory);
+        while (prompts.length === 1) {
+            await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+        // Control comes back and the stale dialog is answered: the choice is ignored.
+        await first.start();
+        finishFirst('dontAskAgain');
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        assert.strictEqual(dismissed.size, 0);
+        assert.ok(sessionState.promptingPackages?.has('jgd'));
+        assert.strictEqual(sessionState.promptedPackages.size, 0);
+        finishSecond('install');
+        assert.strictEqual(
+            await waitForFile(path.join(otherDirectory, `${'7'.repeat(32)}.response`)),
+            'approve\n',
+        );
+        assert.deepStrictEqual([...sessionState.promptedPackages], ['jgd']);
+    });
+
+    test('stopping while an answer is published keeps the once offer taken', async () => {
+        let finishPrompt!: (value: ToolConsentChoice) => void;
+        const broker = service(
+            () =>
+                new Promise<ToolConsentChoice>((resolve) => {
+                    finishPrompt = resolve;
+                }),
+        );
+        await broker.start();
+        const id = '8'.repeat(32);
+        await writeRequest(id, 'once');
+        while (prompts.length === 0) {
+            await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+        finishPrompt('notNow');
+        // The refusal is now being written; stopping must not free the offer
+        // before it is recorded, or another window could show it again.
+        await new Promise((resolve) => setImmediate(resolve));
+        const stopped = broker.stop();
+        const state = sessionState;
+        assert.ok(state.promptingPackages?.has('jgd') || state.promptedPackages.has('jgd'));
+        await stopped;
+        assert.strictEqual(await waitForFile(path.join(directory, `${id}.response`)), 'decline\n');
+        assert.ok(state.promptedPackages.has('jgd'));
+        assert.ok(!state.promptingPackages?.has('jgd'));
     });
 
     test('a failed automatic dismissal save never grants installation', async () => {

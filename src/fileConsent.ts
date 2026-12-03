@@ -207,7 +207,8 @@ export class FileConsentService<Request> {
                 await this.setOwnerOnlyPermissions(temporaryPath, 0o600);
             }
             fsSync.renameSync(temporaryPath, finalPath);
-            await this.setOwnerOnlyPermissions(finalPath, 0o600);
+            // R can read the answer from here on; the file already had these permissions.
+            await this.setOwnerOnlyPermissions(finalPath, 0o600).catch(() => undefined);
             return response;
         } catch {
             await fs.rm(temporaryPath, { force: true }).catch(() => undefined);

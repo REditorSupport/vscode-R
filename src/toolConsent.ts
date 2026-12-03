@@ -111,12 +111,21 @@ export function parseToolConsentRequest(id: string, content: string): ToolConsen
     return { id, runtime, policy, packages };
 }
 
+interface ConsentHold {
+    /** Once offers held while this request is decided. */
+    names: Set<string>;
+    /** Whether the answer is being published; a stop no longer ends the request then. */
+    publishing: boolean;
+    /** Whether a stop ended this request before it was answered. */
+    stopped: boolean;
+}
+
 /** Bridges a fixed R package plan to a one-time VS Code decision. Use a directory dedicated to this service. */
 export class ToolConsentService {
     private readonly bridge: FileConsentService<ToolConsentRequest>;
     private running = false;
-    /** Once prompts this service has open, released when it stops. */
-    private readonly holds = new Set<Set<string>>();
+    /** Requests this service is deciding, with the once offers they hold. */
+    private readonly holds = new Set<ConsentHold>();
     private markerTimer?: NodeJS.Timeout;
     private readonly jdvMarker?: string;
 
@@ -159,12 +168,17 @@ export class ToolConsentService {
 
     stop(): Promise<void> {
         this.running = false;
-        // Stopping answers open requests with cancel, so their prompts no
-        // longer hold the once offer, even before the user closes them.
-        for (const held of this.holds) {
-            this.release(held);
+        // Stopping answers a request whose prompt is open with cancel, so it
+        // gives up its once offer at once, and the user's later choice in that
+        // prompt has no effect. A request already publishing its answer keeps
+        // the offer until that answer is recorded.
+        for (const hold of this.holds) {
+            if (!hold.publishing) {
+                hold.stopped = true;
+                this.release(hold);
+                this.holds.delete(hold);
+            }
         }
-        this.holds.clear();
         clearInterval(this.markerTimer);
         this.refreshJdvMarker();
         return this.bridge.stop();
@@ -211,8 +225,8 @@ export class ToolConsentService {
         return (this.options.sessionState.declinedPackages ??= new Set());
     }
 
-    private release(held: Set<string>): void {
-        for (const name of held) {
+    private release(hold: ConsentHold): void {
+        for (const name of hold.names) {
             this.prompting.delete(name);
         }
     }
@@ -241,21 +255,27 @@ export class ToolConsentService {
         }
         // The once offer is held while its prompt is open, so another request
         // in this host does not show it again.
-        const held = new Set(once ? names : []);
-        for (const name of held) {
+        const hold: ConsentHold = {
+            names: new Set(once ? names : []),
+            publishing: false,
+            stopped: false,
+        };
+        for (const name of hold.names) {
             this.prompting.add(name);
         }
-        this.holds.add(held);
+        this.holds.add(hold);
         let published: ConsentResponse = 'cancel';
         try {
-            published = await respond(await this.decide(request, names, once));
+            const response = await this.decide(request, names, once, hold);
+            hold.publishing = !hold.stopped;
+            published = await respond(response);
         } finally {
-            if (this.holds.delete(held)) {
-                this.release(held);
+            if (this.holds.delete(hold)) {
+                this.release(hold);
             }
             // The offer is used up only by the decision that R received.
             if (published !== 'cancel') {
-                for (const name of held) {
+                for (const name of hold.names) {
                     this.options.sessionState.promptedPackages.add(name);
                     if (published === 'decline') {
                         this.declined.add(name);
@@ -269,6 +289,7 @@ export class ToolConsentService {
         request: ToolConsentRequest,
         names: string[],
         once: boolean,
+        hold: ConsentHold,
     ): Promise<ConsentResponse> {
         let choice: ToolConsentChoice = 'dismiss';
         try {
@@ -276,7 +297,8 @@ export class ToolConsentService {
         } catch {
             choice = 'dismiss';
         }
-        if (!this.running || !this.options.isEnabled() || choice === 'dismiss') {
+        // A request that a stop ended stays ended, even if the service runs again.
+        if (hold.stopped || !this.running || !this.options.isEnabled() || choice === 'dismiss') {
             return 'cancel';
         }
         if (once && choice === 'dontAskAgain') {
