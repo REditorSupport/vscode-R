@@ -971,6 +971,45 @@ suite('Interactive backend contract', function () {
         }
     });
 
+    test('sends jdv row-count hints live to the listener owner without journaling them', async () => {
+        const address = '/tmp/hinted-jdv.sock';
+        const observer = new AgentClient(client.manifest);
+        const received: { client: string; params: Record<string, unknown> }[] = [];
+        const observed: SessionEvent[] = [];
+        client.on('hint', (_method: string, params: Record<string, unknown>) =>
+            received.push({ client: 'controller', params }),
+        );
+        try {
+            await observer.connect({ claim: false });
+            observer.on('hint', (_method: string, params: Record<string, unknown>) =>
+                received.push({ client: 'observer', params }),
+            );
+            observer.on('event', (event: SessionEvent) => observed.push(event));
+            await observer.subscribe(0);
+            assert.strictEqual(await claimControl(client, { jdvAddress: address }), true);
+            const hint = { view: 'v1', generation: 1, nrow: 3 };
+            // A hint for a listener the lease no longer names is dropped.
+            backend.emit({
+                type: 'notification',
+                method: 'jdv/rowCount',
+                params: { ...hint, address: '/tmp/previous-jdv.sock' },
+            });
+            backend.emit({
+                type: 'notification',
+                method: 'jdv/rowCount',
+                params: { ...hint, address },
+            });
+            await until(() => received.length > 0);
+            assert.deepStrictEqual(received, [
+                { client: 'controller', params: { ...hint, address } },
+            ]);
+            const snapshot = await observer.snapshot();
+            assert.ok(!JSON.stringify([observed, snapshot]).includes(address));
+        } finally {
+            observer.close();
+        }
+    });
+
     test('asks an editor without lease revisions to reload instead of taking control', async () => {
         const address = '/tmp/current-jdv.sock';
         assert.strictEqual(await claimControl(client, { jdvAddress: address }), true);

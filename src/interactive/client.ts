@@ -91,6 +91,17 @@ export class AgentClient extends EventEmitter {
                     });
                 return;
             }
+            if (message.hint && this.socket === socket) {
+                const hint = message.hint as { method?: unknown; params?: unknown };
+                if (
+                    typeof hint.method === 'string' &&
+                    hint.params &&
+                    typeof hint.params === 'object'
+                ) {
+                    this.emit('hint', hint.method, hint.params as Record<string, unknown>);
+                }
+                return;
+            }
             if (message.control === false && this.socket === socket) {
                 if (typeof message.leaseRevision !== 'number') {
                     this.legacyControlRevision++;

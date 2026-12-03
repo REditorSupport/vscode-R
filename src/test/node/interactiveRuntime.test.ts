@@ -861,6 +861,10 @@ sess::display("display-${cell}", "text/plain"); cat("stderr-${cell}\\n", file=st
             viewTracking: () => undefined,
             disconnected: () => undefined,
         });
+        const hints: { method: string; params: Record<string, unknown> }[] = [];
+        client.on('hint', (method: string, params: Record<string, unknown>) =>
+            hints.push({ method, params }),
+        );
         try {
             assert.strictEqual(await claimControl(client, { jdvAddress: host.address }), true);
             const source = sized
@@ -872,16 +876,33 @@ sess::display("display-${cell}", "text/plain"); cat("stderr-${cell}\\n", file=st
             const { peer, params } = opened[0];
             assert.strictEqual(params.access, 'sequential');
             assert.strictEqual(params.nrow, null);
-            const hints = events.filter(
-                (event) => event.type === 'notification' && event.data.method === 'jdv/rowCount',
-            );
-            assert.strictEqual(hints.length, sized ? 1 : 0);
             if (sized) {
-                assert.deepStrictEqual(hints[0].data.params, {
-                    view: params.view,
-                    generation: params.generation,
-                    nrow: 3,
-                });
+                await until(() => hints.length > 0);
+                assert.deepStrictEqual(hints, [
+                    {
+                        method: 'jdv/rowCount',
+                        params: {
+                            view: params.view,
+                            generation: params.generation,
+                            nrow: 3,
+                            address: host.address,
+                        },
+                    },
+                ]);
+            } else {
+                assert.deepStrictEqual(hints, []);
+            }
+            // The hint is live only: neither the replayed events nor the
+            // journal files keep the listener address.
+            assert.ok(!JSON.stringify(events).includes(host.address));
+            const storage = path.join(root, manifest.id, manifest.generation);
+            const journals = fs.readdirSync(storage).filter((file) => file.endsWith('.jsonl'));
+            assert.ok(journals.length > 0);
+            for (const name of journals) {
+                assert.ok(
+                    !fs.readFileSync(path.join(storage, name), 'utf8').includes(host.address),
+                    `${name} contains the jdv listener address`,
+                );
             }
             const page = await peer.requestWithBody('stream/next', {
                 view: params.view,

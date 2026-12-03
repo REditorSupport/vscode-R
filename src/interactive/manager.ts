@@ -1837,6 +1837,11 @@ export class InteractiveManager
                 .then(() => this.event(view, event))
                 .catch((error) => this.report(error));
         });
+        client.on('hint', (method: string, params: Record<string, unknown>) => {
+            if (view.client === client && method === 'jdv/rowCount') {
+                applyJdvRowCount(view.target.sessionId, params);
+            }
+        });
         client.on('activity', () => {
             if (view.client !== client) {
                 return;
@@ -2262,6 +2267,7 @@ export class InteractiveManager
             }
         } else if (event.type === 'notification') {
             const params = object(event.data.params ?? {});
+            // An agent from before live hints still journals the row count.
             if (event.data.method === 'jdv/rowCount') {
                 applyJdvRowCount(view.target.sessionId, params);
             }
