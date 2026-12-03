@@ -32,6 +32,7 @@ import {
     listRequest,
     queryJdvTablePage,
 } from '../../interactive/jdvTable';
+import { claimControl } from '../agentClaim';
 
 const run = promisify(execFile);
 const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
@@ -226,7 +227,7 @@ suite('Interactive real R runtime', function () {
             disconnected: (_peer, reason) => rejectOpen(new Error(reason)),
         });
         try {
-            assert.strictEqual(await client.request('claim', { jdvAddress: host.address }), true);
+            assert.strictEqual(await claimControl(client, { jdvAddress: host.address }), true);
             // Repeated strings keep the R fixture small while its encoded page exceeds the byte budget.
             const id = await submit(
                 'utils::View(data.frame(a = 1:300, b = rep(letters, length.out = 300), c = rep(strrep("x", 12000), 300), d = rep(strrep("y", 12000), 300)), "interactive jdv test")',
@@ -292,7 +293,7 @@ suite('Interactive real R runtime', function () {
                 assert.strictEqual(column.data.values[0], (index === 0 ? 'x' : 'y').repeat(12000));
             }
         } finally {
-            await client.request('claim').catch(() => undefined);
+            await claimControl(client).catch(() => undefined);
             host.dispose();
         }
     });
@@ -861,7 +862,7 @@ sess::display("display-${cell}", "text/plain"); cat("stderr-${cell}\\n", file=st
             disconnected: () => undefined,
         });
         try {
-            assert.strictEqual(await client.request('claim', { jdvAddress: host.address }), true);
+            assert.strictEqual(await claimControl(client, { jdvAddress: host.address }), true);
             const source = sized
                 ? 'arrow::Table$create(data.frame(a=1:3))'
                 : 'nanoarrow::as_nanoarrow_array_stream(data.frame(a=1:3))';
@@ -891,7 +892,7 @@ sess::display("display-${cell}", "text/plain"); cat("stderr-${cell}\\n", file=st
             assert.strictEqual((page.result as JsonObject).done, false);
             assert.ok(page.body);
         } finally {
-            await client.request('claim').catch(() => undefined);
+            await claimControl(client).catch(() => undefined);
             host.dispose();
         }
     });
@@ -1140,7 +1141,7 @@ huge`);
             disconnected: () => undefined,
         });
         try {
-            assert.strictEqual(await client.request('claim', { jdvAddress: host.address }), true);
+            assert.strictEqual(await claimControl(client, { jdvAddress: host.address }), true);
             const id = await submit('opened <- list(a=1, df=data.frame(z=1:3)); opened');
             assert.strictEqual((await finished(id)).state, 'success');
             const output = events.find(
@@ -1203,7 +1204,7 @@ huge`);
         };
         client.on('activity', disposeOnControlLoss);
         try {
-            assert.strictEqual(await client.request('claim', { jdvAddress: first.address }), true);
+            assert.strictEqual(await claimControl(client, { jdvAddress: first.address }), true);
             await observer.connect();
             assert.strictEqual(observer.control, false);
             await observer.subscribe(0);
@@ -1287,7 +1288,7 @@ huge`);
             disconnected: () => undefined,
         });
         try {
-            assert.strictEqual(await client.request('claim', { jdvAddress: host.address }), true);
+            assert.strictEqual(await claimControl(client, { jdvAddress: host.address }), true);
             const code = 'cat("history route regression")';
             assert.strictEqual((await finished(await submit(code))).state, 'success');
             await client.request('stop');
@@ -1332,7 +1333,7 @@ huge`);
             disconnected: () => undefined,
         });
         try {
-            assert.strictEqual(await client.request('claim', { jdvAddress: host.address }), true);
+            assert.strictEqual(await claimControl(client, { jdvAddress: host.address }), true);
             const id = await submit(
                 '`[[.review_list` <- function(x, i, ...) stop("review_list [[ called"); review <- structure(list(table=data.frame(z=1:3)), class="review_list"); outer <- list(review=review); outer',
             );
@@ -2117,12 +2118,12 @@ dt`);
             const next = await submit('queue_value');
             await finished(next);
             assert.match(text(next), /7/);
-            assert.strictEqual(await observer.request('claim', { force: true }), true);
+            assert.strictEqual(await claimControl(observer, { force: true }), true);
             await assert.rejects(
                 client.request('submit', { submission: { id: randomUUID(), code: '1' } }),
                 /observing/,
             );
-            await client.request('claim', { force: true });
+            await claimControl(client, { force: true });
         } finally {
             observer.close();
         }
@@ -3370,7 +3371,7 @@ ggplot(diamonds, aes(x = carat, y = price, color = cut)) +
                     disconnected: () => undefined,
                 });
                 assert.strictEqual(
-                    await connection.request('claim', { jdvAddress: viewerHost.address }),
+                    await claimControl(connection, { jdvAddress: viewerHost.address }),
                     true,
                 );
                 await completed('utils::View(data.frame(a = 1:3), "adopted jdv")');
@@ -3386,7 +3387,7 @@ ggplot(diamonds, aes(x = carat, y = price, color = cut)) +
                             event.type === 'clientRequest' && event.data.method === 'jdv/address',
                     ),
                 );
-                await connection.request('claim');
+                await claimControl(connection);
             }
             const rich = await completed(
                 'cat("adopted stdout"); cat("adopted stderr", file=stderr()); head(iris); plot(1:3)',

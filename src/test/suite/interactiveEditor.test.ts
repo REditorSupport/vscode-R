@@ -38,6 +38,7 @@ import {
     ErrorCodes,
     ResponseError,
 } from 'vscode-languageclient/node';
+import { claimControl } from '../agentClaim';
 
 function treeTooltip(item: vscode.TreeItem): string {
     return typeof item.tooltip === 'string' ? item.tooltip : (item.tooltip?.value ?? '');
@@ -1854,7 +1855,7 @@ suite('Interactive VS Code integration', function () {
         const other = new AgentClient(manifests[0]);
         try {
             await other.connect();
-            await other.request('claim', { force: true });
+            await claimControl(other, { force: true });
             await view.client.connect();
             assert.ok(
                 refreshes > 0,
@@ -1926,7 +1927,7 @@ suite('Interactive VS Code integration', function () {
         const errors = sinon.stub(vscode.window, 'showErrorMessage').resolves(undefined);
         try {
             await other.connect();
-            await other.request('claim', { force: true });
+            await claimControl(other, { force: true });
             const before = (await other.snapshot()).executions.length;
             // Test both a stale local lease and an already-known observer.
             for (const stale of [true, false]) {
@@ -2616,7 +2617,7 @@ suite('Interactive VS Code integration', function () {
         const client = new AgentClient(manifests[0]);
         await client.connect();
         try {
-            await client.request('claim', { force: true });
+            await claimControl(client, { force: true });
             await client.request('resize', {
                 device: initial.device,
                 plot: initial.plot,
@@ -3011,7 +3012,7 @@ cat("\n")`;
                 await vscode.commands.executeCommand('r.interactive.detach', notebook.uri);
             }
             if (client) {
-                await client.request('claim', { force: true });
+                await claimControl(client, { force: true });
                 await client.request('stop');
                 for (
                     let i = 0;
@@ -3197,7 +3198,7 @@ cat("\n")`;
                 await vscode.commands.executeCommand('r.interactive.detach', notebook.uri);
             }
             if (client) {
-                await client.request('claim', { force: true });
+                await claimControl(client, { force: true });
                 await client.request('stop');
                 for (
                     let i = 0;
@@ -5527,7 +5528,7 @@ par(mfrow=c(1,1))`,
                 }
             }
             if (client) {
-                await client.request('claim', { force: true });
+                await claimControl(client, { force: true });
                 await client.request('stop');
                 let exited = false;
                 const deadline = Date.now() + 10000;

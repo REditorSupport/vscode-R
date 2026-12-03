@@ -44,6 +44,7 @@ import { Arf } from '../../interactive/backends/arf';
 import { ARF_METHOD_NOT_FOUND, ArfRpcError } from '../../interactive/arf';
 import { INSPECTION_SELECTORS, inspectionFailure } from '../../interactive/backends/arfInspection';
 import { SessBackend } from '../../interactive/backends/sessBackend';
+import { claimControl } from '../agentClaim';
 
 async function until(predicate: () => boolean): Promise<void> {
     const deadline = Date.now() + 3000;
@@ -946,7 +947,7 @@ suite('Interactive backend contract', function () {
             }),
         );
         try {
-            assert.strictEqual(await client.request('claim', { jdvAddress: firstAddress }), true);
+            assert.strictEqual(await claimControl(client, { jdvAddress: firstAddress }), true);
             await next.connect();
             assert.strictEqual(next.control, false);
             assert.strictEqual(released, 1);
@@ -970,13 +971,30 @@ suite('Interactive backend contract', function () {
         }
     });
 
+    test('asks an editor without lease revisions to reload instead of taking control', async () => {
+        const address = '/tmp/current-jdv.sock';
+        assert.strictEqual(await claimControl(client, { jdvAddress: address }), true);
+        const legacy = new AgentClient(client.manifest);
+        try {
+            await legacy.connect({ claim: false });
+            await assert.rejects(
+                legacy.request('claim', { force: true, jdvAddress: '/tmp/legacy-jdv.sock' }),
+                /Reload the window/,
+            );
+            assert.strictEqual(client.control, true);
+            assert.strictEqual(backend.jdvAddress, address);
+        } finally {
+            legacy.close();
+        }
+    });
+
     test('shares control by client ID and publishes the last registered listener', async () => {
         const first = '/tmp/first-jdv.sock';
         const second = '/tmp/second-jdv.sock';
         const helper = new AgentClient(client.manifest, client.clientId);
         const other = new AgentClient(client.manifest);
         try {
-            assert.strictEqual(await client.request('claim', { jdvAddress: first }), true);
+            assert.strictEqual(await claimControl(client, { jdvAddress: first }), true);
             await helper.connect({ claim: false });
             assert.strictEqual(
                 (await helper.request<{ control: boolean }>('heartbeat')).control,
@@ -988,7 +1006,7 @@ suite('Interactive backend contract', function () {
             assert.strictEqual(backend.jdvAddress, first);
             assert.strictEqual(client.control, true);
 
-            assert.strictEqual(await helper.request('claim', { jdvAddress: second }), true);
+            assert.strictEqual(await claimControl(helper, { jdvAddress: second }), true);
             assert.strictEqual(backend.jdvAddress, second);
             assert.strictEqual(client.control, true);
             await helper.request('detach');
@@ -999,7 +1017,7 @@ suite('Interactive backend contract', function () {
             assert.strictEqual(backend.jdvAddress, undefined);
 
             await client.claim();
-            assert.strictEqual(await helper.request('claim', { jdvAddress: second }), true);
+            assert.strictEqual(await claimControl(helper, { jdvAddress: second }), true);
             helper.close();
             await until(() => backend.jdvAddress === undefined);
             assert.strictEqual(
@@ -1025,7 +1043,7 @@ suite('Interactive backend contract', function () {
         });
         try {
             const address = '/tmp/expires-jdv.sock';
-            assert.strictEqual(await client.request('claim', { jdvAddress: address }), true);
+            assert.strictEqual(await claimControl(client, { jdvAddress: address }), true);
             assert.strictEqual(backend.jdvAddress, address);
             await clock.tickAsync(60001);
             assert.strictEqual(backend.jdvAddress, undefined);
@@ -1063,11 +1081,11 @@ suite('Interactive backend contract', function () {
                     }
                 });
                 await other.connect({ claim: false });
-                await candidate.request('claim', { force: true, jdvAddress: '/tmp/old-jdv.sock' });
+                await claimControl(candidate, { force: true, jdvAddress: '/tmp/old-jdv.sock' });
                 const { socket } = candidate as unknown as { socket: net.Socket };
                 socket.pause();
                 const takeOther = () =>
-                    other.request('claim', { force: true, jdvAddress: otherAddress });
+                    claimControl(other, { force: true, jdvAddress: otherAddress });
                 if (lossFirst) {
                     await takeOther();
                 }

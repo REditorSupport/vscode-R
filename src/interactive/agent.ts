@@ -467,6 +467,13 @@ export class SessionAgent {
                 result = client.pages.read(String(params.token), Number(params.offset));
                 break;
             case 'claim': {
+                // An editor that predates lease revisions cannot receive the
+                // controller's jdv route, so it must not take control.
+                if (params.leaseRevision !== true) {
+                    throw new Error(
+                        'This window runs an older version of the R extension. Reload the window before taking control of this session.',
+                    );
+                }
                 const previous = this.lease;
                 if (
                     !this.lease ||
@@ -503,9 +510,7 @@ export class SessionAgent {
                 } else {
                     result = false;
                 }
-                if (params.leaseRevision === true) {
-                    result = { accepted: result, leaseRevision: this.leaseRevision };
-                }
+                result = { accepted: result, leaseRevision: this.leaseRevision };
                 break;
             }
             case 'heartbeat':
