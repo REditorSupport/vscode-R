@@ -10,6 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { readSessionManifest } from '../../interactive/launcher';
 import { prepareNodeWebR } from '../../webr/nodeRuntime';
 import { AgentClient } from '../../interactive/client';
+import { AgentWebRFileAccess } from '../../interactive/webRFiles';
 import { DesktopWebRPackageSource } from '../../interactive/webRPackageStore';
 import type { AgentConfig, SessionEvent, SessionManifest } from '../../interactive/protocol';
 
@@ -122,6 +123,303 @@ suite('R Interactive webR provider', function () {
             .map((e) => e.data.text)
             .join('');
     }
+
+    test('reads and saves a paged binary session file through a controlling agent connection', async () => {
+        const files = new AgentWebRFileAccess(client);
+        const directory = '/home/web_user/editor';
+        const file = directory + '/sample.bin';
+        await files.createDirectory(directory);
+        // Larger than a JSON-lines frame even before base64 encoding.
+        const bytes = new Uint8Array(4 * 1024 * 1024 + 31);
+        for (let index = 0; index < bytes.length; index++) {
+            bytes[index] = index % 251;
+        }
+        await files.writeFile(file, bytes, { create: true, overwrite: false });
+        const read = await files.readFile(file);
+        assert.equal(Buffer.compare(read.bytes, bytes), 0);
+        assert.equal((await files.stat(file)).size, bytes.length);
+        assert.deepEqual(await files.readDirectory(directory), [['sample.bin', 'file']]);
+        const owner = await submit(`stopifnot(file.size("${file}") == ${bytes.length})`);
+        assert.equal((await wait(owner, 'finished')).data.state, 'success', output(owner));
+
+        const observer = new AgentClient(manifest);
+        try {
+            await observer.connect({ claim: false });
+            assert.equal(observer.control, false);
+            const observed = new AgentWebRFileAccess(observer);
+            assert.equal(Buffer.compare((await observed.readFile(file)).bytes, bytes), 0);
+            await assert.rejects(observed.createDirectory(directory + '/observer'), {
+                code: 'NoPermissions',
+            });
+            await assert.rejects(observed.delete(file, { recursive: false }), {
+                code: 'NoPermissions',
+            });
+            await assert.rejects(
+                client.request('webRFiles', {
+                    generation: randomUUID(),
+                    action: 'readFile',
+                    path: file,
+                }),
+                /generation/i,
+            );
+        } finally {
+            observer.close();
+        }
+
+        // Desktop project files already have native editor URIs.
+        fs.writeFileSync(path.join(project, 'workspace.txt'), 'host contents');
+        await assert.rejects(files.readFile('/project/workspace.txt'), { code: 'NoPermissions' });
+        await assert.rejects(
+            files.writeFile('/project/workspace.txt', Uint8Array.of(0), {
+                create: false,
+                overwrite: true,
+            }),
+            { code: 'NoPermissions' },
+        );
+        assert.equal(fs.readFileSync(path.join(project, 'workspace.txt'), 'utf8'), 'host contents');
+        const running = await submit('repeat {}');
+        await wait(running, 'started');
+        await assert.rejects(files.stat(file), { code: 'Unavailable' });
+        await client.request('interrupt');
+        assert.equal((await wait(running, 'finished')).data.state, 'interrupted');
+
+        const renamed = directory + '/renamed.bin';
+        await files.rename(file, renamed, { overwrite: false });
+        await files.delete(directory, { recursive: true });
+        await assert.rejects(files.stat(renamed), { code: 'FileNotFound' });
+    });
+
+    test('commits complete writes only for the same connection, controller and file version', async () => {
+        const files = new AgentWebRFileAccess(client);
+        const file = '/home/web_user/edits.bin';
+        const before = await files.writeFile(file, Uint8Array.of(1), {
+            create: true,
+            overwrite: false,
+        });
+        const begin = (expected: string) =>
+            client.request<string>('webRFiles', {
+                action: 'beginWrite',
+                path: file,
+                size: 3,
+                create: false,
+                overwrite: true,
+                expected,
+            });
+        const append = (token: string) =>
+            client.request('webRFiles', {
+                action: 'writeChunk',
+                token,
+                offset: 0,
+                data: Buffer.from([9, 8, 7]).toString('base64'),
+            });
+        const commit = (token: string) =>
+            client.request('webRFiles', { action: 'commitWrite', token });
+
+        await assert.rejects(
+            client.request('webRFiles', {
+                action: 'beginWrite',
+                path: file,
+                size: 16 * 1024 * 1024 + 1,
+                create: true,
+                overwrite: true,
+            }),
+        );
+        const oversizedChunk = await client.request<string>('webRFiles', {
+            action: 'beginWrite',
+            path: file,
+            size: 512 * 1024,
+            create: false,
+            overwrite: true,
+            expected: before,
+        });
+        await assert.rejects(
+            client.request('webRFiles', {
+                action: 'writeChunk',
+                token: oversizedChunk,
+                offset: 0,
+                data: Buffer.alloc(256 * 1024 + 1).toString('base64'),
+            }),
+        );
+        await client
+            .request('webRFiles', { action: 'abortWrite', token: oversizedChunk })
+            .catch(() => {});
+        assert.deepEqual(Array.from((await files.readFile(file)).bytes), [1]);
+
+        const stale = await begin(before);
+        await append(stale);
+        const changed = await submit(`writeBin(as.raw(2), "${file}")`);
+        assert.equal((await wait(changed, 'finished')).data.state, 'success', output(changed));
+        await assert.rejects(commit(stale), /FileModifiedSince/);
+        const actual = await files.readFile(file);
+        assert.deepEqual(Array.from(actual.bytes), [2]);
+
+        const partial = await begin(actual.version);
+        await client.request('webRFiles', {
+            action: 'writeChunk',
+            token: partial,
+            offset: 0,
+            data: Buffer.from([9]).toString('base64'),
+        });
+        await assert.rejects(commit(partial));
+        assert.deepEqual(Array.from((await files.readFile(file)).bytes), [2]);
+
+        const lost = await begin(actual.version);
+        await append(lost);
+        client.close();
+        // Reuse the client ID and generation. A new socket cannot finish an old upload.
+        await client.connect({ claim: true });
+        await assert.rejects(commit(lost));
+        assert.deepEqual(Array.from((await files.readFile(file)).bytes), [2]);
+
+        const lease = await begin(actual.version);
+        await append(lease);
+        const other = new AgentClient(manifest);
+        try {
+            await other.connect({ claim: false });
+            assert.equal(await other.request('claim', { force: true }), true);
+            await assert.rejects(commit(lease), /control|observing|NoPermissions/i);
+            await assert.rejects(
+                other.request('webRFiles', { action: 'commitWrite', token: lease }),
+            );
+            assert.deepEqual(
+                Array.from((await new AgentWebRFileAccess(other).readFile(file)).bytes),
+                [2],
+            );
+        } finally {
+            other.close();
+        }
+    });
+
+    test('file.edit opens a path relative to R and preserves an explicitly configured editor', async () => {
+        const directory = '/home/web_user/editing';
+        const name = "résumé 'draft' #1.R";
+        const literal = JSON.stringify(name);
+        const opened = await submit(
+            [
+                `dir.create("${directory}"); setwd("${directory}")`,
+                `writeLines("value <- 1", ${literal})`,
+                `utils::file.edit(${literal})`,
+                'cat("cell completed after file.edit")',
+            ].join('\n'),
+        );
+        assert.equal((await wait(opened, 'finished')).data.state, 'success', output(opened));
+        assert.match(output(opened), /cell completed after file.edit/);
+        await wait(opened, 'notification');
+        const openEvents = () =>
+            events.filter(
+                (event) => event.type === 'notification' && event.data.method === 'webR/openFile',
+            );
+        assert.deepEqual(
+            openEvents().map((event) => (event.data.params as { path: string }).path),
+            [directory + '/' + name],
+        );
+
+        assert.equal((openEvents()[0].data.params as { create: boolean }).create, true);
+        const configure = await submit(
+            'options(editor = function(file, title) { chosen_editor_file <<- file })',
+        );
+        assert.equal((await wait(configure, 'finished')).data.state, 'success', output(configure));
+        const custom = await submit(
+            `file.edit(${literal}); stopifnot(identical(chosen_editor_file, ${literal}))`,
+        );
+        assert.equal((await wait(custom, 'finished')).data.state, 'success', output(custom));
+        assert.equal(openEvents().length, 1);
+    });
+
+    test('opens readable text help and retains pager output after file.show removes its source', async () => {
+        const files = new AgentWebRFileAccess(client);
+        const openedPaths = (id: string) =>
+            events
+                .filter(
+                    (event) =>
+                        event.executionId === id &&
+                        event.type === 'notification' &&
+                        event.data.method === 'webR/openFile',
+                )
+                .map((event) => (event.data.params as { path: string }).path);
+        const help = await submit('?mean');
+        assert.equal((await wait(help, 'finished')).data.state, 'success', output(help));
+        const helpEvent = await wait(help, 'notification');
+        assert.equal((helpEvent.data.params as { create: boolean }).create, false);
+        const helpPages = openedPaths(help);
+        assert.equal(helpPages.length, 1);
+        assert.match(helpPages[0], /^\/tmp\/[^/]+\.txt$/);
+        assert.equal((await files.stat(helpPages[0])).readonly, true);
+        const page = new TextDecoder().decode((await files.readFile(helpPages[0])).bytes);
+        assert.match(page, /Arithmetic Mean/);
+        assert.ok(
+            !page.includes('\b'),
+            'A text editor should not receive pager overstrike controls',
+        );
+
+        const path = '/home/web_user/pager source.txt';
+        const source = JSON.stringify(path);
+        const show = await submit(
+            `writeLines(c("first", "second"), ${source}); file.show(${source}, title="File contents", delete.file=TRUE); stopifnot(!file.exists(${source}))`,
+        );
+        assert.equal((await wait(show, 'finished')).data.state, 'success', output(show));
+        const reportEvent = await wait(show, 'notification');
+        assert.equal((reportEvent.data.params as { create: boolean }).create, false);
+        const reports = openedPaths(show);
+        assert.equal(reports.length, 1);
+        assert.notEqual(reports[0], path);
+        assert.equal(
+            new TextDecoder().decode((await files.readFile(reports[0])).bytes),
+            'first\nsecond\n',
+        );
+        await assert.rejects(files.stat(path), { code: 'FileNotFound' });
+
+        const configure = await submit(
+            'options(pager = function(files, ...) { chosen_pager_lines <<- readLines(files[1]) })',
+        );
+        assert.equal((await wait(configure, 'finished')).data.state, 'success', output(configure));
+        const custom = await submit(
+            `writeLines("custom", ${source}); file.show(${source}); stopifnot(identical(chosen_pager_lines, "custom"))`,
+        );
+        assert.equal((await wait(custom, 'finished')).data.state, 'success', output(custom));
+        assert.deepEqual(openedPaths(custom), []);
+    });
+
+    test('pages native project files into read-only snapshots while keeping generic file access isolated', async () => {
+        const files = new AgentWebRFileAccess(client);
+        const title = 'Project note';
+        const name = "notes #1 ('demo').txt";
+        const target = path.join(project, name);
+        fs.writeFileSync(target, 'first line\nsecond line\n');
+        const page = await submit(
+            `file.show(${JSON.stringify(name)}, title=${JSON.stringify(title)}, delete.file=TRUE)`,
+        );
+        assert.equal((await wait(page, 'finished')).data.state, 'success', output(page));
+        const notification = await wait(page, 'notification');
+        assert.equal(notification.data.method, 'webR/openFile');
+        const params = notification.data.params as { path: string; create: boolean };
+        assert.equal(params.create, false);
+        assert.match(params.path, /^\/tmp\/.+\.txt$/);
+        assert.equal((await files.stat(params.path)).readonly, true);
+        assert.equal(
+            new TextDecoder().decode((await files.readFile(params.path)).bytes),
+            'first line\nsecond line\n',
+        );
+        assert.equal(fs.existsSync(target), false);
+        fs.writeFileSync(target, 'retained');
+        const keep = await submit(`file.show(${JSON.stringify(name)})`);
+        assert.equal((await wait(keep, 'finished')).data.state, 'success', output(keep));
+        await wait(keep, 'notification');
+        assert.equal(fs.readFileSync(target, 'utf8'), 'retained');
+        await assert.rejects(files.readFile('/project/' + name), { code: 'NoPermissions' });
+
+        // A directory junction works without special symlink privileges on Windows.
+        const outside = path.join(root, 'outside-project');
+        fs.mkdirSync(outside);
+        fs.writeFileSync(path.join(outside, 'example.txt'), 'unrelated');
+        fs.symlinkSync(outside, path.join(project, 'linked'), 'junction');
+        const link = await submit('file.show("linked/example.txt", delete.file=TRUE)');
+        assert.equal((await wait(link, 'finished')).data.state, 'error');
+        assert.equal(fs.readFileSync(path.join(outside, 'example.txt'), 'utf8'), 'unrelated');
+        assert.ok(
+            !events.some((event) => event.executionId === link && event.type === 'notification'),
+        );
+    });
 
     test('downloads a repository index with private host scratch files and the R project as its working directory', async () => {
         // This makes the upstream synchronous HTTP bridge fail in the launcher

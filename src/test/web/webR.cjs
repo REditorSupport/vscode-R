@@ -190,6 +190,96 @@ async function notebookPackageCompletion() {
     console.log('Verified session-installed packages, attached exports, isolation and restart in browser completion.');
 }
 
+async function sessionFiles() {
+    async function newNotebook() {
+        await command('r.interactive.new');
+        const doc = vscode.window.activeNotebookEditor?.notebook;
+        assert(doc?.notebookType === 'r-interactive','Expected an active webR notebook.');
+        return doc;
+    }
+    async function open(path) {
+        await command('r.interactive.openSessionFile',path);
+        const document = vscode.window.activeTextEditor?.document;
+        assert(document?.uri.scheme === 'vscode-r-webr','Expected a real webR session document.');
+        return document;
+    }
+    async function replace(document, contents) {
+        const change = new vscode.WorkspaceEdit();
+        change.replace(document.uri,new vscode.Range(document.positionAt(0),document.positionAt(document.getText().length)),contents);
+        assert(await vscode.workspace.applyEdit(change) && await document.save(),'Could not save to the live webR filesystem.');
+    }
+    const a = await newNotebook();
+    const script = '/home/web_user/working file.R';
+    await command('r.runCommand',[
+        'stopifnot(getwd() == "/workspace", path.expand("~") == "/home/web_user")',
+        'writeLines("owner <- 3L", "/home/web_user/working file.R")',
+        'writeLines("session text","/tmp/results.txt")',
+        'writeLines("in workspace","/workspace/results.txt")',
+    ].join('\n'));
+    const fileA = await open(script);
+    assert(fileA.getText().trim() === 'owner <- 3L','Incorrect file from the first webR worker.');
+    await replace(fileA,'owner <- 12L\n');
+    await command('r.runCommand','cat(readLines("/home/web_user/working file.R"))');
+    assert(stdout(a.cellAt(a.cellCount-1)).includes('owner <- 12L'),'R did not see the saved VS Code edit.');
+    const tmp = await open('/tmp/results.txt');
+    assert(tmp.getText().trim()==='session text','Opening a /tmp file changed the backend.');
+    const cwd = await open('/workspace/results.txt');
+    assert(cwd.getText().trim()==='in workspace','Opening a /workspace file changed the backend.');
+    await vscode.window.showNotebookDocument(a);
+    await command('r.runCommand','file.edit("/tmp/edit-new.R")');
+    await until(()=>vscode.window.activeTextEditor?.document.uri.scheme === 'vscode-r-webr'
+        && vscode.window.activeTextEditor.document.uri.path.endsWith('/tmp/edit-new.R'), 'file.edit did not open the session file.');
+    const edited = vscode.window.activeTextEditor.document;
+    await replace(edited,'via_editor <- 20L\n');
+    await command('r.runCommand','source("/tmp/edit-new.R"); via_editor');
+    assert(stdout(a.cellAt(a.cellCount-1)).includes('20'), 'R did not see the new file created via file.edit().');
+    await command('r.runCommand','?stats::lm');
+    await until(async () => {
+        const help = vscode.window.activeTextEditor?.document;
+        if (help?.uri.scheme !== 'vscode-r-webr' || !help.uri.path.endsWith('.txt') || !help.getText().includes('Fitting Linear Models')) {return false;}
+        const stat = await vscode.workspace.fs.stat(help.uri);
+        return (stat.permissions & vscode.FilePermission.Readonly) !== 0;
+    },'The help pager did not open a read-only webR session document.');
+    await vscode.window.showNotebookDocument(a);
+    await command('r.runCommand','install.packages("data.table")');
+    const qualified = 'data.table::fr';
+    await vscode.window.showTextDocument(fileA);
+    await replace(fileA,qualified+'\n');
+    const hasFread = async (document, line = 0) => {
+        const r = await command('vscode.executeCompletionItemProvider',document.uri,new vscode.Position(line,qualified.length));
+        return r?.items.some(item=>(typeof item.label==='string'?item.label:item.label.label)==='fread');
+    };
+    await until(()=>hasFread(fileA),'Session file did not use its notebook’s package context.');
+
+    const b = await newNotebook();
+    await command('r.runCommand','writeLines(c("probe_in_b <- TRUE", "data.table::fr"),"/home/web_user/working file.R")');
+    const fileB = await open(script);
+    assert(fileB.uri.toString() !== fileA.uri.toString(),'Two notebooks shared a session file identity.');
+    await until(async()=>{
+        const res=await command('vscode.executeDocumentSymbolProvider',fileB.uri);
+        return res?.some(symbol => symbol.name === 'probe_in_b');
+    },'The second session file did not get a language service.');
+    assert(!(await hasFread(fileB,1)),'The second worker received the first worker’s package completions.');
+
+    await vscode.window.showTextDocument(fileA);
+    await replace(fileA,'owner <- 21L\ncat(owner * 2)\n');
+    const count=b.cellCount;
+    await command('r.runSource');
+    assert(b.cellCount===count && stdout(a.cellAt(a.cellCount-1)).includes('42'),'Run Source submitted the old file to the most recent notebook.');
+    await vscode.window.showNotebookDocument(a);
+    await command('r.interactive.restart');
+    let rejected=false;
+    try { await vscode.workspace.fs.readFile(fileA.uri); } catch { rejected=true; }
+    assert(rejected,'Retired session file URI stayed readable.');
+    rejected=false;
+    try {
+        await vscode.window.showTextDocument(fileA);
+        await command('r.runSelectionRetainCursor');
+    } catch { rejected=true; }
+    assert(rejected && b.cellCount===count,'A stale file ran in another R session.');
+    console.log('Verified live webR files, editing, package-aware language features and generation-safe execution.');
+}
+
 exports.run = async () => {
     const files = testFiles();
     try {
@@ -301,6 +391,7 @@ exports.run = async () => {
         assert(stdout(reopened.cellAt(1)).includes('FALSE'), 'Reopening retained stale R state.');
         await notebookLanguagePolicy(first, files);
         await notebookPackageCompletion();
+        await sessionFiles();
         console.log('Verified webR language features, R Interactive execution, files, and transcript reopening.');
     } finally {
         await command('r.interactive.stopAll');

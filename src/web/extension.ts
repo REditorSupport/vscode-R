@@ -19,7 +19,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     const runSource = async () => {
         const editor = vscode.window.activeTextEditor;
         if (editor) {
-            await interactive.submit(editor.document.getText());
+            await interactive.submit(editor.document.getText(), editor.document.uri);
         }
     };
     const runSelection = async (move: boolean) => {
@@ -28,7 +28,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         if (!editor || !selection) {
             return;
         }
-        await interactive.submit(selection.selectedText);
+        await interactive.submit(selection.selectedText, editor.document.uri);
         if (move) {
             await moveAfterSelection(editor, selection);
         }
@@ -45,6 +45,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                     )
                     .map((range) => editor.document.getText(range))
                     .join('\n'),
+                editor.document.uri,
             );
         }
     }, runSource);
@@ -70,7 +71,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         'r.goToNextChunk': goToNextChunk,
         'r.selectCurrentChunk': selectCurrentChunk,
         'r.interactive.new': () => interactive.open(true),
-        'r.interactive.open': () => interactive.open(),
+        'r.interactive.open': (doc?: vscode.NotebookDocument) => interactive.showSession(doc),
+        'r.interactive.openSessionFile': (
+            docOrPath?: vscode.NotebookDocument | string,
+            path?: string,
+        ) =>
+            typeof docOrPath === 'string'
+                ? interactive.openFile(docOrPath)
+                : interactive.openFile(path, docOrPath),
         'r.interactive.interrupt': () => interactive.interrupt(),
         'r.interactive.stop': () => interactive.stop(),
         'r.interactive.stopAll': () => interactive.stopAll(),

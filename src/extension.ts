@@ -1,6 +1,7 @@
 'use strict';
 
 // interfaces, functions, etc. provided by vscode
+import { WebRSessionFiles } from './webr/sessionFiles';
 import * as vscode from 'vscode';
 import * as os from 'os';
 import path = require('path');
@@ -280,7 +281,8 @@ export async function activate(
 
     // initialize the package/help related functions
     globalRHelp = await rHelp.initializeHelp(context, rExtension);
-    context.subscriptions.push(new InteractiveManager(context));
+    const sessionFiles = new WebRSessionFiles(context.workspaceState);
+    context.subscriptions.push(new InteractiveManager(context, sessionFiles), sessionFiles);
 
     // register codelens and completion providers for r markdown and r files
     const codeLensProvider = new rmarkdown.RMarkdownCodeLensProvider();

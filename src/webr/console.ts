@@ -2,6 +2,7 @@ import type { WebR } from 'webr';
 import { WebRPackageCapture } from './packageCapture';
 import type { WebRPackageContextEvent } from './packageContext';
 import { consoleRunner } from './consoleRunner';
+import { installWebRFileHooks } from './fileHooks';
 import { inspectWebRViewer, prepareWebRViewers } from './viewers';
 import { checkHtmlSize, type HtmlBundle, validateHtmlBundle } from '../interactive/htmlBundle';
 
@@ -13,6 +14,7 @@ export type WebRConsoleEvent =
     | { type: 'started' }
     | { type: 'input'; prompt: string }
     | { type: 'plot'; png: Uint8Array }
+    | { type: 'openFile'; path: string; create: boolean }
     | { type: 'display'; data: Record<string, unknown> }
     | { type: 'viewer'; method: 'dataview'; params: Record<string, unknown> }
     | { type: 'widget'; files: Record<string, Uint8Array> };
@@ -25,6 +27,7 @@ interface Cell {
     outcome?: WebRConsoleResult;
     widgetBytes: number;
     widgetFiles: number;
+    openFiles?: Map<string, boolean>;
     widgetError?: boolean;
     resolve(result: WebRConsoleResult): void;
     reject(error: Error): void;
@@ -70,6 +73,7 @@ export class WebRConsole {
         await this.runtime.FS.mkdir(root);
         await prepareWebRViewers(this.runtime);
         await this.runtime.evalRVoid(consoleRunner);
+        await installWebRFileHooks(this.runtime);
         const initial = await this.packages.start();
         if (initial) {
             this.onEvent(initial);
@@ -285,6 +289,21 @@ export class WebRConsole {
                     }
                     break;
                 }
+                case 'vscode-r-open-file': {
+                    const data = message.data as { path?: unknown; create?: unknown } | undefined;
+                    if (
+                        cell &&
+                        typeof data?.path === 'string' &&
+                        data.path.startsWith('/') &&
+                        data.path.length <= 4096
+                    ) {
+                        cell.openFiles ??= new Map();
+                        if (cell.openFiles.size < 32) {
+                            cell.openFiles.set(data.path, data.create === true);
+                        }
+                    }
+                    break;
+                }
                 case 'vscode-r-execution': {
                     const marker = message.data as { id?: unknown; state?: unknown } | null;
                     if (!cell || marker?.id !== cell.id) {
@@ -358,6 +377,9 @@ export class WebRConsole {
                 }
             }
             this.active = undefined;
+            for (const [path, create] of cell.openFiles ?? []) {
+                this.onEvent({ type: 'openFile', path, create });
+            }
             cell.resolve(cell.outcome);
         } else if (cell.phase === 'submitted') {
             throw new Error('webR returned to the console before acknowledging the submission.');

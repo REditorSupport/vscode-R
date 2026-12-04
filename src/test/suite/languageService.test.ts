@@ -16,6 +16,7 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 import { extensionContext } from '../../extension';
 import { LanguageService } from '../../languageService';
+import { sessionFileUri, WEBR_FILE_SCHEME } from '../../webr/sessionFiles';
 import { connectTcpLanguageServer } from '../../languageServerTransport';
 import { CancellableLanguageClient } from '../../languageServerClient';
 import * as util from '../../util';
@@ -378,6 +379,98 @@ suite('Language service startup lifecycle', () => {
 });
 
 suite('Language service for bound Interactive documents', () => {
+    test('isolates webR filesystem source clients per session generation and releases retired editors', async () => {
+        const sandbox = sinon.createSandbox();
+        const config = vscode.workspace.getConfiguration;
+        sandbox.stub(vscode.workspace, 'getConfiguration').callsFake((...args) => {
+            const settings = config(...args);
+            return args[0] !== 'r'
+                ? settings
+                : ({
+                      ...settings,
+                      get: (key: string, fallback?: unknown) =>
+                          key === 'lsp.runtime'
+                              ? 'native'
+                              : key === 'lsp.multiServer'
+                                ? false
+                                : settings.get(key, fallback),
+                  } as vscode.WorkspaceConfiguration);
+        });
+        mockExtensionContext(path.resolve(__dirname, '../../..'), sandbox);
+        sandbox.stub(util, 'getRpath').resolves(process.execPath);
+        sandbox.stub(vscode.workspace, 'getWorkspaceFolder').returns(undefined);
+        sandbox.stub(CancellableLanguageClient.prototype, 'start').resolves();
+        sandbox.stub(CancellableLanguageClient.prototype, 'stop').resolves();
+        sandbox.stub(CancellableLanguageClient.prototype, 'needsStop').returns(true);
+        const a = registerSessionTransport(
+            'one:g1',
+            'host',
+            os.tmpdir(),
+            () => Promise.resolve({}),
+            'webr',
+        );
+        const b = registerSessionTransport(
+            'two:g2',
+            'host',
+            os.tmpdir(),
+            () => Promise.resolve({}),
+            'webr',
+        );
+        const restarted = registerSessionTransport(
+            'one:g3',
+            'host',
+            os.tmpdir(),
+            () => Promise.resolve({}),
+            'webr',
+        );
+        const doc = (id: string, generation: string) =>
+            ({
+                uri: sessionFileUri(id, generation, '/tmp/analysis.R'),
+                languageId: 'r',
+                isClosed: false,
+            }) as vscode.TextDocument;
+        const first = doc('one', 'g1'),
+            second = doc('two', 'g2');
+        sandbox.stub(vscode.workspace, 'textDocuments').get(() => [first, second]);
+        bindSessionDocument(first.uri, a);
+        bindSessionDocument(second.uri, b);
+        const service = new LanguageService();
+        const state = service as unknown as {
+            startup: Promise<void>;
+            clientUpdates: Map<string, Promise<void>>;
+            clients: Map<string, LanguageClient>;
+        };
+        const settle = async () => {
+            await state.startup;
+            while (state.clientUpdates.size) {
+                await Promise.all(state.clientUpdates.values());
+            }
+        };
+        const firstKey = WEBR_FILE_SCHEME + '://one/g1',
+            secondKey = WEBR_FILE_SCHEME + '://two/g2';
+        try {
+            await settle();
+            const peer = state.clients.get(secondKey);
+            assert.strictEqual(state.clients.get(firstKey)?.name, 'R Language Server (webR)');
+            assert.strictEqual(peer?.name, 'R Language Server (webR)');
+            assert.notStrictEqual(state.clients.get(firstKey), peer);
+            replaceSessionTransport(a, restarted);
+            await settle();
+            assert.strictEqual(state.clients.has(firstKey), false);
+            assert.strictEqual(state.clients.get(secondKey), peer);
+            // Even an obsolete callback must never attach this URI to the replacement.
+            bindSessionDocument(first.uri, restarted);
+            await settle();
+            assert.strictEqual(state.clients.has(firstKey), false);
+        } finally {
+            await service.dispose();
+            unregisterSessionTransport(a);
+            unregisterSessionTransport(b);
+            unregisterSessionTransport(restarted);
+            sandbox.restore();
+        }
+    });
+
     test('keeps an ordinary bound source in its own workspace with multiServer enabled', async () => {
         const sandbox = sinon.createSandbox();
         const a = vscode.Uri.file(path.join(os.tmpdir(), 'workspace-a'));

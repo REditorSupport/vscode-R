@@ -25,6 +25,7 @@ import { AssetStorageStats, exportedAssetName, readAsset } from '../../interacti
 import { resolveExecutable } from '../../interactive/executable';
 import { shellQuote } from '../../interactive/launcher';
 import { prepareNodeWebR } from '../../webr/nodeRuntime';
+import type { WebRSessionFiles } from '../../webr/sessionFiles';
 import { listenLocal, localEndpoint } from '../../interactive/transport';
 import type { InteractiveManager } from '../../interactive/manager';
 import type { GlobalEnvItem, WorkspaceDataProvider } from '../../workspaceViewer';
@@ -573,6 +574,13 @@ suite('Interactive VS Code integration', function () {
         assert.ok(manager, 'Interactive manager must be registered');
         return manager;
     }
+    function registeredSessionFiles(context: vscode.ExtensionContext): WebRSessionFiles {
+        const provider = context.subscriptions.find(
+            (item) => 'open' in item && 'readDirectory' in item && 'writeFile' in item,
+        );
+        assert.ok(provider, 'webR filesystem must be registered by activation');
+        return provider as WebRSessionFiles;
+    }
     function recreateManager(context: vscode.ExtensionContext): void {
         const manager = interactiveManager(context);
         assert.ok(manager);
@@ -581,7 +589,7 @@ suite('Interactive VS Code integration', function () {
         ).constructor;
         manager.dispose();
         context.subscriptions.splice(context.subscriptions.indexOf(manager), 1);
-        context.subscriptions.push(new Manager(context));
+        context.subscriptions.push(new Manager(context, registeredSessionFiles(context)));
     }
     function nodeOverride(name: string): { executable: string; log: string } {
         const node = resolveExecutable('node', root);
@@ -1185,6 +1193,251 @@ suite('Interactive VS Code integration', function () {
             }
         }
     });
+    test('opens and saves files in their owning webR session and rejects writes after restart', async function () {
+        this.timeout(90000);
+        const config = vscode.workspace.getConfiguration('r');
+        const previous = config.inspect('interactive.supervision')?.globalValue;
+        const sandbox = sinon.createSandbox();
+        const manager = interactiveManager();
+        const ui = manager as unknown as {
+            status: vscode.StatusBarItem;
+            views: Map<string, { controller: vscode.NotebookController; client: AgentClient }>;
+        };
+        const opened: SessionManifest[] = [];
+        const names = ['file owner A', 'file owner B'];
+        const file = '/tmp/owner-script.R';
+        const navigated: string[] = [];
+        const errors = sandbox.stub(vscode.window, 'showErrorMessage').resolves(undefined);
+        sandbox
+            .stub(vscode.workspace, 'workspaceFolders')
+            .value([{ uri: vscode.Uri.file(root), name: 'mounted project', index: 0 }]);
+        sandbox.stub(vscode.window, 'showQuickPick').callsFake((async (
+            items: unknown,
+            options: vscode.QuickPickOptions,
+        ) => {
+            const choices = (await items) as (vscode.QuickPickItem & {
+                value?: string;
+                path?: string;
+            })[];
+            const provider = choices.find((item) => item.value === 'webr');
+            if (provider) {
+                return provider;
+            }
+            assert.match(options.title ?? '', /webR/);
+            const target = options.title?.endsWith(' · /') ? '/tmp' : file;
+            navigated.push(target);
+            const choice = choices.find((item) => item.path === target);
+            assert.ok(choice, 'The file picker should offer ' + target);
+            return choice;
+        }) as never);
+        sandbox.stub(vscode.window, 'showInputBox').callsFake(() => Promise.resolve(names.shift()));
+        sandbox
+            .stub(vscode.window, 'showWarningMessage')
+            .callsFake(((_message: string, ...items: unknown[]) =>
+                Promise.resolve(
+                    items.includes('Restart Session') ? 'Restart Session' : 'Stop Session',
+                )) as never);
+
+        async function start(label: string) {
+            await vscode.commands.executeCommand('r.interactive.new');
+            manager.refresh();
+            const manifest = manager.getChildren().find((m) => m.label === label);
+            assert.ok(manifest, JSON.stringify(errors.args));
+            opened.push(manifest);
+            const notebook = vscode.workspace.notebookDocuments.find(
+                (n) => n.metadata.rSessionId === manifest.id,
+            );
+            assert.ok(notebook);
+            return { manifest, notebook };
+        }
+        async function finished(
+            notebook: vscode.NotebookDocument,
+            source: string,
+        ): Promise<vscode.NotebookCell> {
+            const find = () =>
+                notebook.getCells().find((cell) => cell.document.getText() === source);
+            await until(
+                () => find()?.executionSummary?.success === true,
+                () =>
+                    'webR source did not complete: ' +
+                    JSON.stringify({
+                        source,
+                        errors: errors.args,
+                        cells: notebook
+                            .getCells()
+                            .map((c) => [c.document.getText(), c.executionSummary?.success]),
+                    }),
+            );
+            return find()!;
+        }
+        async function focus(document: vscode.TextDocument): Promise<void> {
+            const editor = await vscode.window.showTextDocument(document, {
+                viewColumn: vscode.ViewColumn.Active,
+                preserveFocus: false,
+                preview: false,
+            });
+            await until(() => vscode.window.activeTextEditor === editor);
+        }
+        async function replace(document: vscode.TextDocument, text: string): Promise<void> {
+            const edit = new vscode.WorkspaceEdit();
+            edit.replace(
+                document.uri,
+                new vscode.Range(
+                    document.positionAt(0),
+                    document.positionAt(document.getText().length),
+                ),
+                text,
+            );
+            assert.ok(await vscode.workspace.applyEdit(edit));
+        }
+        const sessionDocument = (manifest: SessionManifest) =>
+            vscode.workspace.textDocuments.find(
+                (doc) =>
+                    doc.uri.scheme === 'vscode-r-webr' &&
+                    doc.uri.authority === manifest.id &&
+                    doc.uri.path === '/' + manifest.generation + file,
+            );
+        try {
+            await config.update(
+                'interactive.supervision',
+                'detached',
+                vscode.ConfigurationTarget.Global,
+            );
+            await prepareNodeWebR(root, (dir) =>
+                fs.promises.cp(path.dirname(require.resolve('webr')), dir, { recursive: true }),
+            );
+            const a = await start('file owner A');
+            const view = [...ui.views.values()].find(
+                (item) => item.client.manifest.id === a.manifest.id,
+            );
+            assert.ok(view);
+            await until(
+                () =>
+                    view.controller.label.startsWith('webR: file owner A') &&
+                    ui.status.text.includes('webR: file owner A'),
+            );
+            assert.match(String(manager.getTreeItem(a.manifest).description), /webR/);
+            await until(() =>
+                a.notebook.getCells().some((cell) => {
+                    const text = cell.document.getText();
+                    return (
+                        cell.kind === vscode.NotebookCellKind.Markup &&
+                        text.includes('/project') &&
+                        text.includes('/tmp') &&
+                        text.includes('Open webR Session File')
+                    );
+                }),
+            );
+            const makeA =
+                'owner <- "A"; writeLines("initial_A <- TRUE", "/tmp/owner-script.R"); file.edit("/tmp/owner-script.R")';
+            await vscode.commands.executeCommand('r.runSelection', makeA);
+            await finished(a.notebook, makeA);
+            await until(
+                () => !!sessionDocument(a.manifest),
+                () => 'file.edit() did not open the owner file: ' + JSON.stringify(errors.args),
+            );
+            const docA = sessionDocument(a.manifest)!;
+            assert.match(docA.getText(), /initial_A/);
+            assert.strictEqual(docA.languageId, 'r');
+
+            const b = await start('file owner B');
+            const makeB = 'owner <- "B"; writeLines("initial_B <- TRUE", "/tmp/owner-script.R")';
+            await vscode.commands.executeCommand('r.runSelection', makeB);
+            await finished(b.notebook, makeB);
+            await vscode.commands.executeCommand('r.interactive.openSessionFile', b.manifest);
+            await until(() => !!sessionDocument(b.manifest));
+            const docB = sessionDocument(b.manifest)!;
+            assert.match(docB.getText(), /initial_B/);
+            assert.notStrictEqual(docA.uri.toString(), docB.uri.toString());
+            assert.deepStrictEqual(navigated, ['/tmp', file]);
+
+            await focus(docA);
+            const saved =
+                'stopifnot(owner == "A", any(grepl("saved_A", readLines("/tmp/owner-script.R")))); saved_A <- 21';
+            await replace(docA, saved);
+            assert.ok(await docA.save());
+            await vscode.commands.executeCommand('r.runSource');
+            await finished(a.notebook, saved);
+            const unsaved =
+                'stopifnot(owner == "A", saved_A == 21, !any(grepl("unsaved_A", readLines("/tmp/owner-script.R")))); unsaved_A <- saved_A * 2';
+            await replace(docA, unsaved);
+            assert.ok(docA.isDirty);
+            await vscode.commands.executeCommand('r.runSource');
+            await finished(a.notebook, unsaved);
+            assert.ok(
+                docA.isDirty,
+                'Run Source should execute an unsaved editor buffer without implicitly saving it',
+            );
+            assert.ok(
+                !b.notebook
+                    .getCells()
+                    .some((cell) => [saved, unsaved].includes(cell.document.getText())),
+            );
+            assert.match(
+                Buffer.from(await vscode.workspace.fs.readFile(docB.uri)).toString(),
+                /initial_B/,
+            );
+            // Save current content so closing the test tabs never needs a discard prompt.
+            assert.ok(await docA.save());
+
+            fs.writeFileSync(path.join(root, 'host-source.R'), 'host_file <- TRUE');
+            await vscode.commands.executeCommand(
+                'r.interactive.openSessionFile',
+                b.manifest,
+                '/project/host-source.R',
+            );
+            await until(
+                () =>
+                    vscode.window.activeTextEditor?.document.uri.toString() ===
+                    vscode.Uri.file(path.join(root, 'host-source.R')).toString(),
+            );
+            await vscode.commands.executeCommand('r.interactive.restart', a.manifest);
+            manager.refresh();
+            const restarted = manager
+                .getChildren()
+                .find((m) => m.id === a.manifest.id && m.generation !== a.manifest.generation);
+            assert.ok(restarted, JSON.stringify(errors.args));
+            opened[0] = restarted;
+            const replacement = [...ui.views.values()].find(
+                (item) =>
+                    item.client.manifest.id === restarted.id &&
+                    item.client.manifest.generation === restarted.generation,
+            );
+            assert.ok(replacement);
+            const freshCode = 'writeLines("new_generation", "/tmp/owner-script.R")';
+            await replacement.client.request('submit', {
+                submission: { id: randomUUID(), code: freshCode },
+            });
+            await finished(a.notebook, freshCode);
+            await assert.rejects(
+                Promise.resolve(vscode.workspace.fs.writeFile(docA.uri, Buffer.from('stale save'))),
+            );
+            assert.match(
+                Buffer.from(await vscode.workspace.fs.readFile(docB.uri)).toString(),
+                /initial_B/,
+            );
+            const freshUri = docA.uri.with({ path: '/' + restarted.generation + file });
+            assert.match(
+                Buffer.from(await vscode.workspace.fs.readFile(freshUri)).toString(),
+                /new_generation/,
+            );
+            assert.ok(errors.notCalled, JSON.stringify(errors.args));
+        } finally {
+            try {
+                for (const manifest of opened.reverse()) {
+                    await vscode.commands.executeCommand('r.interactive.stop', manifest);
+                    await vscode.commands.executeCommand('r.interactive.detach', manifest);
+                }
+            } finally {
+                sandbox.restore();
+                await config.update(
+                    'interactive.supervision',
+                    previous,
+                    vscode.ConfigurationTarget.Global,
+                );
+            }
+        }
+    });
     test('missing explicit tmux reports a recovery setting before installing or creating a session', async function () {
         if (process.platform === 'win32') {
             this.skip();
@@ -1612,7 +1865,7 @@ suite('Interactive VS Code integration', function () {
     test('the kernel button shows session identity, process details and live activity', async () => {
         const manifest = manifests[0];
         await vscode.commands.executeCommand('r.interactive.open', manifest);
-        await until(() => controller.label === `R: ${manifest.label} · idle`);
+        await until(() => controller.label === `arf: ${manifest.label} · idle`);
         assert.ok(controller.description?.includes(`PID ${manifest.rPid ?? ''}`));
         assert.ok(controller.detail?.includes(manifest.directory));
         assert.match(controller.description ?? '', /^R \d/);
@@ -1956,7 +2209,7 @@ suite('Interactive VS Code integration', function () {
         const created = sinon.spy(vscode.notebooks, 'createNotebookController');
         const errors = sinon.stub(vscode.window, 'showErrorMessage').resolves(undefined);
         try {
-            const restoredManager = new Manager(context);
+            const restoredManager = new Manager(context, registeredSessionFiles(context));
             context.subscriptions.push(restoredManager);
             await until(() =>
                 notebooks.every((notebook, i) => notebook.metadata.rSessionId === manifests[i].id),
@@ -3257,7 +3510,7 @@ cat("\n")`;
                     command,
                     ...args,
                 );
-                if (args[3] === 'R: New session focus') {
+                if (args[3] === 'arf: New session focus') {
                     // Emulate native models retained under a recycled numbered URI.
                     const retained = new vscode.WorkspaceEdit();
                     retained.set(result.notebookUri, [
@@ -3310,7 +3563,7 @@ cat("\n")`;
             assert.strictEqual(
                 vscode.window.tabGroups.all
                     .flatMap((group) => group.tabs)
-                    .filter((tab) => tab.label === 'R: New session focus').length,
+                    .filter((tab) => tab.label === 'arf: New session focus').length,
                 1,
                 'Focusing the new native input must not open a duplicate tab in the previous editor group',
             );

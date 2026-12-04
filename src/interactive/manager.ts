@@ -1,4 +1,6 @@
 import { DesktopWebRPackageSource } from './webRPackageStore';
+import { AgentWebRFileAccess } from './webRFiles';
+import { WEBR_FILE_SCHEME, sessionFileOwner, WebRSessionFiles } from '../webr/sessionFiles';
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -65,7 +67,13 @@ import { queryTablePage } from './tableQuery';
 import { tableColumnAlignment, tableDisplayValue, tableSnapshotSummary } from './tableFormatting';
 import { HistoryPage, searchHistory } from './history';
 import { readExecutionRecordsAsync, readPreviousJournalAsync } from './journal';
-import { sessionAge, sessionPresentation, sessionProcessLabel } from './sessionPresentation';
+import {
+    sessionAge,
+    sessionPresentation,
+    sessionProcessLabel,
+    sessionProviderLabel,
+    sessionTitle,
+} from './sessionPresentation';
 import {
     STOP_REQUEST_TIMEOUT_MS,
     runningSessions,
@@ -86,6 +94,7 @@ interface InteractiveView {
     controller: vscode.NotebookController;
     controllers: vscode.NotebookController[];
     inputUri?: vscode.Uri;
+    fileRegistration?: vscode.Disposable;
     executions: Map<
         string,
         { task: vscode.NotebookCellExecution; started: boolean; startTime?: number }
@@ -140,6 +149,7 @@ export class InteractiveManager
     private messages = vscode.notebooks.createRendererMessaging('r-interactive-renderer');
     private serializer = new InteractiveSerializer();
     private root: string;
+    private restoringConnections?: Promise<void>;
     private closed = false;
     private clientId: string;
     private savedConnections: Map<string, SavedConnection>;
@@ -161,7 +171,10 @@ export class InteractiveManager
     >();
     private status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 20);
 
-    constructor(private context: vscode.ExtensionContext) {
+    constructor(
+        private context: vscode.ExtensionContext,
+        private sessionFiles?: WebRSessionFiles,
+    ) {
         // A restart replaces the transcript, invalidating pending formatting edits.
         this.disposables.push(
             new InteractiveInputFeatures(
@@ -173,6 +186,10 @@ export class InteractiveManager
                     )?.model,
             ),
         );
+        if (this.sessionFiles) {
+            this.sessionFiles.waitForReconnect = (id, generation) =>
+                this.opening.get(`${id}:${generation}`) ?? this.restoringConnections;
+        }
         this.root = util.config().get<string>('interactive.storagePath') || defaultStorage();
         this.clientId = randomUUID();
         // Native Interactive tabs restore their URI, but discard notebook metadata.
@@ -275,6 +292,57 @@ export class InteractiveManager
         command('r.interactive.history', (value) =>
             this.forView(value, (view) => this.history(view)),
         );
+        command('r.interactive.openSessionFile', async (value, selectedPath) => {
+            const files = this.sessionFiles;
+            if (!files) {
+                throw new Error('The webR session filesystem is unavailable.');
+            }
+            const file =
+                typeof selectedPath === 'string'
+                    ? selectedPath
+                    : typeof value === 'string'
+                      ? value
+                      : undefined;
+            let owner = typeof value === 'string' ? undefined : value;
+            if (!owner && this.active?.client.manifest.provider !== 'webr') {
+                this.refresh();
+                const webR = await runningSessions(
+                    this.manifests.filter((session) => session.provider === 'webr'),
+                );
+                if (!webR.length) {
+                    throw new Error('Start a webR Interactive session to open a session file.');
+                }
+                owner =
+                    webR.length === 1
+                        ? webR[0]
+                        : (
+                              await vscode.window.showQuickPick(
+                                  webR.map((manifest) => ({
+                                      label: manifest.label,
+                                      description: this.sessionChoiceDescription(manifest),
+                                      detail: manifest.directory + ' · ' + manifest.id.slice(0, 8),
+                                      manifest,
+                                  })),
+                                  { title: 'Open webR Session File' },
+                              )
+                          )?.manifest;
+                if (!owner) {
+                    return;
+                }
+            }
+            return this.forView(owner, (view) => {
+                const { id, generation, provider, capabilities } = view.client.manifest;
+                if (provider !== 'webr') {
+                    throw new Error('Choose a webR Interactive session to open its files.');
+                }
+                if (!capabilities.webRFiles) {
+                    throw new Error(
+                        'Restart this webR session with a current agent to open its files.',
+                    );
+                }
+                return files.open(id, generation, file);
+            });
+        });
         command('r.interactive.plots', (value) => this.forView(value, (view) => this.plots(view)));
         command('r.interactive.cancelQueued', (value) =>
             this.forView(value, (view) => this.cancelQueued(view)),
@@ -352,6 +420,15 @@ export class InteractiveManager
         );
         this.status.name = 'R Interactive session';
         this.status.command = 'r.interactive.connect';
+        this.disposables.push(
+            vscode.workspace.onDidOpenTextDocument((document) => {
+                const owner = sessionFileOwner(document.uri);
+                const view = owner && this.views.get(`${owner.id}:${owner.generation}`);
+                if (view && !view.disposed) {
+                    session.bindSessionDocument(document.uri, view.target);
+                }
+            }),
+        );
         this.disposables.push(this.status);
         const ageTimer = setInterval(() => {
             this.changes.fire(undefined);
@@ -461,7 +538,11 @@ export class InteractiveManager
         );
         setInteractiveExecutor(async (code, resource, source, offerTarget) => {
             const mode = util.config(resource).get<string>('interactive.executionTarget', 'auto');
-            if (mode === 'terminal' || (!this.routing && mode !== 'interactive' && !offerTarget)) {
+            const sessionFile = resource?.scheme === WEBR_FILE_SCHEME;
+            if (
+                !sessionFile &&
+                (mode === 'terminal' || (!this.routing && mode !== 'interactive' && !offerTarget))
+            ) {
                 return false;
             }
             try {
@@ -472,6 +553,20 @@ export class InteractiveManager
                             ? [...this.views.values()].find((item) => item.target === bound)
                             : this.active
                         : undefined;
+                if (sessionFile) {
+                    const owner = resource && sessionFileOwner(resource);
+                    view = owner ? this.views.get(`${owner.id}:${owner.generation}`) : undefined;
+                    if (
+                        !view ||
+                        view.disposed ||
+                        !view.client.connected ||
+                        ['exited', 'stopping'].includes(view.client.manifest.status)
+                    ) {
+                        throw new Error(
+                            'This file belongs to a webR session generation that is no longer connected.',
+                        );
+                    }
+                }
                 if (view?.restarting) {
                     throw new Error(
                         'R is restarting. Wait for the restart notice before running code.',
@@ -514,7 +609,9 @@ export class InteractiveManager
         });
         this.refresh();
         if (util.config().get<boolean>('interactive.restore', true)) {
-            void this.restoreConnections();
+            this.restoringConnections = this.restoreConnections().finally(() => {
+                this.restoringConnections = undefined;
+            });
         }
     }
 
@@ -690,7 +787,7 @@ export class InteractiveManager
               : manifest.status === 'input'
                 ? 'question'
                 : 'terminal';
-        this.status.text = `$(${icon}) R: ${manifest.label} · ${state}${queued ? ` · ${queued} queued` : ''}${view.client.connected && !view.client.control ? ' · observing' : ''}`;
+        this.status.text = `$(${icon}) ${sessionTitle(manifest)} · ${state}${queued ? ` · ${queued} queued` : ''}${view.client.connected && !view.client.control ? ' · observing' : ''}`;
         this.status.tooltip = `${
             sessionPresentation(
                 manifest,
@@ -740,6 +837,14 @@ export class InteractiveManager
         const actions = [
             { label: '$(plug) Switch Session…', command: 'r.interactive.connect' },
             { label: '$(add) New Session…', command: 'r.interactive.new' },
+            ...(view.client.manifest.provider === 'webr'
+                ? [
+                      {
+                          label: '$(folder-opened) Session Files…',
+                          command: 'r.interactive.openSessionFile',
+                      },
+                  ]
+                : []),
             { label: 'Session', kind: vscode.QuickPickItemKind.Separator },
             { label: '$(edit) Rename…', command: 'r.interactive.rename' },
             { label: '$(info) Session Details', command: 'r.interactive.info' },
@@ -1126,12 +1231,13 @@ export class InteractiveManager
         );
         const item = new vscode.TreeItem(manifest.label);
         item.id = `${manifest.id}:${manifest.generation}`;
-        item.description = `${presentation.state} · ${manifest.provider}`;
+        item.description = `${presentation.state} · ${sessionProviderLabel(manifest)}`;
         const age = sessionAge(manifest);
         if (age) {
             item.description += ` · ${age}`;
         }
-        item.contextValue = 'rInteractiveSession';
+        item.contextValue =
+            manifest.provider === 'webr' ? 'rInteractiveSession.webR' : 'rInteractiveSession';
         if (view?.client.connected && !view.client.control) {
             item.description += ' · observing';
         }
@@ -1504,7 +1610,7 @@ export class InteractiveManager
 
     private sessionChoiceDescription(manifest: SessionManifest): string {
         const age = sessionAge(manifest);
-        return `${manifest.status} · ${manifest.provider} · ${sessionProcessLabel(manifest)}${age ? ` · ${age}` : ''}`;
+        return `${manifest.status} · ${sessionProviderLabel(manifest)} · ${sessionProcessLabel(manifest)}${age ? ` · ${age}` : ''}`;
     }
 
     private async pick(): Promise<void> {
@@ -1600,7 +1706,7 @@ export class InteractiveManager
                 const controller = vscode.notebooks.createNotebookController(
                     `r-${manifest.id}-${manifest.generation}-${type}`,
                     type,
-                    `R: ${manifest.label}`,
+                    sessionTitle(manifest),
                 );
                 controller.supportedLanguages = ['r'];
                 controller.supportsExecutionOrder = true;
@@ -1661,7 +1767,7 @@ export class InteractiveManager
                     { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true },
                     existing?.uri ?? (savedUri ? vscode.Uri.parse(savedUri) : undefined),
                     `${this.context.extension.id}/${native.id}`,
-                    `R: ${manifest.label}`,
+                    sessionTitle(manifest),
                 );
                 if (!result?.notebookUri || !result.inputUri) {
                     throw new Error('Interactive Window returned no document');
@@ -1720,6 +1826,7 @@ export class InteractiveManager
                 hidden: new Set(),
             };
             this.views.set(key, view);
+            this.attachFiles(view);
             controller.updateNotebookAffinity(
                 notebook,
                 vscode.NotebookControllerAffinity.Preferred,
@@ -1795,6 +1902,57 @@ export class InteractiveManager
                 throw new Error(failure, { cause: error });
             }
             throw error;
+        }
+    }
+
+    private attachFiles(view: InteractiveView): void {
+        view.fileRegistration?.dispose();
+        const { id, generation, provider, directory, capabilities } = view.client.manifest;
+        if (!this.sessionFiles || provider !== 'webr' || !capabilities.webRFiles) {
+            return;
+        }
+        let projectUri = vscode.Uri.file(directory);
+        for (const folder of vscode.workspace.workspaceFolders ?? []) {
+            const relative = path.relative(folder.uri.fsPath, directory);
+            if (
+                relative !== '..' &&
+                !relative.startsWith('..' + path.sep) &&
+                !path.isAbsolute(relative)
+            ) {
+                projectUri = vscode.Uri.joinPath(
+                    folder.uri,
+                    ...relative.split(path.sep).filter(Boolean),
+                );
+                break;
+            }
+        }
+        view.fileRegistration = this.sessionFiles.add({
+            id,
+            generation,
+            get label() {
+                return view.client.manifest.label;
+            },
+            initialDirectory: '/',
+            projectUri,
+            files: () => {
+                if (
+                    view.disposed ||
+                    !view.client.connected ||
+                    view.client.manifest.generation !== generation
+                ) {
+                    return Promise.reject(
+                        new Error('Reconnect to the owning webR session to access its files.'),
+                    );
+                }
+                return Promise.resolve(new AgentWebRFileAccess(view.client));
+            },
+            onOpen: (uri) => session.bindSessionDocument(uri, view.target),
+        });
+        for (const doc of vscode.workspace.textDocuments) {
+            const owner = sessionFileOwner(doc.uri);
+            if (owner?.id === id && owner.generation === generation) {
+                session.bindSessionDocument(doc.uri, view.target);
+            }
         }
     }
 
@@ -1922,7 +2080,11 @@ export class InteractiveManager
         snapshot: AgentSnapshot,
         preserveDrafts: boolean,
     ): Promise<void> {
-        const previousCells = preserveDrafts ? view.notebook.getCells() : [];
+        const previousCells = preserveDrafts
+            ? view.notebook
+                  .getCells()
+                  .filter((cell) => !restoredCellMetadata(cell.metadata).rWebRFileNotice)
+            : [];
         for (const { task } of view.executions.values()) {
             task.end(undefined);
         }
@@ -1960,6 +2122,9 @@ export class InteractiveManager
         }
         const cells: vscode.NotebookCellData[] = [];
         for (const model of [...view.history, view.model]) {
+            if (snapshot.manifest.provider === 'webr') {
+                cells.push(this.webRFileNotice(model.generation));
+            }
             for (const cell of model.cells.values()) {
                 if (!view.hidden.has(cell.record.id)) {
                     const data = await this.cellData(view, cell);
@@ -2171,6 +2336,10 @@ export class InteractiveManager
             return;
         }
         const changed = view.model.apply(event);
+        if (event.type === 'finished') {
+            this.sessionFiles?.refresh(view.client.manifest.id, view.client.manifest.generation);
+        }
+
         this.updateStatus();
         if (event.type === 'state') {
             view.client.manifest.status = event.data.status as SessionManifest['status'];
@@ -2271,6 +2440,23 @@ export class InteractiveManager
             const params = object(event.data.params ?? {});
             if (event.data.method === 'jdv/rowCount') {
                 applyJdvRowCount(view.target.sessionId, params);
+            }
+            if (
+                event.data.method === 'webR/openFile' &&
+                view.client.control &&
+                typeof params.path === 'string' &&
+                view.client.manifest.provider === 'webr'
+            ) {
+                // Opening an editor can request the file through the same agent.
+                // Release event delivery before serving that filesystem request.
+                void this.sessionFiles
+                    ?.open(
+                        view.client.manifest.id,
+                        view.client.manifest.generation,
+                        params.path,
+                        params.create === true,
+                    )
+                    .catch((error) => this.report(error));
             }
             if (event.data.method === 'help') {
                 await session.showHelpNotification(params);
@@ -3350,6 +3536,16 @@ export class InteractiveManager
         }
     }
 
+    private webRFileNotice(generation: string): vscode.NotebookCellData {
+        const cell = new vscode.NotebookCellData(
+            vscode.NotebookCellKind.Markup,
+            '**webR files** · `/project` is the project directory on the R host. Files in `/home/web_user` and `/tmp` disappear when this session stops or restarts. Use **R: Open webR Session File…** to open a file in VS Code.',
+            'markdown',
+        );
+        cell.metadata = persistentCellMetadata({ rWebRFileNotice: generation }, 'markdown');
+        return cell;
+    }
+
     private noticeData(
         view: InteractiveView,
         state: 'stopped' | 'restarting' | 'restarted' | 'restartFailed',
@@ -3558,6 +3754,7 @@ export class InteractiveManager
             const target = this.registerTarget(view.client);
             session.replaceSessionTransport(view.target, target);
             view.target = target;
+            this.attachFiles(view);
             this.listen(view, view.client);
             await view.client.connect();
             const deadline = Date.now() + 30000;
@@ -3597,6 +3794,15 @@ export class InteractiveManager
             ]);
             await vscode.workspace.applyEdit(edit);
             await this.queueNotice(view, 'restarted', generation);
+            if (manifest.provider === 'webr') {
+                const notice = new vscode.WorkspaceEdit();
+                notice.set(view.notebook.uri, [
+                    vscode.NotebookEdit.insertCells(view.notebook.cellCount, [
+                        this.webRFileNotice(manifest.generation),
+                    ]),
+                ]);
+                await vscode.workspace.applyEdit(notice);
+            }
             if (view.model.cells.size) {
                 const cells = await Promise.all(
                     [...view.model.cells.values()].map((cell) => this.cellData(view, cell)),
@@ -3797,6 +4003,7 @@ export class InteractiveManager
     }
 
     private disposeView(view: InteractiveView, forget = true): void {
+        view.fileRegistration?.dispose();
         if (view.disposed) {
             return;
         }
