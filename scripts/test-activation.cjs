@@ -192,13 +192,23 @@ exports.run = async (api) => {
             }
             case 'webr-language': {
                 const definition = await vscode.workspace.openTextDocument({language:'r', content:'double_it <- function(x) x * 2\n'});
-                const caller = await vscode.workspace.openTextDocument({language:'r', content:'answer <- double_it(21)\n'});
+                const lines = ['answer <- double_it(21)', 'local_value <- 1', 'glue::glue("{local_v}")',
+                    'as_record <- function(x) x', 'as_record(list(parser_field = 1))$par'];
+                const caller = await vscode.workspace.openTextDocument({language:'r', content:lines.join('\n')});
                 await vscode.window.showTextDocument(caller);
                 const symbols = () => vscode.commands.executeCommand('vscode.executeDocumentSymbolProvider', definition.uri);
                 await until(async () => (await symbols())?.some(symbol => symbol.name === 'double_it'),
                     'The webR language server did not publish an outline', 180000);
                 const target = await vscode.commands.executeCommand('vscode.executeDefinitionProvider', caller.uri, new vscode.Position(0, 14));
                 assert.ok(target.some(location => (location.uri ?? location.targetUri).toString() === definition.uri.toString()));
+                const complete = (line, column) => vscode.commands.executeCommand('vscode.executeCompletionItemProvider',
+                    caller.uri, new vscode.Position(line, column));
+                const label = (item) => typeof item.label === 'string' ? item.label : item.label.label;
+                const glue = await complete(2, lines[2].indexOf('}'));
+                assert.ok(glue?.items.some(item => label(item) === 'local_value'), 'Missing completion inside glue()');
+                const members = await complete(4, lines[4].length);
+                assert.ok(members?.items.some(item => label(item) === 'parser_field' && item.kind === vscode.CompletionItemKind.Field),
+                    'Missing inferred list field');
                 const edits = new vscode.WorkspaceEdit();
                 edits.replace(definition.uri, new vscode.Range(0, 0, 0, 9), 'triple_it');
                 assert.ok(await vscode.workspace.applyEdit(edits));
