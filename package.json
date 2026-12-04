@@ -2826,6 +2826,7 @@
     "tar": "7.5.24",
     "vscode-jsonrpc": "10.0.0",
     "vscode-languageclient": "^11.0.0",
+    "vscode-languageserver-textdocument": "1.0.16",
     "webr": "0.6.1",
     "winreg": "^1.2.5",
     "ws": "^8.23.0"

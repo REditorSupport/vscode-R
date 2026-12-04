@@ -465,6 +465,10 @@ export class LanguageService implements Disposable {
                         baseUrl,
                         signal: client.startupSignal,
                         loadAsset: cachedWebRAssets(extensionContext),
+                        packageSource:
+                            provider === 'webr'
+                                ? target?.webRPackageSource?.forWorker()
+                                : undefined,
                     });
                     client.ownResource(() => session.close());
                     return createWebRMessageTransports(session);

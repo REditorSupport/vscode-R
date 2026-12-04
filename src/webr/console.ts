@@ -1,4 +1,6 @@
 import type { WebR } from 'webr';
+import { WebRPackageCapture } from './packageCapture';
+import type { WebRPackageContextEvent } from './packageContext';
 import { consoleRunner } from './consoleRunner';
 import { inspectWebRViewer, prepareWebRViewers } from './viewers';
 import { checkHtmlSize, type HtmlBundle, validateHtmlBundle } from '../interactive/htmlBundle';
@@ -6,6 +8,7 @@ import { checkHtmlSize, type HtmlBundle, validateHtmlBundle } from '../interacti
 export type WebRConsoleResult = 'success' | 'error' | 'interrupted';
 
 export type WebRConsoleEvent =
+    | WebRPackageContextEvent
     | { type: 'stream'; channel: 'stdout' | 'stderr'; text: string }
     | { type: 'started' }
     | { type: 'input'; prompt: string }
@@ -35,13 +38,22 @@ export class WebRConsole {
     private active?: Cell;
     private sequence = 0;
     private closed = false;
+    private readonly packages: WebRPackageCapture;
+    private packageError?: string;
 
     constructor(
         private readonly runtime: WebR,
         private readonly onEvent: (event: WebRConsoleEvent) => void,
         private readonly supportsInterrupt: boolean,
         private readonly onExit?: (error?: Error) => void,
-    ) {}
+        crypto: Pick<Crypto, 'randomUUID' | 'subtle'> = globalThis.crypto,
+    ) {
+        this.packages = new WebRPackageCapture(runtime, crypto, (message) => {
+            if (!this.closed) {
+                this.onEvent({ type: 'stream', channel: 'stderr', text: message + '\n' });
+            }
+        });
+    }
 
     async start(): Promise<void> {
         await this.runtime.init();
@@ -58,6 +70,10 @@ export class WebRConsole {
         await this.runtime.FS.mkdir(root);
         await prepareWebRViewers(this.runtime);
         await this.runtime.evalRVoid(consoleRunner);
+        const initial = await this.packages.start();
+        if (initial) {
+            this.onEvent(initial);
+        }
         void this.pump().catch((error) =>
             this.end(error instanceof Error ? error : new Error(String(error))),
         );
@@ -325,6 +341,21 @@ export class WebRConsole {
                 await this.runtime.evalRVoid(
                     'base::unlink(' + JSON.stringify(cell.directory) + ', recursive = TRUE)',
                 );
+            }
+            try {
+                const update = await this.packages.capture();
+                if (update) {
+                    this.onEvent(update);
+                }
+                this.packageError = undefined;
+            } catch (error) {
+                const message =
+                    'Could not synchronize webR packages with the language server: ' +
+                    String(error);
+                if (!this.closed && this.packageError !== message) {
+                    this.packageError = message;
+                    this.onEvent({ type: 'stream', channel: 'stderr', text: message + '\n' });
+                }
             }
             this.active = undefined;
             cell.resolve(cell.outcome);

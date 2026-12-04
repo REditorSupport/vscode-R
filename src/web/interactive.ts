@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { InteractiveSerializer } from '../interactive/notebook';
 import { BrowserSession } from './session';
+import type { WebRPackageSource } from '../webr/packageContext';
 import { exportFile, importFiles } from './files';
 
 const notebookType = 'r-interactive';
@@ -21,6 +22,8 @@ export class BrowserInteractive implements vscode.Disposable {
         'R (webR)',
     );
     private readonly sessions = new Map<vscode.NotebookDocument, BrowserSession>();
+    private readonly packageUpdates = new vscode.EventEmitter<vscode.NotebookDocument>();
+    readonly onDidChangePackages = this.packageUpdates.event;
     private readonly registrations: vscode.Disposable[];
     private last?: vscode.NotebookDocument;
     private opening?: Promise<vscode.NotebookDocument>;
@@ -43,6 +46,7 @@ export class BrowserInteractive implements vscode.Disposable {
         this.controller.interruptHandler = (doc) => this.interrupt(doc);
         const messages = vscode.notebooks.createRendererMessaging('r-interactive-renderer');
         this.registrations = [
+            this.packageUpdates,
             messages.onDidReceiveMessage(async ({ editor, message: raw }) => {
                 const message = raw as Record<string, unknown> | undefined;
                 if (
@@ -124,13 +128,32 @@ export class BrowserInteractive implements vscode.Disposable {
                   ));
     }
 
+    packageSource(doc: vscode.NotebookDocument): WebRPackageSource {
+        // Resolve on every call: the language client may start before R does or
+        // remain open while the notebook replaces its execution worker.
+        return {
+            current: () => this.sessions.get(doc)?.packageContext,
+            readArchive: (digest) => {
+                const bytes = this.sessions.get(doc)?.readPackageArchive(digest);
+                if (!bytes) {
+                    return Promise.reject(
+                        new Error('The webR package is no longer available in this session.'),
+                    );
+                }
+                return Promise.resolve(bytes);
+            },
+        };
+    }
+
     private session(doc: vscode.NotebookDocument): BrowserSession {
         if (this.disposed || doc.isClosed) {
             throw new Error('The R Interactive notebook is closed.');
         }
         let session = this.sessions.get(doc);
         if (!session) {
-            session = new BrowserSession(this.controller, this.context.extensionUri, doc);
+            session = new BrowserSession(this.controller, this.context.extensionUri, doc, () =>
+                this.packageUpdates.fire(doc),
+            );
             this.sessions.set(doc, session);
         }
         return session;

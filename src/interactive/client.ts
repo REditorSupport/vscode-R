@@ -217,6 +217,9 @@ export class AgentClient extends EventEmitter {
             if (typeof data.runtimeSessionId === 'string') {
                 this.manifest.runtimeSessionId = data.runtimeSessionId;
             }
+            if (typeof data.webRPackageRevision === 'number') {
+                this.manifest.webRPackageRevision = data.webRPackageRevision;
+            }
             if (Array.isArray(data.libraryPaths)) {
                 this.manifest.libraryPaths = data.libraryPaths.map(String);
             }

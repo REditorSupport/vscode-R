@@ -12,6 +12,7 @@ import { createWebRLanguageSession, type WebRLanguageSession } from '../webr/lan
 import { createWebRMessageTransports } from '../webr/messageTransports';
 import { cachedWebRAssets } from '../webr/assetCache';
 import { WEBR_BASE_URL } from '../webr/runtime';
+import type { BrowserInteractive } from './interactive';
 
 /** The service provides one retry action for startup and worker failures. */
 class WorkerLanguageClient extends LanguageClient {
@@ -26,6 +27,7 @@ class WorkerLanguageClient extends LanguageClient {
 
 const interactiveType = 'r-interactive';
 const rLanguages = ['r', 'rmd'];
+const packageContextChanged = '$/webR/packageContextChanged';
 
 interface ClientSlot {
     client: LanguageClient;
@@ -49,7 +51,11 @@ function notebookSelector(notebook: vscode.NotebookDocument): DocumentFilter[] {
 function notebookSession(owner: vscode.Uri, session: WebRLanguageSession): WebRLanguageSession {
     return {
         close: () => session.close(),
+        refreshPackageContext: () => session.refreshPackageContext(),
         dispatch(message) {
+            if (Message.isNotification(message) && message.method === packageContextChanged) {
+                return session.refreshPackageContext().then(() => []);
+            }
             if (Message.isRequest(message) || Message.isNotification(message)) {
                 const params = message.params as { textDocument?: { uri?: unknown } } | undefined;
                 if (typeof params?.textDocument?.uri === 'string') {
@@ -81,8 +87,21 @@ export class BrowserLanguageService implements vscode.Disposable {
     private stopping = Promise.resolve();
     private nativePreferenceReported = false;
 
-    constructor(private readonly context: vscode.ExtensionContext) {
+    constructor(
+        private readonly context: vscode.ExtensionContext,
+        private readonly interactive: BrowserInteractive,
+    ) {
         this.listeners = [
+            interactive.onDidChangePackages((notebook) => {
+                const slot = this.clients.get(notebook.uri.toString());
+                if (slot?.client.isRunning()) {
+                    void slot.client.sendNotification(packageContextChanged).catch((error) => {
+                        if (this.clients.get(notebook.uri.toString()) === slot) {
+                            this.output.appendLine(String(error));
+                        }
+                    });
+                }
+            }),
             vscode.workspace.onDidOpenTextDocument((doc) => {
                 if (rLanguages.includes(doc.languageId)) {
                     this.refresh();
@@ -187,10 +206,17 @@ export class BrowserLanguageService implements vscode.Disposable {
             key === 'source' ? 'r' : 'r:' + key,
             'R Language Server',
             async () => {
+                const owner =
+                    key === 'source'
+                        ? undefined
+                        : vscode.workspace.notebookDocuments.find(
+                              (doc) => doc.uri.toString() === key,
+                          );
                 const session = await createWebRLanguageSession({
                     baseUrl: WEBR_BASE_URL,
                     signal: abort.signal,
                     loadAsset: cachedWebRAssets(this.context),
+                    packageSource: owner ? this.interactive.packageSource(owner) : undefined,
                 });
                 const current = this.clients.get(key);
                 if (abort.signal.aborted || current?.client !== client) {

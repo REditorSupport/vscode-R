@@ -1,6 +1,6 @@
 import * as assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import * as fs from 'node:fs';
 import { createServer } from 'node:http';
@@ -10,6 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { readSessionManifest } from '../../interactive/launcher';
 import { prepareNodeWebR } from '../../webr/nodeRuntime';
 import { AgentClient } from '../../interactive/client';
+import { DesktopWebRPackageSource } from '../../interactive/webRPackageStore';
 import type { AgentConfig, SessionEvent, SessionManifest } from '../../interactive/protocol';
 
 suite('R Interactive webR provider', function () {
@@ -17,20 +18,21 @@ suite('R Interactive webR provider', function () {
     let root: string;
     let project: string;
     let launchDirectory: string;
-    let agent: ChildProcess;
-    let closed: Promise<unknown>;
+    let config: AgentConfig;
+    let workers: { child: ChildProcess; closed: Promise<unknown> }[];
     let client: AgentClient;
     let manifest: SessionManifest;
     let events: SessionEvent[];
 
     setup(async () => {
+        workers = [];
         root = fs.mkdtempSync(path.join(os.tmpdir(), 'vscode-r-webr-'));
         project = path.join(root, 'my project');
         fs.mkdirSync(project);
         const baseUrl = await prepareNodeWebR(root, (directory) =>
             fs.promises.cp(path.dirname(require.resolve('webr')), directory, { recursive: true }),
         );
-        const config: AgentConfig = {
+        config = {
             id: randomUUID(),
             generation: randomUUID(),
             label: 'webR test',
@@ -50,10 +52,15 @@ suite('R Interactive webR provider', function () {
         // Exercise the same process entry point as a managed Interactive agent.
         launchDirectory = path.join(root, 'launcher');
         fs.mkdirSync(launchDirectory);
+        manifest = await startAgent(config);
+        await connect();
+    });
+
+    async function startAgent(config: AgentConfig): Promise<SessionManifest> {
         fs.mkdirSync(config.storage, { mode: 0o700 });
         const configFile = path.join(config.storage, 'config.json');
         fs.writeFileSync(configFile, JSON.stringify(config));
-        agent = spawn(
+        const child = spawn(
             process.execPath,
             [require.resolve('../../interactive/agentMain'), configFile],
             {
@@ -61,26 +68,26 @@ suite('R Interactive webR provider', function () {
                 stdio: 'inherit',
             },
         );
-        closed = once(agent, 'close');
+        workers.push({ child, closed: once(child, 'close') });
         for (let i = 0; i < 500; i++) {
             const ready = readSessionManifest(config.storage, config.id, config.generation);
             if (ready?.status === 'idle') {
-                manifest = ready;
-                await connect();
-                return;
+                return ready;
             }
-            if (ready?.startupError || agent.exitCode !== null || agent.signalCode !== null) {
+            if (ready?.startupError || child.exitCode !== null || child.signalCode !== null) {
                 throw new Error(ready?.startupError ?? 'webR agent exited during startup');
             }
             await delay(20);
         }
         throw new Error('webR agent did not become ready');
-    });
+    }
 
     teardown(async () => {
         client?.close();
-        agent?.kill();
-        await closed;
+        for (const worker of workers) {
+            worker.child.kill();
+        }
+        await Promise.all(workers.map((worker) => worker.closed));
         fs.rmSync(root, { recursive: true, force: true });
     });
 
@@ -359,10 +366,9 @@ suite('R Interactive webR provider', function () {
         assert.equal((await client.snapshot()).manifest.status, 'exited');
     });
 
-    test('installs packages from the configured Wasm repository without replacing library or require', async () => {
+    async function withPackageRepository(operation: () => Promise<void>): Promise<void> {
         // Serve a tiny binary fixture through the ordinary package index and tarball paths.
-        const http = await import('node:http');
-        const server = http.createServer((request, response) => {
+        const server = createServer((request, response) => {
             const name = request.url?.split('/').at(-1);
             if (name === 'PACKAGES.rds' || name === 'vscoderfixture_1.0.0.tgz') {
                 response.end(fs.readFileSync(path.join(project, name)));
@@ -377,22 +383,159 @@ suite('R Interactive webR provider', function () {
         try {
             const address = server.address();
             assert.ok(address && typeof address === 'object');
-            const id = await submit(`local({
+            const fixture = await submit(`local({
                 pkg <- "vscoderfixture"
                 dir.create(file.path(pkg, "Meta"), recursive = TRUE)
                 meta <- readRDS(system.file("Meta", "package.rds", package = "datasets"))
                 meta$DESCRIPTION[c("Package", "Version")] <- c(pkg, "1.0.0")
                 write.dcf(as.data.frame(as.list(meta$DESCRIPTION)), file.path(pkg, "DESCRIPTION"))
                 saveRDS(meta, file.path(pkg, "Meta", "package.rds"))
-                writeLines(character(), file.path(pkg, "NAMESPACE"))
+                dir.create(file.path(pkg, "R"))
+                writeLines(c(
+                    "fixture_add <- function(fixture_amount = 17L) fixture_amount + 1L",
+                    ".onLoad <- function(...) if (isTRUE(getOption('vscoderfixture.track'))) writeLines('loaded', 'fixture-loaded')"
+                ), file.path(pkg, "R", pkg))
+                writeLines("export(fixture_add)", file.path(pkg, "NAMESPACE"))
                 utils::tar("vscoderfixture_1.0.0.tgz", pkg, tar = "internal", compression = "gzip")
                 index <- as.matrix(data.frame(Package = pkg, Version = "1.0.0",
                     Depends = NA_character_, Imports = NA_character_, LinkingTo = NA_character_, row.names = pkg))
                 saveRDS(index, "PACKAGES.rds")
 
+                options(webr_pkg_repos = "http://127.0.0.1:${address.port}")
+            })`);
+            assert.equal((await wait(fixture, 'finished')).data.state, 'success', output(fixture));
+            await operation();
+        } finally {
+            server.closeAllConnections();
+            await new Promise<void>((resolve) => server.close(() => resolve()));
+        }
+    }
+
+    test('publishes installed and attached package state from the owning webR generation', async () => {
+        const name = 'vscoderfixture';
+        const source = new DesktopWebRPackageSource(config.storage, manifest.generation);
+        async function current() {
+            const revision = (await client.snapshot()).manifest.webRPackageRevision;
+            assert.notEqual(revision, undefined);
+            source.update(revision);
+            const context = source.current();
+            assert.ok(context);
+            assert.equal(context.revision, revision);
+            return context;
+        }
+        await withPackageRepository(async () => {
+            // Package discovery must leave user code and namespace loading hooks untouched.
+            const installed = await submit(`
+                previous_libs <- .libPaths()
+                session_lib <- tempfile()
+                dir.create(session_lib)
+                .libPaths(c(session_lib, previous_libs))
+                options(vscoderfixture.track = TRUE)
+                install.packages("vscoderfixture", quiet = TRUE)
+                stopifnot(!("vscoderfixture" %in% loadedNamespaces()))
+            `);
+            assert.equal(
+                (await wait(installed, 'finished')).data.state,
+                'success',
+                output(installed),
+            );
+            const available = await current();
+            const pkg = available.packages.find((item) => item.name === name);
+            assert.ok(pkg);
+            assert.equal(pkg.version, '1.0.0');
+            const digest = pkg.archive;
+            assert.ok(digest);
+            assert.ok(!available.attached.includes(name));
+            assert.ok(!fs.existsSync(path.join(project, 'fixture-loaded')));
+            const unchanged = await submit('invisible(42L)');
+            assert.equal((await wait(unchanged, 'finished')).data.state, 'success');
+            assert.equal((await current()).revision, available.revision);
+
+            const archive = await source.readArchive(digest);
+            assert.equal(createHash('sha256').update(archive).digest('hex'), digest);
+            fs.writeFileSync(path.join(project, 'unrelated.txt'), 'user project file');
+            await assert.rejects(async () =>
+                source.readArchive(path.join(project, 'unrelated.txt')),
+            );
+            await assert.rejects(async () => source.readArchive('0'.repeat(64)));
+
+            const loaded = await submit('library(vscoderfixture); stopifnot(fixture_add() == 18L)');
+            assert.equal((await wait(loaded, 'finished')).data.state, 'success', output(loaded));
+            const attached = await current();
+            assert.ok(attached.attached.includes(name));
+            assert.equal(attached.packages.find((item) => item.name === name)?.archive, digest);
+            assert.ok(attached.revision > available.revision);
+            assert.equal(
+                fs.readFileSync(path.join(project, 'fixture-loaded'), 'utf8').trim(),
+                'loaded',
+            );
+
+            // Restore an editor connection and package reader without re-executing the cell.
+            client.close();
+            await connect();
+            const restored = new DesktopWebRPackageSource(config.storage, manifest.generation);
+            restored.update((await client.snapshot()).manifest.webRPackageRevision);
+            assert.deepEqual(restored.current(), attached);
+            assert.deepEqual(await restored.readArchive(digest), archive);
+
+            const secondConfig = {
+                ...config,
+                id: randomUUID(),
+                generation: randomUUID(),
+                storage: path.join(root, 'peer'),
+            };
+            const second = await startAgent(secondConfig);
+            const peer = new AgentClient(second);
+            try {
+                await peer.connect({ claim: true });
+                const peerSource = new DesktopWebRPackageSource(
+                    secondConfig.storage,
+                    second.generation,
+                );
+                peerSource.update((await peer.snapshot()).manifest.webRPackageRevision);
+                const peerContext = peerSource.current();
+                assert.ok(!peerContext?.packages.some((item) => item.name === name));
+                assert.ok(!peerContext?.attached.includes(name));
+                await assert.rejects(async () => peerSource.readArchive(digest));
+                const wrongGeneration = new DesktopWebRPackageSource(
+                    config.storage,
+                    second.generation,
+                );
+                await assert.rejects(async () => {
+                    wrongGeneration.update(attached.revision);
+                    wrongGeneration.current();
+                    return wrongGeneration.readArchive(digest);
+                });
+            } finally {
+                peer.close();
+            }
+
+            const detached = await submit(
+                'detach("package:vscoderfixture", unload = TRUE); stopifnot(!("package:vscoderfixture" %in% search()))',
+            );
+            assert.equal(
+                (await wait(detached, 'finished')).data.state,
+                'success',
+                output(detached),
+            );
+            const retained = await current();
+            assert.ok(retained.packages.some((item) => item.name === name));
+            assert.ok(!retained.attached.includes(name));
+            assert.ok(retained.revision > attached.revision);
+
+            const removed = await submit('.libPaths(previous_libs)');
+            assert.equal((await wait(removed, 'finished')).data.state, 'success', output(removed));
+            assert.ok(!(await current()).packages.some((item) => item.name === name));
+            await assert.rejects(async () => source.readArchive(digest));
+        });
+    });
+
+    test('installs packages from the configured Wasm repository without replacing library or require', async () => {
+        await withPackageRepository(async () => {
+            const id = await submit(`local({
+                pkg <- "vscoderfixture"
                 lib <- tempfile()
                 dir.create(lib)
-                options(webr_pkg_repos = "http://127.0.0.1:${address.port}")
                 install.packages(pkgs = pkg, lib, quiet = TRUE)
                 stopifnot(identical(library, base::library), identical(require, base::require),
                     identical(requireNamespace, base::requireNamespace))
@@ -406,9 +549,6 @@ suite('R Interactive webR provider', function () {
                 output(absent),
                 /Could not install missingfixture from the webR binary repositories/,
             );
-        } finally {
-            server.closeAllConnections();
-            await new Promise<void>((resolve) => server.close(() => resolve()));
-        }
+        });
     });
 });

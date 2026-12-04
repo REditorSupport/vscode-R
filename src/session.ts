@@ -7,6 +7,8 @@ import {
     isSessRequestId,
     rejectSessAttach,
 } from './sessProtocol';
+import type { DesktopWebRPackageSource } from './interactive/webRPackageStore';
+
 import { isDeepStrictEqual } from 'node:util';
 import * as fs from 'node:fs';
 import * as fsp from 'node:fs/promises';
@@ -142,6 +144,7 @@ export class Session {
     public libraryPaths?: string[];
     public interactiveProvider?: ProviderKind;
     public languageEnvironmentRevision = 0;
+    public webRPackageSource?: DesktopWebRPackageSource;
     public requester?: (data: Record<string, unknown>) => Promise<unknown>;
     public connectionId?: string;
     public attachmentId?: string;

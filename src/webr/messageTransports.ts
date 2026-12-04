@@ -3,7 +3,9 @@ import type { DataCallback, MessageReader, MessageWriter } from 'vscode-jsonrpc'
 import type { WebRLanguageSession } from './languageSession';
 
 /** The same decoded JSON-RPC transport is used by the browser and Node language clients. */
-export function createWebRMessageTransports(session: WebRLanguageSession): {
+export function createWebRMessageTransports(
+    session: Pick<WebRLanguageSession, 'dispatch' | 'close'>,
+): {
     reader: MessageReader;
     writer: MessageWriter;
 } {

@@ -319,6 +319,7 @@ export class SessionAgent {
             ended: this.manifest.ended,
             rPath: this.manifest.rPath,
             libraryPaths: this.manifest.libraryPaths,
+            webRPackageRevision: this.manifest.webRPackageRevision,
             runtimeSessionId: this.manifest.runtimeSessionId,
             capabilities: this.manifest.capabilities,
         });
