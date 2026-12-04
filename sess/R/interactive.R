@@ -157,8 +157,11 @@ interactive_start <- function(config, managed = FALSE) {
   options(sess.quiet = TRUE)
   .sess_env$interactive_token <- cfg$token
   Sys.setenv(JGD_SOCKET = cfg$jgd, SESS_ENDPOINT = cfg$sess)
-  connect(endpoint = cfg$sess, plot_backend = if (isTRUE(cfg$useJgd)) "jgd" else "standard")
-  if (is.null(.sess_env$con)) {
+  attached <- connect(
+    endpoint = cfg$sess,
+    plot_backend = if (isTRUE(cfg$useJgd)) "jgd" else "standard"
+  )
+  if (!isTRUE(attached)) {
     stop("Could not connect to the session agent")
   }
   .sess_env$interactive_pid <- Sys.getpid()

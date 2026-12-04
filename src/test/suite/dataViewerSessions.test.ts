@@ -1,3 +1,4 @@
+import { attachSessionSocket } from '../common/sessionConnections';
 import * as assert from 'assert';
 import fs from 'fs/promises';
 import * as net from 'net';
@@ -172,6 +173,9 @@ suite('Viewer session ownership', () => {
             while ((newline = buffer.indexOf('\n')) >= 0) {
                 const request = JSON.parse(buffer.slice(0, newline)) as Request;
                 buffer = buffer.slice(newline + 1);
+                if (!request.method) {
+                    continue;
+                }
                 client.requests.push(request);
                 let result: unknown = true;
                 switch (request.method) {
@@ -205,8 +209,7 @@ suite('Viewer session ownership', () => {
             socket.once('connect', resolve);
             socket.once('error', reject);
         });
-        notify(client, 'attach', {
-            protocol_version: 2,
+        await attachSessionSocket(socket, {
             session_id: id,
             host,
             pid,
