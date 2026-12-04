@@ -81,8 +81,8 @@
   },
   {
     "name": "languageserver",
-    "url": "https://r2.ropensci.org/3034dd8c5fd6681b6728a91ac8823aa0ac36a00625e58064b35747c6866c32fa",
-    "sha256": "3034dd8c5fd6681b6728a91ac8823aa0ac36a00625e58064b35747c6866c32fa",
+    "sourceRevision": "edffffc283df64c805affeddb9ab35736f6ec9e5",
+    "sha256": "5503d3c988faab83aa24b58e634f3bce9abe859a88b90a1c30d97d0eecf1fdde",
     "bundledPath": "src/webr/resources/languageserver.tgz"
   },
   {

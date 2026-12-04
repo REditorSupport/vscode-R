@@ -1,6 +1,6 @@
 import { WebR } from 'webr';
 import { Message } from 'vscode-jsonrpc';
-import { downloadWebRAsset, type LoadWebRAsset } from './assets';
+import type { LoadWebRAsset } from './assets';
 import { LanguageDocuments } from './languageDocuments';
 import {
     mountPackageImage,
@@ -10,7 +10,6 @@ import {
 } from './packageImage';
 import type { WebRPackageContext, WebRPackageSource, WebRSessionPackage } from './packageContext';
 import packages from './packages.json';
-import serverModules from './serverModules.json';
 
 const toolPackages = packages.map((asset) => asset.name);
 
@@ -23,7 +22,7 @@ export interface WebRLanguageSession {
 interface LanguageSessionOptions {
     baseUrl: string;
     signal?: AbortSignal;
-    loadAsset?: LoadWebRAsset;
+    loadAsset: LoadWebRAsset;
     packageSource?: WebRPackageSource;
 }
 
@@ -39,7 +38,7 @@ async function sendToWorker(runtime: WebR, message: Message): Promise<Message[]>
 export async function createWebRLanguageSession(
     options: LanguageSessionOptions,
 ): Promise<WebRLanguageSession> {
-    const { signal, loadAsset = downloadWebRAsset, packageSource } = options;
+    const { signal, loadAsset, packageSource } = options;
     signal?.throwIfAborted();
     const lifetime = new AbortController();
     const owned = new Set<WebR>();
@@ -205,29 +204,11 @@ export async function createWebRLanguageSession(
             await runtime.FS.mkdir('/session-library');
             await mount(runtime, context?.packages ?? []);
             await runtime.evalRVoid('.libPaths(c("/session-library", .libPaths()))');
-            // Prefer an integrated, compatible published API. The current pinned Wasm binary
-            // predates it, so development builds pair its providers with verified upstream modules.
-            const exported = await runtime.evalRBoolean(
-                '"run_embedded" %in% getNamespaceExports(loadNamespace("languageserver", lib.loc="/language-library"))' +
-                    ' && "package_context" %in% names(formals(languageserver::run_embedded))',
-            );
-            if (exported) {
-                await runtime.evalRVoid('server_api <- asNamespace("languageserver")');
-            } else {
-                await runtime.evalRVoid(
-                    'server_api <- new.env(parent=asNamespace("languageserver"))',
-                );
-                for (const asset of serverModules) {
-                    await runtime.FS.writeFile(
-                        '/tmp/server.R',
-                        await loadAsset(asset, lifetime.signal),
-                    );
-                    await runtime.evalRVoid('sys.source("/tmp/server.R", envir=server_api)');
-                }
-            }
             await setContext(runtime, context);
             const argumentsR = packageSource ? 'package_context=function() session_context' : '';
-            await runtime.evalRVoid('dispatch_lsp <- server_api$run_embedded(' + argumentsR + ')');
+            await runtime.evalRVoid(
+                'dispatch_lsp <- languageserver::run_embedded(' + argumentsR + ')',
+            );
             lifetime.signal.throwIfAborted();
             return runtime;
         } catch (error) {
