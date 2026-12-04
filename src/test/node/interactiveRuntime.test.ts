@@ -144,6 +144,15 @@ suite('Interactive real R runtime', function () {
             .map((event) => event.data.text)
             .join('');
     }
+    function rWaitForGate(gate: string): string {
+        return `local({
+    started <- Sys.time()
+    while (!file.exists(${rString(gate)})) {
+        if (difftime(Sys.time(), started, units = "secs") > 30) stop("The test did not open the gate")
+        Sys.sleep(0.02)
+    }
+})`;
+    }
 
     /** The dataview registry serves inline previews when jdv is not used (or not installed). */
     const legacyViewerTest = (name: string, body: (this: Mocha.Context) => Promise<void>): void => {
@@ -312,13 +321,7 @@ suite('Interactive real R runtime', function () {
         let id: string;
         try {
             id = await submit(`answer <- 42; cat("early λ🙂\\n")
-local({
-    started <- Sys.time()
-    while (!file.exists(${rString(gate)})) {
-        if (difftime(Sys.time(), started, units = "secs") > 30) stop("The test did not open the gate")
-        Sys.sleep(0.02)
-    }
-})
+${rWaitForGate(gate)}
 cat("late\\n"); answer`);
             await until(() => text(id).includes('early'));
             assert.ok(
@@ -456,17 +459,24 @@ sess::display("display-${cell}", "text/plain"); cat("stderr-${cell}\\n", file=st
     });
 
     test('cancels queued work without interrupting the running cell', async () => {
-        const running = await submit('Sys.sleep(0.4); cat("running-finished")');
-        await until(() =>
-            events.some((event) => event.type === 'started' && event.executionId === running),
-        );
-        const queued = await submit('stop("must not execute")');
-        assert.strictEqual(await client.request('cancelQueued'), 1);
-        assert.strictEqual(
-            (await client.request<ExecutionRecord>('execution', { id: queued })).state,
-            'cancelled',
-        );
+        const gate = path.join(temporary, `cancel-gate-${randomUUID()}`);
+        let running: string;
+        try {
+            running = await submit(`${rWaitForGate(gate)}; cat("running-finished")`);
+            await until(() =>
+                events.some((event) => event.type === 'started' && event.executionId === running),
+            );
+            const queued = await submit('stop("must not execute")');
+            assert.strictEqual(await client.request('cancelQueued'), 1);
+            assert.strictEqual(
+                (await client.request<ExecutionRecord>('execution', { id: queued })).state,
+                'cancelled',
+            );
+        } finally {
+            fs.writeFileSync(gate, '');
+        }
         assert.strictEqual((await finished(running)).state, 'success');
+        assert.match(text(running), /running-finished/);
     });
 
     test('R process exit finishes queued cells instead of leaving them pending forever', async () => {
