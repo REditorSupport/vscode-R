@@ -56,6 +56,9 @@
             "name" : "meta.usage.rd",
             "patterns" : [
                 {
+                    "include" : "#comment"
+                },
+                {
                     "include" : "source.r"
                 }
             ]
@@ -82,6 +85,9 @@
             },
             "name" : "meta.examples.rd",
             "patterns" : [
+                {
+                    "include" : "#comment"
+                },
                 {
                     "include" : "source.r"
                 }
@@ -112,6 +118,17 @@
             "include" : "text.tex.latex"
         }
     ],
+    "repository" : {
+        "comment" : {
+            "match" : "(?<!\\\\)(%).*$",
+            "captures" : {
+                "1" : {
+                    "name" : "punctuation.definition.comment.rd"
+                }
+            },
+            "name" : "comment.line.percentage.rd"
+        }
+    },
     "scopeName" : "text.tex.latex.rd",
     "uuid" : "80A00288-FE7E-4E66-B5BF-4948A2828203"
 }
