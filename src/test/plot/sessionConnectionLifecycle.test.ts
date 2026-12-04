@@ -12,6 +12,7 @@ import { pathExists } from '../../fileSystem';
 import { SessConsentService } from '../../sessConsent';
 import { mockExtensionContext } from '../common/mockvscode';
 import { deferred, SessionConnections, waitForValue } from '../common/sessionConnections';
+import { JdvHost } from '../../jdvTransport';
 import { StandardPlotViewer } from '../../plotViewer/standardViewer';
 
 async function waitForFileRemoval(filePath: string): Promise<void> {
@@ -257,6 +258,7 @@ suite('Session Connection Lifecycle API', () => {
     });
 
     test('foreground external attach selects itself and selected logical replacement follows reconnect', async () => {
+        const dispose = sandbox.spy(JdvHost.prototype, 'dispose');
         const first = await connections.attach('external-foreground', 55005, 'external-host', {
             attachmentId: 'foreground-1',
             autoActivate: true,
@@ -265,6 +267,8 @@ suite('Session Connection Lifecycle API', () => {
             session.getSessionReference('external-foreground'),
         );
         assert.strictEqual(session.activeSession?.socket, first);
+        const firstJdv = await connections.waitForAttach(first);
+        assert.ok('address' in firstJdv);
 
         const replacement = await connections.attach(
             'external-foreground',
@@ -281,6 +285,186 @@ suite('Session Connection Lifecycle API', () => {
         });
         assert.strictEqual(session.activeSession?.socket, replacement);
         assert.notStrictEqual(newReference.connectionId, oldReference.connectionId);
+        const replacementJdv = await connections.waitForAttach(replacement);
+        assert.ok('address' in replacementJdv);
+        assert.notStrictEqual(firstJdv.address, replacementJdv.address);
+        await waitForValue(() =>
+            dispose
+                .getCalls()
+                .some(({ thisValue }) => (thisValue as JdvHost).address === firstJdv.address)
+                ? true
+                : undefined,
+        );
+    });
+
+    test('writes the attach acknowledgement before publishing the session', async () => {
+        const id = 'attach-ack-order';
+        const processId = deferred<number>();
+        const discovering = deferred<void>();
+        terminals.value([
+            {
+                get processId() {
+                    discovering.resolve();
+                    return processId.promise;
+                },
+            },
+        ]);
+        const frames: Record<string, unknown>[] = [];
+        let reply: Promise<unknown> | undefined;
+        const subscription = session.onDidChangeSessionConnection((change) => {
+            if (change.kind === 'connected' && change.session.sessionId === id) {
+                reply = session.sessionRequest({ method: 'plot_latest' }, id);
+                void reply.catch(() => undefined);
+            }
+        });
+        try {
+            const socket = await connections.startAttach(
+                id,
+                55159,
+                os.hostname(),
+                undefined,
+                (message) => frames.push(message),
+            );
+            await discovering.promise;
+            const jdv = await connections.waitForAttach(socket);
+            assert.ok('address' in jdv);
+            const request = await waitForValue(() =>
+                frames.find((frame) => frame.method === 'plot_latest'),
+            );
+            assert.deepStrictEqual(frames[0], {
+                jsonrpc: '2.0',
+                id: 'attach-test',
+                result: { jdv },
+            });
+            socket.emit(
+                'data',
+                Buffer.from(JSON.stringify({ id: request.id, result: 'plot' }) + '\n'),
+            );
+            assert.strictEqual(await reply, 'plot');
+        } finally {
+            processId.resolve(55159);
+            subscription.dispose();
+        }
+    });
+
+    test('a superseded attach cannot publish or close the replacement listener', async () => {
+        const id = 'superseded-listener';
+        const gate = deferred<void>();
+        const started = deferred<void>();
+        const create = JdvHost.create.bind(JdvHost);
+        const dispose = sandbox.spy(JdvHost.prototype, 'dispose');
+        const listener = sandbox.stub(JdvHost, 'create').callThrough();
+        let lateHost: JdvHost | undefined;
+        listener.onFirstCall().callsFake(async (events) => {
+            started.resolve();
+            await gate.promise;
+            lateHost = await create(events);
+            return lateHost;
+        });
+        const changes: RSessionConnectionChange[] = [];
+        const subscription = session.onDidChangeSessionConnection((change) => changes.push(change));
+        try {
+            const old = await connections.startAttach(id, 55158, 'external-host');
+            await started.promise;
+            assert.strictEqual(session.getSessionReference(id), undefined);
+            const replacement = await connections.attach(id, 55159, 'external-host');
+            const current = session.getSessionReference(id);
+            assert.ok(current);
+            const replacementHost = await (listener.secondCall.returnValue as Promise<JdvHost>);
+            assert.deepStrictEqual(await connections.waitForAttach(replacement), {
+                address: replacementHost.address,
+            });
+            await assert.rejects(connections.waitForAttach(old), /closed before acknowledging/);
+            gate.resolve();
+            await waitForValue(() => (lateHost && dispose.calledOn(lateHost) ? true : undefined));
+            assert.strictEqual(dispose.calledOn(replacementHost), false);
+            assert.deepStrictEqual(session.getSessionReference(id), current);
+            assert.deepStrictEqual(
+                changes.map((change) => change.kind),
+                ['connected'],
+            );
+            replacement.destroy();
+            await waitForValue(() => (dispose.calledOn(replacementHost) ? true : undefined));
+        } finally {
+            gate.resolve();
+            subscription.dispose();
+        }
+    });
+
+    test('an abandoned replacement does not cancel the live terminal lookup', async () => {
+        const id = 'abandoned-replacement';
+        const processId = deferred<number>();
+        const discovering = deferred<void>();
+        const terminal = {
+            get processId() {
+                discovering.resolve();
+                return processId.promise;
+            },
+            sendText: sandbox.stub(),
+            show: sandbox.stub(),
+        } as unknown as vscode.Terminal;
+        terminals.value([terminal]);
+        activeTerminal.value(terminal);
+        const gate = deferred<void>();
+        const started = deferred<void>();
+        const create = JdvHost.create.bind(JdvHost);
+        const listener = sandbox.stub(JdvHost, 'create').callThrough();
+        listener.onSecondCall().callsFake(async (events) => {
+            started.resolve();
+            await gate.promise;
+            return create(events);
+        });
+        try {
+            const live = await connections.startAttach(id, 55164, os.hostname());
+            assert.ok('address' in (await connections.waitForAttach(live)));
+            await discovering.promise;
+            const contender = await connections.startAttach(id, 55164, os.hostname());
+            await started.promise;
+            contender.destroy();
+            await waitForValue(() =>
+                !session.activeConnections.has(contender) ? true : undefined,
+            );
+            processId.resolve(55164);
+            await live._terminalLookup;
+            assert.strictEqual(live._terminalPid, 55164);
+            await waitForValue(() => (session.activeSession?.socket === live ? true : undefined));
+        } finally {
+            gate.resolve();
+        }
+    });
+
+    test('a listener deadline still acknowledges the session', async () => {
+        const id = 'listener-deadline';
+        const gate = deferred<void>();
+        const create = JdvHost.create.bind(JdvHost);
+        const dispose = sandbox.spy(JdvHost.prototype, 'dispose');
+        const listener = sandbox.stub(JdvHost, 'create').callsFake(async (events) => {
+            await gate.promise;
+            return create(events);
+        });
+        try {
+            const socket = await connections.startAttach(id, 55157, 'external-host');
+            assert.deepStrictEqual(await connections.waitForAttach(socket), {
+                unavailable: {
+                    code: 'listener_failed',
+                    message: 'Timed out starting the jdv listener.',
+                },
+            });
+            assert.ok(session.getSessionReference(id));
+            const write = sandbox.spy(socket, 'write');
+            const reply = session.sessionRequest({ method: 'plot_latest' }, id);
+            const request = JSON.parse(String(write.lastCall.args[0])) as { id: number };
+            socket.emit(
+                'data',
+                Buffer.from(JSON.stringify({ id: request.id, result: 'plot' }) + '\n'),
+            );
+            assert.strictEqual(await reply, 'plot');
+            gate.resolve();
+            const host = await (listener.firstCall.returnValue as Promise<JdvHost>);
+            await waitForValue(() => (dispose.calledOn(host) ? true : undefined));
+        } finally {
+            gate.resolve();
+        }
     });
 
     test('plot notifications arriving during native terminal discovery are shown for the connected session', async () => {
@@ -1062,13 +1246,16 @@ suite('Session Connection Lifecycle API', () => {
     test('shutdown revokes live references and emits disconnect before awaiting teardown', async () => {
         const events: RSessionConnectionChange[] = [];
         const subscription = session.onDidChangeSessionConnection((event) => events.push(event));
+        const dispose = sandbox.spy(JdvHost.prototype, 'dispose');
         let shutdown: Promise<void> | undefined;
         try {
-            await connections.attach('external-shutdown', 55007, 'external-host', {
+            const socket = await connections.attach('external-shutdown', 55007, 'external-host', {
                 attachmentId: 'shutdown',
                 autoActivate: false,
             });
             assert.ok(session.getSessionReference('external-shutdown'));
+            const jdv = await connections.waitForAttach(socket);
+            assert.ok('address' in jdv);
             shutdown = session.shutdownSessionWatcher();
             assert.strictEqual(session.getSessionReference('external-shutdown'), undefined);
             assert.deepStrictEqual(
@@ -1076,6 +1263,13 @@ suite('Session Connection Lifecycle API', () => {
                 ['connected', 'disconnected'],
             );
             assert.strictEqual(events[1].session.attachmentId, 'shutdown');
+            await waitForValue(() =>
+                dispose
+                    .getCalls()
+                    .some(({ thisValue }) => (thisValue as JdvHost).address === jdv.address)
+                    ? true
+                    : undefined,
+            );
         } finally {
             await shutdown;
             subscription.dispose();

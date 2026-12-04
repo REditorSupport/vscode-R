@@ -1,3 +1,4 @@
+import { attachSessionSocket } from '../common/sessionConnections';
 import { TOOL_MINIMUM_VERSIONS } from '../../toolVersions';
 import * as vscode from 'vscode';
 import * as sinon from 'sinon';
@@ -377,7 +378,7 @@ suite('Session Communication', () => {
 
         const connection = await api.getConnectionInfo();
         assert.ok(connection);
-        assert.strictEqual(connection.protocolVersion, 2);
+        assert.strictEqual(connection.protocolVersion, 3);
         assert.strictEqual(connection.endpoint, session.globalPipePath);
         assert.strictEqual(connection.plotBackend, 'standard');
         assert.ok(
@@ -434,22 +435,15 @@ suite('Session Communication', () => {
             );
             assert.ok(server);
             attached.push({ id, client, server });
-            client.write(
-                `${JSON.stringify({
-                    jsonrpc: '2.0',
-                    method: 'attach',
-                    params: {
-                        protocol_version: 2,
-                        session_id: id,
-                        host: 'test-remote-host',
-                        version: '4.4.0',
-                        pid: id,
-                        tempdir: '/tmp',
-                        wd: '/tmp',
-                        info: { version: 'R version 4.4.0', command: 'R', start_time: '' },
-                    },
-                })}\n`,
-            );
+            await attachSessionSocket(client, {
+                session_id: id,
+                host: 'test-remote-host',
+                version: '4.4.0',
+                pid: id,
+                tempdir: '/tmp',
+                wd: '/tmp',
+                info: { version: 'R version 4.4.0', command: 'R', start_time: '' },
+            });
             await waitFor(() => session.activeSession?.sessionId === id);
         };
 
@@ -1455,21 +1449,14 @@ suite('Session Communication', () => {
                     assert.ok(socket);
                     sockets.push(socket);
                     const id = `reconnected-${terminalPid}`;
-                    client.write(
-                        `${JSON.stringify({
-                            jsonrpc: '2.0',
-                            method: 'attach',
-                            params: {
-                                protocol_version: 2,
-                                session_id: id,
-                                host: os.hostname(),
-                                pid: terminalPid,
-                                version: '4.4.0',
-                                tempdir: '/tmp',
-                                wd: '/tmp',
-                            },
-                        })}\n`,
-                    );
+                    await attachSessionSocket(client, {
+                        session_id: id,
+                        host: os.hostname(),
+                        pid: terminalPid,
+                        version: '4.4.0',
+                        tempdir: '/tmp',
+                        wd: '/tmp',
+                    });
                     await waitFor(() => socket._sessionId === id);
                     await socket._terminalLookup;
                     if (terminalPid === 46241 && order[0] === 46240) {
@@ -1532,22 +1519,15 @@ suite('Session Communication', () => {
                 client.once('connect', resolve);
                 client.once('error', reject);
             });
-            client.write(
-                `${JSON.stringify({
-                    jsonrpc: '2.0',
-                    method: 'attach',
-                    params: {
-                        protocol_version: 2,
-                        session_id: 'manual-recovery-first',
-                        host: os.hostname(),
-                        pid: 45240,
-                        version: '4.5.0',
-                        tempdir: os.tmpdir(),
-                        wd: os.tmpdir(),
-                        info: { version: 'R 4.5.0', command: 'R', start_time: '' },
-                    },
-                })}\n`,
-            );
+            await attachSessionSocket(client, {
+                session_id: 'manual-recovery-first',
+                host: os.hostname(),
+                pid: 45240,
+                version: '4.5.0',
+                tempdir: os.tmpdir(),
+                wd: os.tmpdir(),
+                info: { version: 'R 4.5.0', command: 'R', start_time: '' },
+            });
             await waitFor(() => session.activeSession?.sessionId === 'manual-recovery-first');
             await session.activateRSession();
             sinon.assert.calledOnce(second.sendText);
@@ -1735,23 +1715,16 @@ suite('Session Communication', () => {
                 socket.once('connect', resolve);
                 socket.once('error', reject);
             });
-            socket.write(
-                `${JSON.stringify({
-                    jsonrpc: '2.0',
-                    method: 'attach',
-                    params: {
-                        protocol_version: 2,
-                        session_id: 'stable-session-id',
-                        host: 'remote-compute-node',
-                        sess_version: '3.0.0',
-                        pid,
-                        version: 'R 4.4.0',
-                        info: { version: '4.4.0', command: 'R', start_time: 'now' },
-                        tempdir: '/tmp/session',
-                        wd: '/workspace',
-                    },
-                })}\n`,
-            );
+            await attachSessionSocket(socket, {
+                session_id: 'stable-session-id',
+                host: 'remote-compute-node',
+                sess_version: '3.0.0',
+                pid,
+                version: 'R 4.4.0',
+                info: { version: '4.4.0', command: 'R', start_time: 'now' },
+                tempdir: '/tmp/session',
+                wd: '/workspace',
+            });
         };
 
         try {
@@ -1808,23 +1781,16 @@ suite('Session Communication', () => {
                 otherSession.once('connect', resolve);
                 otherSession.once('error', reject);
             });
-            otherSession.write(
-                `${JSON.stringify({
-                    jsonrpc: '2.0',
-                    method: 'attach',
-                    params: {
-                        protocol_version: 2,
-                        session_id: 'other-session-id',
-                        host: 'other-compute-node',
-                        sess_version: '3.0.0',
-                        pid: 9876,
-                        version: 'R 4.4.0',
-                        info: { version: '4.4.0', command: 'R', start_time: 'now' },
-                        tempdir: '/tmp/other-session',
-                        wd: '/workspace',
-                    },
-                })}\n`,
-            );
+            await attachSessionSocket(otherSession, {
+                session_id: 'other-session-id',
+                host: 'other-compute-node',
+                sess_version: '3.0.0',
+                pid: 9876,
+                version: 'R 4.4.0',
+                info: { version: '4.4.0', command: 'R', start_time: 'now' },
+                tempdir: '/tmp/other-session',
+                wd: '/workspace',
+            });
             await waitFor(() => session.activeSession?.sessionId === 'other-session-id');
             assert.strictEqual(
                 session.activeSession?.pid,
@@ -1853,23 +1819,17 @@ suite('Session Communication', () => {
         const showError = sandbox.stub(vscode.window, 'showErrorMessage');
         const endpoint = await session.getGlobalPipePath();
         const client = net.createConnection(endpoint);
-        const sendAttach = (sessionId: string) =>
-            client.write(
-                `${JSON.stringify({
-                    jsonrpc: '2.0',
-                    method: 'attach',
-                    params: {
-                        protocol_version: 2,
-                        session_id: sessionId,
-                        host: 'remote-compute-node',
-                        sess_version: '3.0.0',
-                        pid: 1234,
-                        version: 'R 4.4.0',
-                        info: { version: '4.4.0', command: 'R', start_time: 'now' },
-                        tempdir: '/tmp/session',
-                        wd: '/workspace',
-                    },
-                })}\n`,
+        const sendAttach = (sessionId: string, expectedError?: RegExp) =>
+            attachSessionSocket(
+                client,
+                {
+                    session_id: sessionId,
+                    host: 'remote-compute-node',
+                    pid: 1234,
+                    tempdir: '/tmp/session',
+                    wd: '/tmp/workspace',
+                },
+                expectedError,
             );
 
         try {
@@ -1877,7 +1837,7 @@ suite('Session Communication', () => {
                 client.once('connect', resolve);
                 client.once('error', reject);
             });
-            sendAttach('session-a');
+            await sendAttach('session-a');
             await waitFor(() => session.activeSession?.sessionId === 'session-a');
             const attachedSession = session.activeSession;
             if (!attachedSession) {
@@ -1885,7 +1845,7 @@ suite('Session Communication', () => {
             }
             const boundSocket = attachedSession.socket;
 
-            sendAttach('session-b');
+            await sendAttach('session-b', /already bound to session session-a/);
             await waitFor(() => showError.called);
             assert.match(String(showError.firstCall.args[0]), /already bound to session session-a/);
             await waitFor(() => !session.activeSession);
@@ -1905,17 +1865,15 @@ suite('Session Communication', () => {
                 client.once('connect', resolve);
                 client.once('error', reject);
             });
-            client.write(
-                `${JSON.stringify({
-                    jsonrpc: '2.0',
-                    method: 'attach',
-                    params: { protocol_version: 1, session_id: 'legacy-session' },
-                })}\n`,
+            await attachSessionSocket(
+                client,
+                { protocol_version: 1, session_id: 'legacy-session' },
+                /unsupported sess protocol version 1/,
             );
             await waitFor(() => showError.called);
             assert.match(
                 String(showError.firstCall.args[0]),
-                /unsupported sess protocol version 1; this extension requires protocol version 2/,
+                /unsupported sess protocol version 1; this extension requires protocol version 3/,
             );
             assert.notStrictEqual(session.activeSession?.sessionId, 'legacy-session');
         } finally {
@@ -1932,17 +1890,14 @@ suite('Session Communication', () => {
                 client.once('connect', resolve);
                 client.once('error', reject);
             });
-            client.write(
-                `${JSON.stringify({
-                    jsonrpc: '2.0',
-                    method: 'attach',
-                    params: {
-                        protocol_version: 2,
-                        session_id: 'malformed-session',
-                        tempdir: { path: os.tmpdir() },
-                        wd: os.tmpdir(),
-                    },
-                })}\n`,
+            await attachSessionSocket(
+                client,
+                {
+                    session_id: 'malformed-session',
+                    tempdir: { path: os.tmpdir() },
+                    wd: os.tmpdir(),
+                },
+                /missing or invalid session paths/,
             );
             await waitFor(() => showError.called);
             assert.match(String(showError.firstCall.args[0]), /missing or invalid session paths/);
