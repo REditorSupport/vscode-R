@@ -1,3 +1,4 @@
+import { attachSessionSocket } from '../common/sessionConnections';
 import * as assert from 'assert';
 import { createHash } from 'crypto';
 import * as fs from 'fs';
@@ -1321,7 +1322,7 @@ suite('HTML widget browser rendering', () => {
                         method?: string;
                     };
                     buffer = buffer.slice(newline + 1);
-                    if (request.id === undefined) {
+                    if (request.id === undefined || !request.method) {
                         continue;
                     }
                     if (request.method === 'workspace') {
@@ -1346,7 +1347,7 @@ suite('HTML widget browser rendering', () => {
             const notify = (method: string, params: Record<string, unknown>) => {
                 socket.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n');
             };
-            notify('attach', {
+            await attachSessionSocket(socket, {
                 protocol_version: connection.protocolVersion,
                 session_id: id,
                 host: 'native-toolbar-test-host',

@@ -9,7 +9,7 @@ ipc_json <- function(data) {
 
 #' Write a JSON object to the IPC pipe as a NDJSON line (internal)
 #' @keywords internal
-ipc_write <- function(data) {
+ipc_write <- function(data, disconnect_on_error = TRUE) {
   # Forked workers must never interleave frames on the parent Interactive socket.
   if (
     isTRUE(.sess_env$interactive_connected) && !identical(.sess_env$interactive_pid, Sys.getpid())
@@ -36,8 +36,12 @@ ipc_write <- function(data) {
       invisible(TRUE)
     },
     error = function(e) {
-      warning("[sess] Failed to send IPC message: ", e$message)
-      .transport_disconnect(silent = TRUE, reconnect = TRUE)
+      if (disconnect_on_error) {
+        .transport_lost()
+        warning("[sess] Failed to send IPC message: ", e$message)
+      } else {
+        message("[sess] Failed to send session attachment request: ", e$message)
+      }
       invisible(FALSE)
     }
   )
@@ -105,7 +109,7 @@ rpc_send <- function(method, params = list(), request = FALSE) {
 #' @param params A list containing the arguments for the command
 #' @export
 notify_client <- function(method, params = list()) {
-  if (isTRUE(.sess_env$interactive_connected) && method != "attach") {
+  if (isTRUE(.sess_env$interactive_connected)) {
     return(.interactive_event("notification", list(method = method, params = params)))
   }
   rpc_send(method, params, request = FALSE)
