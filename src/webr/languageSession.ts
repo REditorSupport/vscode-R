@@ -1,8 +1,7 @@
 import { WebR } from 'webr';
 import type { Message } from 'vscode-jsonrpc';
-import { downloadWebRAsset, type LoadWebRAsset } from './assets';
+import type { LoadWebRAsset } from './assets';
 import packages from './packages.json';
-import serverModules from './serverModules.json';
 
 export interface WebRLanguageSession {
     dispatch(message: Message): Promise<Message[]>;
@@ -13,9 +12,9 @@ export interface WebRLanguageSession {
 export async function createWebRLanguageSession(options: {
     baseUrl: string;
     signal?: AbortSignal;
-    loadAsset?: LoadWebRAsset;
+    loadAsset: LoadWebRAsset;
 }): Promise<WebRLanguageSession> {
-    const { signal, loadAsset = downloadWebRAsset } = options;
+    const { signal, loadAsset } = options;
     signal?.throwIfAborted();
     const runtime = new WebR({ baseUrl: options.baseUrl, interactive: false });
     const lifetime = new AbortController();
@@ -45,24 +44,7 @@ export async function createWebRLanguageSession(options: {
         }
         await runtime.FS.unlink('/tmp/pkg.tgz');
         await runtime.evalRVoid('.libPaths(c("/language-library", .libPaths()))');
-        if (
-            await runtime.evalRBoolean('"run_embedded" %in% getNamespaceExports("languageserver")')
-        ) {
-            await runtime.evalRVoid('server_api <- asNamespace("languageserver")');
-        } else {
-            // Compatibility for the pinned 0.3.22 Wasm build, which predates run_embedded().
-            await runtime.evalRVoid(
-                'server_api <- new.env(parent = asNamespace("languageserver"))',
-            );
-            for (const asset of serverModules) {
-                await runtime.FS.writeFile(
-                    '/tmp/server.R',
-                    await loadAsset(asset, lifetime.signal),
-                );
-                await runtime.evalRVoid('sys.source("/tmp/server.R", envir = server_api)');
-            }
-        }
-        await runtime.evalRVoid('dispatch_lsp <- server_api$run_embedded()');
+        await runtime.evalRVoid('dispatch_lsp <- languageserver::run_embedded()');
         signal?.throwIfAborted();
         return {
             async dispatch(message) {
