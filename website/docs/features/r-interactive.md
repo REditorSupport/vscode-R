@@ -1,5 +1,7 @@
 # R Interactive
 
+See [webR capabilities](./webr.md) for desktop and browser features.
+
 R Interactive runs R independently of the VS Code extension host. Each session has its own Interactive window, execution queue, environment, retained transcript, plot service, and private agent. Reloading VS Code, closing a tab, or losing an SSH connection does not terminate R.
 
 ::: warning Experimental

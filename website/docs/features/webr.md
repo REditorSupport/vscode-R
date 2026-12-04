@@ -1,0 +1,48 @@
+# webR capabilities
+
+::: warning Experimental
+vscode-R’s webR integration is experimental on desktop and in VS Code for the Web.
+Its implementation and behavior may change substantially between releases.
+:::
+
+webR runs R in a WebAssembly worker and uses packages built for that runtime.
+In a trusted desktop or Remote workspace, choose **webR** when creating an
+[R Interactive](./r-interactive.md) session. In browser-only VS Code, the R
+Interactive notebook runs in the page. webR itself needs no native R or arf executable. A browser connected to a Codespace or
+remote VS Code Server can also use the workspace extension and native tools
+installed on that server.
+
+## Editor and execution
+
+| Feature | Desktop or Remote with webR | Browser-only VS Code |
+| --- | --- | --- |
+| Source editing | R syntax, snippets, New R Document, Run Source, Run Selection/Line and Retain Cursor. | The same commands work with open buffers, including virtual repository files. |
+| Selection commands | View, Head, Transposed Head, Names, Length and Number of Rows use the selection or the word at the cursor. Run from Beginning to Line and Run from Line to End include the current line. | The same commands target the Interactive notebook. Custom keybindings can run R code or substitute the selected text for `$$` with `r.runCommandWithSelectionOrWord`. |
+| R Markdown | Navigate, select and run R chunks, including the previous, next, above, below and all-chunks commands. | Chunk navigation, execution and CodeLens are available. The notebook records the submitted code. |
+| Language features | `r.lsp.runtime` selects the workspace language server. Interactive inputs and cells use their session's runtime. | Open R and R Markdown buffers support completion, hover, signatures, Outline, folding, highlights, semantic tokens, definitions, references and rename. Cross-file searches cover open buffers in the same workspace. |
+| Packages, formatting and diagnostics | Use `install.packages()` with a Wasm binary repository. Interactive inputs, cells and worker-local session files use package information from their owning session; ordinary source files follow workspace language-server policy. | The same package build requirement applies. When files are available to the language worker, it can complete installed namespaces and resolve attached package symbols. It supports syntax diagnostics, an in-process lintr spacing rule and full-document styler formatting. |
+| Printed and graphical output | stdout, stderr, errors, warnings, static PNG plots and interactive HTML widgets appear in the transcript. | The same outputs appear in notebook cells. HTML widgets run in an isolated frame. For example, a Plotly chart supports hover and zoom. |
+| Object viewers | Evaluate a data frame or plain list for an inline preview. `View()` and the table/list controls open a larger viewer with paging or nested navigation. | The same viewers are available. Live paging and navigation use the R objects in the running session. |
+| Interruption and input | Interrupt a running calculation and keep its objects. `readline()` can request an answer in the editor. | The shared-memory channel supports interruption and nested input. On the PostMessage fallback, Interrupt offers to restart the worker, clearing live state. |
+
+## Files and session lifetime
+
+- **Desktop and Remote.** The session's initial `/project` directory mounts the selected host project. R can source a helper or write a CSV there directly. **Open webR Session File…** opens project files in the host workspace. Worker-local files such as those in `/tmp` use the owning session and generation. Closing and reconnecting to a supervised session retains its objects and files. Stop or restart ends that runtime.
+- **Browser.** The session starts in `/workspace`. **Import Files into webR…** copies selected workspace files into that directory. **Export File from webR…** copies a result to a writable workspace destination. Use **Open webR Session File…** in Session Actions or the session tree to edit a live worker file. Its source commands target the owning notebook. Closing the notebook, reloading the page, or restarting ends access to that generation.
+- **History.** Desktop sessions have a durable journal and asset store, session naming and binding, queued-cell cancellation, history search, plot browsing, export and cleanup commands. Browser notebooks support New, Open, Manage, Interrupt, Restart, Stop and Stop All. Save an `.rnb` notebook to retain cells and outputs across reloads. Reopening creates a fresh R environment.
+
+## Settings and native tools
+
+| Command or setting family | Scope |
+| --- | --- |
+| Language service and editor preferences | `r.lsp.enabled`, `r.lsp.runtime`, `r.lsp.diagnostics`, `r.removeLeadingComments` and R Markdown CodeLens settings apply to their corresponding browser features. A browser workspace set to `native` leaves its ordinary source editors without an R server. Bound webR notebook cells and session files still use webR while language features are enabled. Native launch arguments, locale, stdio, package-install prompts, renv library paths and desktop multi-server settings apply to their respective desktop workflows. |
+| Interactive management and output | Desktop uses `r.interactive.executionTarget`, supervision, Node path, storage, restore, table presentation, history, journal and asset settings. `r.interactive.arfPath` and native graphics-backend selection apply to arf. Browser limits console output with `r.interactive.maxOutputSizeMiB`. The browser observes `r.session.viewers.viewColumn.view = "Disable"` when R requests a viewer. Native plot-device and terminal timing settings do not control the Wasm plot or console. |
+| Terminal, Workspace Viewer and RStudio integration | **Create R Terminal**, external session attachment, arf adoption, the workspace object tree and legacy environment/data-frame previews, object removal, save/load workspace, RStudio addins and VS Code debugger integration require the corresponding native runtime or tools. Executable and console paths, console arguments and send delay, bracketed paste, source encoding/echo/focus, workspace watching, workspace sidebar options, native viewer settings and RStudio API emulation configure those workflows. |
+| Help, plots and web apps | Session help such as `?mean` and `file.show()` can open a read-only text snapshot. The native Help Pages tree (search, navigation, favorites, example execution, and package management), its styling and cache settings, jgd/httpgd Plot Viewer (device history, resize, export and style), HTML Viewer history, webview find, and local Shiny/browser commands use the desktop integration. |
+| Rendering, package development and project setup | R Markdown templates, knitting/render previews, Pandoc/Quarto, VS Code R tasks, devtools build/check/test/install/document, C/C++ configuration, gitignore and lintr setup commands are desktop workflows. Host-file-path keybindings such as `r.runCommandWithEditorPath` require a path the chosen R runtime can read. |
+
+The browser integration tests exercise source and selection commands, chunk
+execution, file import/export, table and list output, Plotly widgets, open-file
+navigation and notebook reopening. See the [language service](./language-service.md),
+[Interactive viewers](./interactive-viewers.md), and [keyboard shortcuts](../configuration/keyboard-shortcuts.md)
+for usage examples.

@@ -348,38 +348,32 @@
       {
         "title": "Show number of rows for selected object",
         "category": "R",
-        "command": "r.nrow",
-        "enablement": "!r.webExtension"
+        "command": "r.nrow"
       },
       {
         "title": "Show length for a selected object",
         "category": "R",
-        "command": "r.length",
-        "enablement": "!r.webExtension"
+        "command": "r.length"
       },
       {
         "title": "Show first part of a selected object",
         "category": "R",
-        "command": "r.head",
-        "enablement": "!r.webExtension"
+        "command": "r.head"
       },
       {
         "title": "Show first part of a selected object (transposed)",
         "category": "R",
-        "command": "r.thead",
-        "enablement": "!r.webExtension"
+        "command": "r.thead"
       },
       {
         "title": "Show names for a selected object",
         "category": "R",
-        "command": "r.names",
-        "enablement": "!r.webExtension"
+        "command": "r.names"
       },
       {
         "title": "View selected object",
         "category": "R",
-        "command": "r.view",
-        "enablement": "!r.webExtension"
+        "command": "r.view"
       },
       {
         "title": "Create gitignore",
@@ -466,10 +460,9 @@
         "enablement": "!r.webExtension"
       },
       {
-        "title": "Run Command With Selection or Word in Terminal",
+        "title": "Run Command With Selection or Word",
         "category": "R",
-        "command": "r.runCommandWithSelectionOrWord",
-        "enablement": "!r.webExtension"
+        "command": "r.runCommandWithSelectionOrWord"
       },
       {
         "title": "Run Command With Editor Path in Terminal",
@@ -478,21 +471,19 @@
         "enablement": "!r.webExtension"
       },
       {
-        "title": "Run Command in Terminal",
+        "title": "Run Command",
         "category": "R",
         "command": "r.runCommand"
       },
       {
         "title": "Run from Beginning to Line",
         "category": "R",
-        "command": "r.runFromBeginningToLine",
-        "enablement": "!r.webExtension"
+        "command": "r.runFromBeginningToLine"
       },
       {
         "title": "Run from Line to End",
         "category": "R",
-        "command": "r.runFromLineToEnd",
-        "enablement": "!r.webExtension"
+        "command": "r.runFromLineToEnd"
       },
       {
         "title": "Run Selection/Line (Retain Cursor)",

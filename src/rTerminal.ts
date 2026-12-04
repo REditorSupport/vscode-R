@@ -10,7 +10,6 @@ import * as vscode from 'vscode';
 
 import { extensionContext, globalPlotManager } from './extension';
 import * as util from './util';
-import * as selection from './selection';
 import { getSelection, moveAfterSelection } from './selection';
 import {
     cleanupTerminalBinding,
@@ -203,24 +202,6 @@ export async function runSelectionRetainCursor(): Promise<void> {
     await runSelectionInTerm(false);
 }
 
-export async function runSelectionOrWord(rFunctionName: string[]): Promise<void> {
-    const text = selection.getWordOrSelection();
-    if (!text) {
-        return;
-    }
-    const wrappedText = selection.surroundSelection(text, rFunctionName);
-    await runTextInTerm(wrappedText);
-}
-
-export async function runCommandWithSelectionOrWord(rCommand: string): Promise<void> {
-    const text = selection.getWordOrSelection();
-    if (!text) {
-        return;
-    }
-    const call = rCommand.replace(/\$\$/g, text);
-    await runTextInTerm(call);
-}
-
 export async function runCommandWithEditorPath(rCommand: string): Promise<void> {
     const textEditor = vscode.window.activeTextEditor;
     if (!textEditor) {
@@ -237,35 +218,6 @@ export async function runCommandWithEditorPath(rCommand: string): Promise<void> 
 
 export async function runCommand(rCommand: string): Promise<void> {
     await runTextInTerm(rCommand);
-}
-
-export async function runFromBeginningToLine(): Promise<void> {
-    const textEditor = vscode.window.activeTextEditor;
-    if (!textEditor) {
-        return;
-    }
-    const endLine = textEditor.selection.end.line;
-    const charactersOnLine = textEditor.document.lineAt(endLine).text.length;
-    const endPos = new vscode.Position(endLine, charactersOnLine);
-    const range = new vscode.Range(new vscode.Position(0, 0), endPos);
-    const text = textEditor.document.getText(range);
-    if (text === undefined) {
-        return;
-    }
-    await runTextInTerm(text);
-}
-
-export async function runFromLineToEnd(): Promise<void> {
-    const textEditor = vscode.window.activeTextEditor;
-    if (!textEditor) {
-        return;
-    }
-    const startLine = textEditor.selection.start.line;
-    const startPos = new vscode.Position(startLine, 0);
-    const endLine = textEditor.document.lineCount;
-    const range = new vscode.Range(startPos, new vscode.Position(endLine, 0));
-    const text = textEditor.document.getText(range);
-    await runTextInTerm(text);
 }
 
 function getConsoleArgs(configuration: vscode.WorkspaceConfiguration): string[] {

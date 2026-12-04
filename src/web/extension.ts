@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { createEditorRunCommands } from '../editorRunCommands';
 import { getSelection, moveAfterSelection } from '../selection';
 import {
     createChunkCommands,
@@ -50,6 +51,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         }
     }, runSource);
     const commands = {
+        ...createEditorRunCommands(interactive.submit.bind(interactive)),
         'r.newFileDocument': async () =>
             vscode.window.showTextDocument(
                 await vscode.workspace.openTextDocument({ language: 'r' }),
