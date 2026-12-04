@@ -611,6 +611,155 @@ local({
   expect_equal(res$value, 42L)
 })
 
+# Run the wire peer independently of the client's synchronous attach wait.
+attach_peer <- function(mode = "accept") {
+  path <- if (.Platform$OS.type == "windows") {
+    paste0("\\\\?\\pipe\\", basename(tempfile("sess-attach-")))
+  } else {
+    tempfile(fileext = ".sock")
+  }
+  ready <- tempfile()
+  request <- tempfile()
+  serve <- function(path, ready, request, mode) {
+    server <- processx::conn_create_unix_socket(path, encoding = "")
+    on.exit(close(server))
+    file.create(ready)
+    processx::poll(list(server), 5000L)
+    processx::conn_accept_unix_socket(server)
+    buffer <- ""
+    while (!grepl("\n", buffer, fixed = TRUE)) {
+      if (!identical(processx::poll(list(server), 5000L)[[1L]], "ready")) {
+        stop("Attach request did not arrive")
+      }
+      buffer <- paste0(buffer, processx::conn_read_chars(server))
+    }
+    writeLines(sub("\n.*$", "", buffer), request)
+    attach <- jsonlite::fromJSON(readLines(request))
+    write_frame <- function(frame) {
+      bytes <- charToRaw(frame)
+      while (length(bytes)) {
+        bytes <- processx::conn_write(server, bytes)
+      }
+    }
+    if (mode == "eof") {
+      return()
+    }
+    payload <- if (mode == "reject") {
+      list(error = list(code = -32602L, message = "Bad metadata"))
+    } else {
+      list(result = list(jdv = NULL))
+    }
+    ack <- paste0(
+      jsonlite::toJSON(
+        c(list(jsonrpc = "2.0", id = attach$id), payload),
+        auto_unbox = TRUE,
+        null = "null"
+      ),
+      "\n"
+    )
+    if (mode == "split") {
+      first <- '{"jsonrpc":"2.0","id":11,"method":"workspace","params":{}}'
+      second <- '{"jsonrpc":"2.0","id":12,"method":"workspace","params":{}}'
+      write_frame(substr(ack, 1L, 10L))
+      Sys.sleep(0.05)
+      write_frame(paste0(substr(ack, 11L, nchar(ack)), first, "\n", substr(second, 1L, 12L)))
+      Sys.sleep(0.2)
+      write_frame(paste0(substr(second, 13L, nchar(second)), "\n"))
+    } else if (mode != "silent") {
+      write_frame(ack)
+    }
+    Sys.sleep(30)
+  }
+  script <- tempfile(fileext = ".R")
+  writeLines(
+    c("serve <-", deparse(serve), "do.call(serve, as.list(commandArgs(trailingOnly = TRUE)))"),
+    script
+  )
+  peer <- processx::process$new(
+    file.path(R.home("bin"), "Rscript"),
+    c("--vanilla", script, path, ready, request, mode),
+    stderr = "|",
+    cleanup_tree = TRUE
+  )
+  deadline <- Sys.time() + 5
+  while (!file.exists(ready) && peer$is_alive() && Sys.time() < deadline) {
+    Sys.sleep(0.01)
+  }
+  if (!file.exists(ready)) {
+    peer$kill()
+    unlink(script)
+    stop("Attach peer did not start: ", paste(peer$read_all_error(), collapse = "\n"))
+  }
+  list(
+    path = path,
+    request = request,
+    close = function() {
+      peer$kill()
+      unlink(c(script, ready, request, if (.Platform$OS.type != "windows") path))
+    }
+  )
+}
+
+local({
+  # attach accepts a split acknowledgement and preserves following frames
+  peer <- attach_peer("split")
+  on.exit({
+    sess:::.transport_disconnect(silent = TRUE)
+    peer$close()
+  })
+  env <- new.env(parent = asNamespace("sess"))
+  for (name in c("connect", "poll_connection")) {
+    fun <- get(name, asNamespace("sess"))
+    environment(fun) <- env
+    assign(name, fun, env)
+  }
+  ids <- integer()
+  env$dispatch_message <- function(line) {
+    expect_true(isTRUE(sess:::.runtime_state()$active))
+    ids <<- c(ids, jsonlite::fromJSON(line)$id)
+  }
+  expect_true(env$connect(peer$path, use_rstudioapi = FALSE, plot_backend = "standard"))
+  deadline <- Sys.time() + 2
+  while (length(ids) < 2L && Sys.time() < deadline) {
+    later::run_now(0.1)
+  }
+  expect_identical(ids, c(11L, 12L))
+})
+
+local({
+  # attach closes a connection on rejection, EOF, or deadline
+  env <- new.env(parent = asNamespace("sess"))
+  for (name in c("connect", ".await_attach")) {
+    fun <- get(name, asNamespace("sess"))
+    environment(fun) <- env
+    assign(name, fun, env)
+  }
+  env$.attach_timeout <- 0.2
+  for (mode in c("reject", "eof", "silent")) {
+    peer <- attach_peer(mode)
+    tryCatch(
+      {
+        output <- capture.output(
+          connected <- env$connect(peer$path, use_rstudioapi = FALSE, plot_backend = "standard")
+        )
+        expected <- switch(
+          mode,
+          reject = "rejected the session attachment: Bad metadata",
+          eof = "closed before VS Code acknowledged",
+          silent = "Timed out waiting for VS Code to acknowledge"
+        )
+        expect_true(any(grepl(expected, output, fixed = TRUE)))
+        expect_false(connected)
+        expect_null(sess:::.sess_env$con)
+        expect_identical(sess:::.sess_env$read_buffer, "")
+        expect_identical(sess:::.sess_env$pending_responses, list())
+        expect_false(isTRUE(sess:::.runtime_state()$active))
+      },
+      finally = peer$close()
+    )
+  }
+})
+
 # A peer disappearing while a request is waiting stops the runtime, and a new
 # discovery reconnect starts a fresh runtime without duplicating callbacks.
 local({
@@ -619,35 +768,7 @@ local({
     return(invisible(NULL))
   }
 
-  listener <- function() {
-    path <- tempfile(fileext = ".sock")
-    server <- tryCatch(
-      processx::conn_create_unix_socket(path, encoding = ""),
-      error = function(e) NULL
-    )
-    if (is.null(server)) {
-      return(NULL)
-    }
-    list(path = path, server = server)
-  }
-  accept_peer <- function(server) {
-    ready <- tryCatch(processx::poll(list(server), 1000L), error = function(e) NULL)
-    if (is.null(ready) || !ready[[1]] %in% c("connect", "ready")) {
-      return(NULL)
-    }
-    tryCatch(
-      {
-        processx::conn_accept_unix_socket(server)
-        server
-      },
-      error = function(e) NULL
-    )
-  }
-
-  first <- listener()
-  if (is.null(first)) {
-    return(invisible(NULL))
-  }
+  first <- attach_peer()
   discovery <- tempfile(fileext = ".json")
   old_discovery <- Sys.getenv("SESS_DISCOVERY_FILE", unset = NA_character_)
   Sys.setenv(SESS_DISCOVERY_FILE = discovery)
@@ -679,38 +800,26 @@ local({
   original_plot_hook <- getHook("plot.new")
   original_grid_hook <- getHook("grid.newpage")
   second <- NULL
-  first_peer <- NULL
-  second_peer <- NULL
   on.exit(
     {
       sess:::.transport_disconnect()
-      for (con in list(
-        first_peer,
-        second_peer,
-        first$server,
-        if (!is.null(second)) second$server else NULL
-      )) {
-        if (!is.null(con)) try(close(con), silent = TRUE)
-      }
-      unlink(c(first$path, if (!is.null(second)) second$path else character()))
+      first$close()
+      if (!is.null(second)) second$close()
     },
     add = TRUE
   )
 
-  connected <- tryCatch(
-    {
-      sess::connect(endpoint = first$path, use_rstudioapi = FALSE, plot_backend = "standard")
-      first_peer <- accept_peer(first$server)
-      !is.null(first_peer) && !is.null(.sess_env$con)
-    },
-    error = function(e) FALSE
+  connected <- sess::connect(
+    endpoint = first$path,
+    use_rstudioapi = FALSE,
+    plot_backend = "standard"
   )
-  expect_true(isTRUE(connected))
+  expect_true(connected)
   if (!isTRUE(connected)) {
     return(invisible(NULL))
   }
 
-  close(first_peer)
+  first$close()
   result <- suppressWarnings(sess::request_client("test/disconnect_wait"))
   expect_false(isTRUE(result))
   expect_null(.sess_env$con)
@@ -730,28 +839,19 @@ local({
   expect_equal(length(grep("^sess.workspace$", getTaskCallbackNames())), 0L)
   expect_equal(length(grep("^sess.plot$", getTaskCallbackNames())), 0L)
 
-  second <- listener()
-  expect_false(is.null(second))
-  if (is.null(second)) {
-    return(invisible(NULL))
-  }
+  second <- attach_peer()
   publish(second$path)
   deadline <- Sys.time() + 5
   while (is.null(.sess_env$con) && Sys.time() < deadline) {
     later::run_now(0.1)
   }
   expect_false(is.null(.sess_env$con))
-  second_peer <- accept_peer(second$server)
-  expect_false(is.null(second_peer))
   expect_equal(sess:::.session_id(), identity)
   expect_false(.sess_env$reconnect$options$use_rstudioapi)
   expect_equal(.sess_env$reconnect$options$plot_backend, "standard")
   expect_null(.sess_env$attachment_id)
   expect_true(.sess_env$auto_activate)
-  attach_ready <- tryCatch(processx::poll(list(second_peer), 1000L), error = function(e) NULL)
-  expect_false(is.null(attach_ready))
-  attach_line <- processx::conn_read_chars(second_peer)
-  attach_message <- jsonlite::fromJSON(trimws(attach_line), simplifyVector = FALSE)
+  attach_message <- jsonlite::fromJSON(readLines(second$request), simplifyVector = FALSE)
   expect_equal(attach_message$method, "attach")
   expect_false("attachment_id" %in% names(attach_message$params))
   expect_false("auto_activate" %in% names(attach_message$params))
@@ -769,46 +869,37 @@ local({
     return(invisible(NULL))
   }
 
-  path <- tempfile(fileext = ".sock")
-  server <- tryCatch(
-    processx::conn_create_unix_socket(path, encoding = ""),
-    error = function(e) NULL
-  )
-  if (is.null(server)) {
-    return(invisible(NULL))
-  }
-  peer <- NULL
-  on.exit(
-    {
-      sess:::.transport_disconnect()
-      if (!is.null(peer)) {
-        try(close(peer), silent = TRUE)
-      }
-      try(close(server), silent = TRUE)
-      unlink(path)
-    },
-    add = TRUE
-  )
-
-  connected <- tryCatch(
-    {
-      sess::connect(endpoint = path, use_rstudioapi = FALSE, plot_backend = "standard")
-      ready <- processx::poll(list(server), 1000L)
-      if (ready[[1]] %in% c("connect", "ready")) {
-        processx::conn_accept_unix_socket(server)
-        peer <- server
-      }
-      !is.null(peer) && !is.null(.sess_env$con)
-    },
-    error = function(e) FALSE
-  )
-  if (!isTRUE(connected)) {
-    return(invisible(NULL))
-  }
+  peer <- attach_peer()
+  on.exit({
+    sess:::.transport_disconnect()
+    peer$close()
+  })
+  expect_true(sess::connect(
+    endpoint = peer$path,
+    use_rstudioapi = FALSE,
+    plot_backend = "standard"
+  ))
 
   close(.sess_env$con)
   sent <- suppressWarnings(sess:::ipc_write(list(method = "test/write_failure")))
   expect_false(isTRUE(sent))
   expect_null(.sess_env$con)
   expect_false(isTRUE(sess:::.runtime_state()$active))
+})
+
+# A terminal profile connects before R attaches utils, so splitting a partial
+# attach acknowledgement must rely on base R only.
+local({
+  code <- paste(
+    'stopifnot(!"package:utils" %in% search());',
+    'frames <- sess:::.split_ipc_frames("", c("first\\n", "sec"));',
+    'stopifnot(identical(frames$lines, "first"), identical(frames$tail, "sec"));',
+    'cat("split-ok")'
+  )
+  result <- processx::run(
+    file.path(R.home("bin"), "Rscript"),
+    c("--vanilla", "--default-packages=NULL", "-e", code),
+    env = c("current", R_LIBS = paste(.libPaths(), collapse = .Platform$path.sep))
+  )
+  expect_true(grepl("split-ok", result$stdout, fixed = TRUE), info = result$stderr)
 })

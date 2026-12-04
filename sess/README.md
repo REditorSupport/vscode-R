@@ -212,14 +212,15 @@ This section is for developers writing or debugging a client.
 
 ### Handshake
 
-On connecting, `sess` sends an `attach` notification:
+On connecting, `sess` sends an `attach` request:
 
 ```json
 {
   "jsonrpc": "2.0",
+  "id": "attach_1",
   "method": "attach",
   "params": {
-    "protocol_version": 2,
+    "protocol_version": 3,
     "sess_version": "3.0.0",
     "session_id": "sess-session-...",
     "host": "compute42",
@@ -239,14 +240,35 @@ On connecting, `sess` sends an `attach` notification:
 `protocol_version` versions the message contract independently of the R package
 version. The extension rejects unsupported versions. `session_id` identifies an
 R process across reconnects; PID and host are metadata, not connection identity.
+The receiver acknowledges the request before publishing the connection. A native
+session gets a jdv listener address for the lifetime of that connection:
+
+```json
+{"jsonrpc":"2.0","id":"attach_1","result":{"jdv":{"address":"/tmp/vscr-jdv-abc.sock"}}}
+```
+
+If the listener fails to start, the session can still attach and use the sess
+data viewer:
+
+```json
+{"jsonrpc":"2.0","id":"attach_1","result":{"jdv":{"unavailable":{"code":"listener_failed","message":"Timed out starting the jdv listener."}}}}
+```
+
+The Interactive bridge acknowledges with `{"jdv":null}` as its result. Clients
+ignore additional fields in the result and its jdv object.
+
+Invalid attach metadata or an unsupported protocol version produces a JSON-RPC
+error with the same request ID before the receiver closes the socket. The client
+waits up to five seconds for an acknowledgement before starting its runtime.
+
 The attached socket's lifetime controls cleanup. A replacement socket with the
 same identity supersedes the old one; a late close cannot remove its replacement.
 A fork child receives its own identity. Terminal PID association is local-only.
 
-Protocol version 2 includes the viewer-state generation contract: dynamic table
+Protocol version 3 retains the viewer-state generation contract: dynamic table
 and list `dataview` notifications provide `state_generation`, and
 `dataview_dispose` requires it. Both the extension and `sess` must support version
-2. The extension/webview `documentGeneration` field is internal to the client
+3. The extension/webview `documentGeneration` field is internal to the client
 and is not part of the `sess` IPC contract.
 
 ### Notifications from R to client
@@ -255,7 +277,6 @@ Sent with `notify_client()`.
 
 | Method | Params | Sent when |
 |---|---|---|
-| `attach` | see above | Connection is established. |
 | `workspace_updated` | none | A top-level command completes. |
 | `dataview` | `title`, `source`, `type`; `view_id` and `state_generation` for tables/lists, plus `navigation` for lists; `file` for other objects | `View()` is called. |
 | `plot_updated` | none | The standard device records a new or changed plot. |

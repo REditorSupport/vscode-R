@@ -2,6 +2,7 @@ import * as assert from 'assert';
 import * as net from 'net';
 import * as os from 'os';
 import * as session from '../../session';
+import { SESS_PROTOCOL_VERSION, type SessAttachJdv } from '../../sessProtocol';
 
 export function deferred<T>() {
     let resolve!: (value: T) => void;
@@ -29,6 +30,84 @@ export interface SessionAttachMetadata {
     plotUrl?: string;
 }
 
+export function sessAttachRequest(params: Record<string, unknown>): string {
+    return (
+        JSON.stringify({
+            jsonrpc: '2.0',
+            id: 'attach-test',
+            method: 'attach',
+            params: { protocol_version: SESS_PROTOCOL_VERSION, ...params },
+        }) + '\n'
+    );
+}
+
+function observeAttachReply(
+    socket: net.Socket,
+    id: string,
+    onMessage?: (message: Record<string, unknown>) => void,
+): Promise<Record<string, unknown>> {
+    const reply = new Promise<Record<string, unknown>>((resolve, reject) => {
+        let buffer = '';
+        const cleanup = () => {
+            socket.off('data', onData);
+            socket.off('close', onClose);
+        };
+        const onClose = () => {
+            cleanup();
+            reject(new Error('Socket closed before acknowledging attach'));
+        };
+        const onData = (data: Buffer) => {
+            buffer += data.toString();
+            const lines = buffer.split('\n');
+            buffer = lines.pop() ?? '';
+            for (const line of lines) {
+                if (!line) {
+                    continue;
+                }
+                const message = JSON.parse(line) as Record<string, unknown>;
+                onMessage?.(message);
+                if (message.id === id && !message.method) {
+                    if (!onMessage) {
+                        cleanup();
+                    }
+                    resolve(message);
+                    if (!onMessage) {
+                        return;
+                    }
+                }
+            }
+        };
+        socket.on('data', onData);
+        socket.once('close', onClose);
+    });
+    void reply.catch(() => undefined);
+    return reply;
+}
+
+function attachJdv(reply: Record<string, unknown> | undefined): NonNullable<SessAttachJdv> {
+    assert.strictEqual(reply?.jsonrpc, '2.0');
+    const result = reply?.result as { jdv?: SessAttachJdv } | undefined;
+    assert.ok(result?.jdv, 'The native attach response should describe the jdv listener');
+    return result.jdv;
+}
+
+export async function attachSessionSocket(
+    socket: net.Socket,
+    params: Record<string, unknown>,
+    expectedError?: RegExp,
+): Promise<void> {
+    const reply = observeAttachReply(socket, 'attach-test');
+    socket.write(sessAttachRequest(params));
+    const message = await reply;
+    if (expectedError) {
+        const error = message.error as { code: number; message: string };
+        assert.strictEqual(error.code, -32602);
+        assert.match(error.message, expectedError);
+    } else {
+        assert.ok('address' in attachJdv(message));
+    }
+}
+
 /** Real IPC handshakes shared by terminal routing and startup regressions. */
 export class SessionConnections {
     private readonly clients: net.Socket[] = [];
@@ -36,6 +115,10 @@ export class SessionConnections {
     private readonly ids = new Set<string>();
     private readonly clientsById = new Map<string, net.Socket>();
     private readonly messagesById = new Map<string, string>();
+    private readonly attachReplies = new Map<
+        session.Session['socket'],
+        Promise<Record<string, unknown>>
+    >();
     private requestSequence = 0;
 
     async attach(
@@ -45,7 +128,7 @@ export class SessionConnections {
         metadata?: SessionAttachMetadata,
     ): Promise<session.Session['socket']> {
         const socket = await this.startAttach(id, pid, host, metadata);
-        await waitForValue(() => (socket._sessionId === id ? socket : undefined));
+        assert.ok('address' in (await this.waitForAttach(socket)));
         // Also wait for terminal association and the activation decision.
         await socket._terminalLookup;
         assert.strictEqual(socket.destroyed, false);
@@ -58,6 +141,7 @@ export class SessionConnections {
         pid: number,
         host = os.hostname(),
         metadata?: SessionAttachMetadata,
+        onMessage?: (message: Record<string, unknown>) => void,
     ): Promise<session.Session['socket']> {
         const endpoint = await session.getGlobalPipePath();
         const previous = new Set(session.activeConnections);
@@ -72,30 +156,30 @@ export class SessionConnections {
         );
         this.sockets.push(socket);
         this.ids.add(id);
-        const payload = `${JSON.stringify({
-            jsonrpc: '2.0',
-            method: 'attach',
-            params: {
-                protocol_version: 2,
-                session_id: id,
-                host,
-                pid,
-                version: '4.4.0',
-                tempdir: '/tmp',
-                wd: '/tmp',
-                ...(metadata?.attachmentId !== undefined
-                    ? { attachment_id: metadata.attachmentId }
-                    : {}),
-                ...(metadata?.autoActivate !== undefined
-                    ? { auto_activate: metadata.autoActivate }
-                    : {}),
-                ...(metadata?.plotUrl !== undefined ? { plot_url: metadata.plotUrl } : {}),
-            },
-        })}\n`;
+        const payload = sessAttachRequest({
+            session_id: id,
+            host,
+            pid,
+            version: '4.4.0',
+            tempdir: '/tmp',
+            wd: '/tmp',
+            ...(metadata?.attachmentId !== undefined
+                ? { attachment_id: metadata.attachmentId }
+                : {}),
+            ...(metadata?.autoActivate !== undefined
+                ? { auto_activate: metadata.autoActivate }
+                : {}),
+            ...(metadata?.plotUrl !== undefined ? { plot_url: metadata.plotUrl } : {}),
+        });
+        this.attachReplies.set(socket, observeAttachReply(client, 'attach-test', onMessage));
         this.clientsById.set(id, client);
         this.messagesById.set(id, payload);
         client.write(payload);
         return socket;
+    }
+
+    async waitForAttach(socket: session.Session['socket']): Promise<NonNullable<SessAttachJdv>> {
+        return attachJdv(await this.attachReplies.get(socket));
     }
 
     repeatAttach(id: string): void {

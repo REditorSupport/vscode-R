@@ -1,7 +1,9 @@
 import * as assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { Socket } from 'node:net';
-import { JdvPeer } from '../../jdvTransport';
+import { Server, Socket } from 'node:net';
+import fs = require('node:fs');
+import * as sinon from 'sinon';
+import { JdvHost, JdvPeer } from '../../jdvTransport';
 import { JsonObject } from '../../jdvAdapter';
 
 class FakeSocket extends EventEmitter {
@@ -150,6 +152,36 @@ suite('jdv transport framing', () => {
             assert.equal(peer.isClosed, true);
             assert.equal(socket.destroyed, true);
             assert.match(reasons[0], /Invalid jdv binary frame/);
+        }
+    });
+});
+
+suite('jdv listener setup', () => {
+    test('closes the listener and removes its socket when setting permissions fails', async function () {
+        if (process.platform === 'win32') {
+            this.skip();
+        }
+        const sandbox = sinon.createSandbox();
+        try {
+            const chmod = sandbox
+                .stub(fs, 'chmodSync')
+                .throws(new Error('permission setup failed'));
+            const close = sandbox.spy(Server.prototype, 'close');
+            const ignore = () => undefined;
+            await assert.rejects(
+                JdvHost.create({
+                    viewOpen: ignore,
+                    viewClosed: ignore,
+                    viewUpdateFailed: ignore,
+                    viewTracking: ignore,
+                    disconnected: ignore,
+                }),
+                /permission setup failed/,
+            );
+            sinon.assert.calledOnce(close);
+            assert.equal(fs.existsSync(chmod.firstCall.args[0]), false);
+        } finally {
+            sandbox.restore();
         }
     });
 });
