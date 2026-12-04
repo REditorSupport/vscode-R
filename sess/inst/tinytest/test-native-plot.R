@@ -158,10 +158,16 @@ local({
   env$connect <- sess::connect
   environment(env$connect) <- env
   env$poll_connection <- function(...) {
+    NULL
+  }
+  env$.await_attach <- function(con, id, ...) {
     processx::poll(list(server), 1000L)
     processx::conn_accept_unix_socket(server)
     processx::poll(list(server), 1000L)
-    expect_equal(jsonlite::fromJSON(processx::conn_read_chars(server))$method, "attach")
+    request <- jsonlite::fromJSON(processx::conn_read_chars(server))
+    expect_identical(request$method, "attach")
+    expect_identical(request$id, id)
+    list(status = "accepted", lines = character(), tail = "")
   }
   env$connect(endpoint = endpoint, use_rstudioapi = FALSE, plot_backend = "native")
   expect_true(isTRUE(sess:::.runtime_state()$active))
