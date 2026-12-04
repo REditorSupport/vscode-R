@@ -3,6 +3,7 @@ import * as fs from 'node:fs/promises';
 import * as fsSync from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { FileConsentService } from '../../fileConsent';
 import {
     parseToolConsentRequest,
     ToolConsentChoice,
@@ -424,7 +425,7 @@ suite('managed package consent bridge', () => {
         assert.deepStrictEqual([...sessionState.promptedPackages], ['jgd']);
     });
 
-    test('stopping while an answer is published keeps the once offer taken', async () => {
+    test('stopping while an answer is published keeps the once offer until it is settled', async () => {
         let finishPrompt!: (value: ToolConsentChoice) => void;
         const broker = service(
             () =>
@@ -446,10 +447,42 @@ suite('managed package consent bridge', () => {
         const state = sessionState;
         assert.ok(state.promptingPackages?.has('jgd') || state.promptedPackages.has('jgd'));
         await stopped;
-        assert.strictEqual(await waitForFile(path.join(directory, `${id}.response`)), 'decline\n');
+        // Whether the refusal went out before the stop or turned into a
+        // cancellation, the once state matches what R received.
+        const response = await waitForFile(path.join(directory, `${id}.response`));
         await settled();
-        assert.ok(state.promptedPackages.has('jgd'));
+        assert.ok(response === 'decline\n' || response === 'cancel\n', response);
+        assert.strictEqual(state.promptedPackages.has('jgd'), response === 'decline\n');
         assert.ok(!state.promptingPackages?.has('jgd'));
+    });
+
+    test('a service that lost control publishes no refusal', async () => {
+        let enabled = true;
+        const bridge = new FileConsentService<string>({
+            directory,
+            requestName: /^[a-z]+\.request$/,
+            maxBytes: 1024,
+            intervalMs: 5,
+            isEnabled: () => enabled,
+            parseRequest: (id) => id,
+            processRequest: async (_request, respond) => {
+                // Control moves to another window just as the user declines here.
+                enabled = false;
+                await respond('decline');
+            },
+            undecided: 'cancel',
+        });
+        await bridge.start();
+        try {
+            await fs.writeFile(path.join(directory, 'moved.request'), 'request\n');
+            // R would remember a refusal, so the window that took over decides instead.
+            assert.strictEqual(
+                await waitForFile(path.join(directory, 'moved.response')),
+                'cancel\n',
+            );
+        } finally {
+            await bridge.stop();
+        }
     });
 
     test("Don't ask again is kept only with the refusal R receives", async () => {

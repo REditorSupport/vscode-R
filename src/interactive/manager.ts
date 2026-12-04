@@ -1837,6 +1837,13 @@ export class InteractiveManager
     }
 
     private listen(view: InteractiveView, client: AgentClient): void {
+        // TODO: Every window of a session watches the same consent directory,
+        // and each answers only while it believes it controls the session. A
+        // window that has not yet learned it lost control can still publish an
+        // approval or a refusal over the answer of the window that took over,
+        // and checking the request before the rename is not atomic with R
+        // removing it. Tie each request to the lease, so that only the
+        // controlling window can settle it.
         const consent = createToolConsentService(
             path.join(this.root, client.manifest.id, 'jdv-consent', client.manifest.generation),
             () => !view.disposed && view.client === client && client.connected && client.control,

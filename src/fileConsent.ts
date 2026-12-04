@@ -188,9 +188,14 @@ export class FileConsentService<Request> {
             });
             await this.setOwnerOnlyPermissions(temporaryPath, 0o600);
             const requestPath = path.join(this.options.directory, `${id}.request`);
+            // A decision is published only while this service may still answer:
+            // R remembers a decline, so one from a service that has lost control
+            // must not replace the answer of the one that took over.
             let publish =
-                response !== 'approve' ||
-                (!this.stopped && this.options.isEnabled() && fsSync.existsSync(requestPath));
+                response === this.undecided ||
+                (!this.stopped &&
+                    this.options.isEnabled() &&
+                    (response !== 'approve' || fsSync.existsSync(requestPath)));
             if (publish && response === 'approve' && expectedContent !== undefined) {
                 try {
                     publish = fsSync.readFileSync(requestPath, 'utf8') === expectedContent;
