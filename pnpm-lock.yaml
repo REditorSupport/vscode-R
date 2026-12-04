@@ -70,8 +70,8 @@ importers:
         specifier: ^4.1.1
         version: 4.1.1(supports-color@8.1.1)
       arity-cli:
-        specifier: 0.31.0
-        version: 0.31.0
+        specifier: 0.32.0
+        version: 0.32.0
       esbuild:
         specifier: ^0.28.1
         version: 0.28.2
@@ -102,54 +102,54 @@ importers:
 
 packages:
 
-  '@arity-cli/darwin-arm64@0.31.0':
-    resolution: {integrity: sha512-SBY7mczI4Cm74LK48JT/TznZkg8wGEbNx7fVSH2afVAEg2L+XGOognJPfcGX/1Ao8znKtZmHnDewDUy10Da5WQ==}
+  '@arity-cli/darwin-arm64@0.32.0':
+    resolution: {integrity: sha512-IEv6IxuczqAhP/o5Rmp/JQaV5KiCek59v+u4GHwO29DUL4aBLtpJMJi26G9tQE3Sr+69hSp/O5Ej53blWmuegg==}
     engines: {node: '>=20'}
     cpu: [arm64]
     os: [darwin]
 
-  '@arity-cli/darwin-x64@0.31.0':
-    resolution: {integrity: sha512-chxn19LI8sTSxyPjqFVlGERFb1TJNW3/8QwJS0/C8r5ki/m7//f65VxmBcuQSFRbaPkKxg+VOOde0dotPvfp7Q==}
+  '@arity-cli/darwin-x64@0.32.0':
+    resolution: {integrity: sha512-BfihGLiwvGIV8objiuLTtuonL4kuSb7e5h9KUWkf5JZ7W9XS2mqA9C00IwvWN52o9HP0gPHVLIE2L/OAxcDcpg==}
     engines: {node: '>=20'}
     cpu: [x64]
     os: [darwin]
 
-  '@arity-cli/linux-arm64-gnu@0.31.0':
-    resolution: {integrity: sha512-4WliIYPIZyYX2Y37cbJhzvKBObgkljLJKhWSEA8SvhYgvMgMLoX2N0RMpdVhRHIkSqFQ/QwDkOYeF4UqfPlMXg==}
+  '@arity-cli/linux-arm64-gnu@0.32.0':
+    resolution: {integrity: sha512-DYgL9HnfERn1rwGAg2UekzgE1tt3terbzSoIyK/A8i70D/81vfeS5DQCoh6QF21M2iwsu3aXWF0o9fSACKWHAg==}
     engines: {node: '>=20'}
     cpu: [arm64]
     os: [linux]
     libc: [glibc]
 
-  '@arity-cli/linux-arm64-musl@0.31.0':
-    resolution: {integrity: sha512-X2aJSjeNddupnbtdw1g9XSt9qwt2GzPZpLRBH9dgiWf+MxbvlkzMUOMjndMPoOE/a7ULR1YqBXS3lxdNXLIrew==}
+  '@arity-cli/linux-arm64-musl@0.32.0':
+    resolution: {integrity: sha512-79p/DbjQCIyA6imUiL+JphZm4TPzAr3ZWx9aIG9Xwli4SmKhL32f6VzV8p/Lz+WsIrvl/FA3DB92dqRnwdQxZQ==}
     engines: {node: '>=20'}
     cpu: [arm64]
     os: [linux]
     libc: [musl]
 
-  '@arity-cli/linux-x64-gnu@0.31.0':
-    resolution: {integrity: sha512-mYBBHnqahAPQwTOIlRoBy8viIMmOwnYdVE2WKcV+9R6BdGhykNc/PtBUd8LG6mSTviSLCHk0sD6VOh/X2qzLFw==}
+  '@arity-cli/linux-x64-gnu@0.32.0':
+    resolution: {integrity: sha512-PQfcJS0Jc45ayUlR0vrmnUxFCfmYGYrolTuhX4UHyU2cmHdm532u7qkl1IqMc0h3LcSicmqglgjZQCj8hKOF+g==}
     engines: {node: '>=20'}
     cpu: [x64]
     os: [linux]
     libc: [glibc]
 
-  '@arity-cli/linux-x64-musl@0.31.0':
-    resolution: {integrity: sha512-osiNzve97Oqe3SQrakKOSQhBWFSwlAMWI4fU7+mZAUcOsP0H2VBCe9MFaaknc+ltsfgnE0fh3/rH3xvlAuj53w==}
+  '@arity-cli/linux-x64-musl@0.32.0':
+    resolution: {integrity: sha512-7TmfzilJ118L34sNWdfl54/rGSyC3tEV1QPunMFCW9vQrJKLff/OX1wR4HHBp0TWLBskOvXj4fJPMQM8auQsnQ==}
     engines: {node: '>=20'}
     cpu: [x64]
     os: [linux]
     libc: [musl]
 
-  '@arity-cli/win32-arm64@0.31.0':
-    resolution: {integrity: sha512-AcTtNMKxadyVIvwMFmZyE1ruBXtRysqKWCuxmqdX883Iu/s/uSwFhIb/YaT4MA5qOHhygL49HxpkB3D+uZJ/ZA==}
+  '@arity-cli/win32-arm64@0.32.0':
+    resolution: {integrity: sha512-bz5tiGkZxsox5I7xkCGAyM/uXBPnwK5uE2RGiB/bQGcLCUV74RZHMY2AvjOeznTfeZx6JknHo3gtuW6fxoHI1g==}
     engines: {node: '>=20'}
     cpu: [arm64]
     os: [win32]
 
-  '@arity-cli/win32-x64@0.31.0':
-    resolution: {integrity: sha512-cz1KurSdp+A5/gKIP/Q0/8UphJs3uP7UyLtXb/WjmQsjJ8E3s8WRxeT5YtALUZsVIvd0DU+9TJGQVdWfjPIRpg==}
+  '@arity-cli/win32-x64@0.32.0':
+    resolution: {integrity: sha512-43Pi4NUt5Nst8Uk3tJyx2jvzUZ8KE+nnyx7IX3Mo5xeiB1m6Z2kMzDXDkXvc/wVzmuUo5YLl5+Mo/TNKVF3nSA==}
     engines: {node: '>=20'}
     cpu: [x64]
     os: [win32]
@@ -1405,8 +1405,8 @@ packages:
   argparse@3.0.3:
     resolution: {integrity: sha512-Sn98ftV3KfsO8xfLPHG6oT8y+b0yvbrLgZjgPDXsharNY15tTAjqIsIju4S32nl6/iEUNNE4v+yL2Zhm8ooP3w==}
 
-  arity-cli@0.31.0:
-    resolution: {integrity: sha512-NKNzU2CdIhQbhV3MNSI1m7Ybr2S1wBzJm0R5oSZkt2FkH2ho7Waoh/0nvtpnRrcmMeQ3I1nbqX/6H0rGYBcizg==}
+  arity-cli@0.32.0:
+    resolution: {integrity: sha512-lJK7K3nSi8VLKXJrDCJjoIH/uDOq2PFTQ95kStQ1qus72aCeKQJinjcLkDPm9nh8sVx5LJE3i55hoa/LuEHWmQ==}
     engines: {node: '>=20'}
     hasBin: true
 
@@ -2579,28 +2579,28 @@ packages:
 
 snapshots:
 
-  '@arity-cli/darwin-arm64@0.31.0':
+  '@arity-cli/darwin-arm64@0.32.0':
     optional: true
 
-  '@arity-cli/darwin-x64@0.31.0':
+  '@arity-cli/darwin-x64@0.32.0':
     optional: true
 
-  '@arity-cli/linux-arm64-gnu@0.31.0':
+  '@arity-cli/linux-arm64-gnu@0.32.0':
     optional: true
 
-  '@arity-cli/linux-arm64-musl@0.31.0':
+  '@arity-cli/linux-arm64-musl@0.32.0':
     optional: true
 
-  '@arity-cli/linux-x64-gnu@0.31.0':
+  '@arity-cli/linux-x64-gnu@0.32.0':
     optional: true
 
-  '@arity-cli/linux-x64-musl@0.31.0':
+  '@arity-cli/linux-x64-musl@0.32.0':
     optional: true
 
-  '@arity-cli/win32-arm64@0.31.0':
+  '@arity-cli/win32-arm64@0.32.0':
     optional: true
 
-  '@arity-cli/win32-x64@0.31.0':
+  '@arity-cli/win32-x64@0.32.0':
     optional: true
 
   '@azure/abort-controller@2.2.0':
@@ -3508,16 +3508,16 @@ snapshots:
 
   argparse@3.0.3: {}
 
-  arity-cli@0.31.0:
+  arity-cli@0.32.0:
     optionalDependencies:
-      '@arity-cli/darwin-arm64': 0.31.0
-      '@arity-cli/darwin-x64': 0.31.0
-      '@arity-cli/linux-arm64-gnu': 0.31.0
-      '@arity-cli/linux-arm64-musl': 0.31.0
-      '@arity-cli/linux-x64-gnu': 0.31.0
-      '@arity-cli/linux-x64-musl': 0.31.0
-      '@arity-cli/win32-arm64': 0.31.0
-      '@arity-cli/win32-x64': 0.31.0
+      '@arity-cli/darwin-arm64': 0.32.0
+      '@arity-cli/darwin-x64': 0.32.0
+      '@arity-cli/linux-arm64-gnu': 0.32.0
+      '@arity-cli/linux-arm64-musl': 0.32.0
+      '@arity-cli/linux-x64-gnu': 0.32.0
+      '@arity-cli/linux-x64-musl': 0.32.0
+      '@arity-cli/win32-arm64': 0.32.0
+      '@arity-cli/win32-x64': 0.32.0
 
   azure-devops-node-api@12.5.0:
     dependencies:
