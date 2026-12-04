@@ -492,10 +492,18 @@ export class JdvHost {
                 resolve();
             });
         });
-        if (process.platform !== 'win32') {
-            fs.chmodSync(socketPath, 0o600);
+        try {
+            if (process.platform !== 'win32') {
+                fs.chmodSync(socketPath, 0o600);
+            }
+            return new JdvHost(server, address, socketPath, events);
+        } catch (error) {
+            server.close();
+            if (process.platform !== 'win32') {
+                fs.rmSync(socketPath, { force: true });
+            }
+            throw error;
         }
-        return new JdvHost(server, address, socketPath, events);
     }
 
     get connection(): JdvPeer | undefined {

@@ -70,7 +70,9 @@ export function substitutePathVariables(value: string, variables: PathVariables)
     let result = value;
     for (const [key, replacement] of substitutions) {
         if (replacement) {
-            result = result.replaceAll(key, replacement);
+            // A function keeps '$' sequences in the path literal; a string
+            // replacement would expand '$$', '$&', "$`" and "$'".
+            result = result.replaceAll(key, () => replacement);
         }
     }
     return result;
