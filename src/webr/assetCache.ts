@@ -5,7 +5,7 @@ import { downloadWebRAsset, hasExpectedDigest, LoadWebRAsset } from './assets';
 export function cachedWebRAssets(context: ExtensionContext): LoadWebRAsset {
     const root = Uri.joinPath(context.globalStorageUri, 'webr-packages');
     return async (asset, signal) => {
-        if (asset.bundledPath) {
+        if ('bundledPath' in asset) {
             const uri = Uri.joinPath(context.extensionUri, asset.bundledPath);
             const bytes = new Uint8Array(await workspace.fs.readFile(uri));
             if (!(await hasExpectedDigest(bytes, asset.sha256))) {
