@@ -19,6 +19,9 @@ import { LanguageService } from '../../languageService';
 import { connectTcpLanguageServer } from '../../languageServerTransport';
 import { CancellableLanguageClient } from '../../languageServerClient';
 import * as util from '../../util';
+import * as webRNode from '../../webr/nodeRuntime';
+import * as webRLanguage from '../../webr/languageSession';
+import { Message } from 'vscode-jsonrpc';
 import { mockExtensionContext } from '../common/mockvscode';
 import { deferred } from '../common/sessionConnections';
 
@@ -48,10 +51,10 @@ suite('Language service startup lifecycle', () => {
     });
     teardown(() => sandbox.restore());
 
-    test('missing R skips the global client and keeps session document listeners', async () => {
+    test('missing native R skips the global client and keeps session document listeners', async () => {
         mockExtensionContext(path.resolve(__dirname, '../../..'), sandbox);
         (vscode.workspace.getConfiguration as sinon.SinonStub).returns({
-            get: () => undefined,
+            get: (key: string) => (key === 'lsp.runtime' ? 'native' : undefined),
         } as unknown as vscode.WorkspaceConfiguration);
         sandbox.stub(util, 'getRpath').resolves('');
         const watcher = sandbox.stub(vscode.workspace, 'createFileSystemWatcher').throws();
@@ -406,6 +409,64 @@ suite('Language service initialization cancellation', () => {
         } finally {
             sandbox.restore();
         }
+    });
+
+    test('Retry recovers an initialized webR connection without restarting the extension', async () => {
+        (util.getRpath as sinon.SinonStub).resolves(undefined);
+        sandbox.stub(webRNode, 'prepareNodeWebR').resolves(directory);
+        let generation = 0;
+        sandbox.stub(webRLanguage, 'createWebRLanguageSession').callsFake(() => {
+            const instance = ++generation;
+            return Promise.resolve({
+                dispatch(message) {
+                    if (!Message.isRequest(message)) {
+                        return Promise.resolve([]);
+                    }
+                    if (message.method === 'test/crash') {
+                        return Promise.reject(new Error('worker stopped'));
+                    }
+                    const result =
+                        message.method === 'initialize'
+                            ? { capabilities: {} }
+                            : message.method === 'shutdown'
+                              ? null
+                              : instance;
+                    return Promise.resolve([{ jsonrpc: '2.0', id: message.id, result }]);
+                },
+                close() {},
+            });
+        });
+        let answer: ((choice: string) => void) | undefined;
+        (vscode.window.showErrorMessage as sinon.SinonStub).callsFake((message: string) => {
+            if (!message.includes('Restart it for open R documents')) {
+                return Promise.resolve(undefined);
+            }
+            return new Promise<string>((resolve) => {
+                answer = resolve;
+            });
+        });
+        await vscode.workspace.openTextDocument({ language: 'r', content: 'x <- 1' });
+        service = new LanguageService();
+        const state = service as unknown as {
+            clients: Map<string, LanguageClient>;
+            startup: Promise<void>;
+        };
+        await state.startup;
+        const client = state.clients.get('global')!;
+        assert.equal(await client.sendRequest('test/generation'), 1);
+        await assert.rejects(client.sendRequest('test/crash'));
+        await waitFor(() => answer !== undefined);
+        answer!('Retry');
+        await waitFor(() => generation === 2 && client.isRunning());
+        assert.equal(await client.sendRequest('test/generation'), 2);
+        answer = undefined;
+        await assert.rejects(client.sendRequest('test/crash'));
+        await waitFor(() => answer !== undefined);
+        await service.dispose();
+        service = undefined;
+        (answer as unknown as (choice: string) => void)('Retry');
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        assert.equal(generation, 2, 'A retired client must not restart');
     });
 
     async function waitFor(predicate: () => boolean): Promise<void> {

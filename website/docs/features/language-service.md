@@ -1,5 +1,35 @@
 # R Language Service
 
+## Language server runtime
+
+vscode-R’s webR integration is **experimental**. Its implementation and behavior
+may change substantially between releases, including when `auto` selects webR.
+
+With `r.lsp.runtime` set to `auto`, vscode-R uses your configured R installation
+when available. If it cannot find R, it starts the WebAssembly build of R
+(webR) in a separate worker when you open an R document. Use `webR` to choose
+this runtime explicitly or `native` to require a native installation.
+`r.lsp.enabled` controls both runtimes. Reload the window after changing the
+runtime setting. With the default `r.lsp.multiServer = false`, open files share
+one server and the first workspace folder supplies its runtime preference. With
+`r.lsp.multiServer = true`, each workspace folder uses its own preference. If an initialized webR worker
+stops, choose **Retry** to reopen the current documents with a new worker.
+
+The VSIX includes the Wasm languageserver package. The first webR session
+downloads its pinned runtime, supporting packages and development R modules.
+Downloads are cached in extension storage. The
+language worker analyzes the open editor buffers locally, including unsaved
+changes. Cross-file navigation and rename cover open documents in the same
+workspace. Package information reflects the packages installed in the worker.
+The native server can additionally index closed files and use your project's R
+library.
+
+When renaming a project-level symbol with webR, review the edits in VS Code.
+The preview covers open files in the same workspace folder. Closed files can
+still contain the old name. Renaming a local variable inside a function works
+directly. Adding or removing a workspace folder updates which open buffers
+can refer to each other, including buffers with unsaved edits.
+
 The
 [R language server](https://github.com/REditorSupport/languageserver#servers-implemented)
 implements the

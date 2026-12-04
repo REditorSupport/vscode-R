@@ -82,6 +82,26 @@ Interactive session. Run the source/bootstrap checks with
 `pnpm run test:sess-source`, or just the base-R identity checks with
 `pnpm run test:sess-identity`.
 
+## Testing the webR language service
+
+After compiling the extension, set `VSCR_ACTIVATION_CASES=webr-language` and run
+`pnpm run test:activation` to exercise the automatic fallback in an isolated
+VS Code profile. This case uses an unavailable R executable and downloads the
+pinned webR assets. It checks Outline and Go to Definition across two unsaved R
+documents, then edits a declaration and checks the new symbol.
+
+### Releasing the webR language service
+
+The VSIX bundles `src/webr/resources/languageserver.tgz`, a complete R package
+for webR 0.6.1 / R 4.6.0. The package exports `languageserver::run_embedded()`
+and includes the matching compiled parser. Record the upstream Git commit in
+`sourceRevision` and the archive SHA-256 in `src/webr/packages.json`. Desktop
+and browser extension hosts verify the bundled bytes before starting the server.
+
+The [rebuild instructions](scripts/webr-languageserver/README.md) cover the
+compiler, package assembly and verification. After updating the archive, run
+the open-document activation tests above.
+
 ## Testing R Interactive
 
 The [architecture and backend contract](src/interactive/README.md) live beside the implementation. User setup and behavior belong in the [R Interactive documentation page](https://reditorsupport.github.io/vscode-R/features/r-interactive).

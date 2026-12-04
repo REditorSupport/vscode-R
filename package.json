@@ -1836,6 +1836,19 @@
           "default": false,
           "markdownDescription": "Use renv library paths to launch R background processes (R languageserver, help server, etc.)."
         },
+        "r.lsp.runtime": {
+          "type": "string",
+          "enum": ["auto", "native", "webR"],
+          "enumItemLabels": [null, null, "webR (experimental)"],
+          "enumDescriptions": [
+            "Use native R when available. Otherwise use the experimental webR integration.",
+            "Require a native R installation.",
+            "Analyze open documents in a webR worker. The first session downloads a pinned runtime and supporting packages."
+          ],
+          "default": "auto",
+          "scope": "resource",
+          "description": "Select the language server runtime. The webR integration is experimental. Its implementation and behavior may change substantially between releases."
+        },
         "r.lsp.enabled": {
           "type": "boolean",
           "default": true,
@@ -2657,8 +2670,12 @@
     "ejs": "^7.0.2",
     "highlight.js": "^11.12.0",
     "js-yaml": "^5.5.0",
+    "tar": "7.5.24",
+    "vscode-jsonrpc": "10.0.0",
     "vscode-languageclient": "^11.0.0",
-    "winreg": "^1.2.5"
+    "webr": "0.6.1",
+    "winreg": "^1.2.5",
+    "ws": "^8.23.0"
   },
   "extensionDependencies": [
     "REditorSupport.r-syntax"
