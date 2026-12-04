@@ -15,10 +15,11 @@ import { FailureDiagnostics } from '../common/failureDiagnostics';
 import { startProcessMonitor } from '../common/processMonitor';
 import { StallSampler } from '../common/stallSampler';
 import { SessionAgent } from '../../interactive/agentMain';
+import { rString } from '../../interactive/backends/rCode';
 import { AgentClient } from '../../interactive/client';
 import { InteractiveSerializer, DISPLAY_MIME } from '../../interactive/notebook';
 import { AgentConfig, SessionManifest } from '../../interactive/protocol';
-import type { SessionEvent } from '../../interactive/protocol';
+import type { ExecutionRecord, SessionEvent } from '../../interactive/protocol';
 import type { Transcript, TranscriptCell } from '../../interactive/transcript';
 import type { NotebookOutputState } from '../../interactive/notebookOutput';
 import { AssetStorageStats, exportedAssetName, readAsset } from '../../interactive/assets';
@@ -490,7 +491,7 @@ suite('Interactive VS Code integration', function () {
         await releaseTestResources();
     });
     const until = async (
-        predicate: () => boolean,
+        predicate: () => boolean | Promise<boolean>,
         timeoutMessage: string | (() => string) = 'Timed out waiting for notebook execution',
         timeoutMs = 20000,
     ): Promise<void> => {
@@ -502,7 +503,7 @@ suite('Interactive VS Code integration', function () {
                 ? runningTest.started + testTimeoutMs - cleanupReserveMs
                 : Infinity,
         );
-        while (!predicate()) {
+        while (!(await predicate())) {
             if (Date.now() > deadline) {
                 throw new Error(
                     typeof timeoutMessage === 'function' ? timeoutMessage() : timeoutMessage,
@@ -2661,14 +2662,22 @@ suite('Interactive VS Code integration', function () {
         const errors = sinon.stub(vscode.window, 'showErrorMessage').resolves(undefined);
         const client = new AgentClient(manifests[0]);
         await client.connect();
+        const gate = path.join(root, 'hold-running-cell');
+        const executionState = async (cell: vscode.NotebookCell) => {
+            const id = cell.metadata.rExecutionId as string | undefined;
+            if (id) {
+                return (await client.request<ExecutionRecord | null>('execution', { id }))?.state;
+            }
+        };
         try {
+            fs.writeFileSync(gate, '');
             const index = notebook.cellCount;
             const edit = new vscode.WorkspaceEdit();
             edit.set(notebook.uri, [
                 vscode.NotebookEdit.insertCells(index, [
                     new vscode.NotebookCellData(
                         vscode.NotebookCellKind.Code,
-                        'Sys.sleep(1); cat("running-complete")',
+                        `while (file.exists(${rString(gate)})) Sys.sleep(0.05)`,
                         'r',
                     ),
                     new vscode.NotebookCellData(
@@ -2684,25 +2693,26 @@ suite('Interactive VS Code integration', function () {
                 document: notebook.uri,
             });
             const cancelled = notebook.cellAt(index + 1);
-            await until(() => !!cancelled.metadata.rExecutionId && manifests[0].status === 'busy');
+            const running = notebook.cellAt(index);
+            await until(
+                async () =>
+                    (await executionState(running)) === 'running' &&
+                    (await executionState(cancelled)) === 'queued',
+                'Timed out waiting for the first cell to run and the second cell to queue',
+            );
             // Let the normal output-refresh timer run while the second cell is queued.
             await new Promise((resolve) => setTimeout(resolve, 150));
             await vscode.commands.executeCommand('r.interactive.cancelQueued', notebook.uri);
-            await until(() => notebook.cellAt(index).executionSummary?.success === true);
-            assert.strictEqual(
-                (
-                    await client.request<{ state: string }>('execution', {
-                        id: cancelled.metadata.rExecutionId,
-                    })
-                ).state,
-                'cancelled',
-            );
+            assert.strictEqual(await executionState(cancelled), 'cancelled');
+            fs.unlinkSync(gate);
+            await until(() => running.executionSummary?.success === true);
             assert.strictEqual(cancelled.executionSummary?.success, undefined);
             assert.strictEqual(cancelled.outputs.length, 0);
             // A fresh handle is only allowed once the pending execution has ended.
             controller.createNotebookCellExecution(cancelled).end(undefined);
             sinon.assert.notCalled(errors);
         } finally {
+            fs.rmSync(gate, { force: true });
             client.close();
             errors.restore();
         }
