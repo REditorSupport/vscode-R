@@ -120,14 +120,28 @@ local({
   env$.configure_discovery_jgd <- function(discovery, jgd_enabled) {
     discovery_jgd_enabled <<- c(discovery_jgd_enabled, jgd_enabled)
   }
-  invisible(env$connect(
-    endpoint = target_endpoint,
+  options <- list(
+    vscodeR.terminalStartup = list(
+      pid = Sys.getpid(),
+      file = paste0(discovery_path, ".startup"),
+      endpoint = target_endpoint,
+      run = function(endpoint, setup) setup()
+    )
+  )
+  previous_options <- base::options(options)
+  on.exit(base::options(previous_options), add = TRUE)
+  Sys.unsetenv("SESS_ENDPOINT")
+  retry <- NULL
+  env$.schedule_reconnect <- function(settings) {
+    retry <<- settings
+  }
+  expect_false(env$connect(
     attachment_id = "console_retry_2",
     auto_activate = FALSE,
     allow_jgd = FALSE
   ))
-  expect_equal(state$reconnect$options$attachment_id, "console_retry_2")
-  expect_false(state$reconnect$options$auto_activate)
-  expect_false(state$reconnect$options$allow_jgd)
+  expect_equal(retry$options$attachment_id, "console_retry_2")
+  expect_false(retry$options$auto_activate)
+  expect_false(retry$options$allow_jgd)
   expect_false(tail(discovery_jgd_enabled, 1L))
 })
