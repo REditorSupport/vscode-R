@@ -24,6 +24,56 @@ suite('Help link hover', () => {
     });
     teardown(() => sandbox.restore());
 
+    test('webR project sources, session files and bound notebook inputs never request native help aliases', async () => {
+        const provider = new HelpLinkHoverProvider();
+        const source = await vscode.workspace.openTextDocument({
+            language: 'r',
+            content:
+                'm <- lm(mpg ~ ., data = mtcars)\nsummary(m)\npar(mfrow = c(2, 2), mar = c(3, 3, 2, 2))\nplot(m)',
+        });
+        const binding = sandbox.stub(session, 'boundSessionForDocument');
+        for (const scheme of [
+            'vscode-r-project',
+            'vscode-r-webr',
+            'vscode-interactive-input',
+            'vscode-notebook-cell',
+        ]) {
+            const uri = vscode.Uri.from({ scheme, path: '/analysis.R' });
+            if (scheme === 'vscode-interactive-input' || scheme === 'vscode-notebook-cell') {
+                binding.withArgs(uri).returns({ interactiveProvider: 'webr' } as session.Session);
+            }
+            const doc = Object.create(source, { uri: { value: uri } }) as vscode.TextDocument;
+            for (const [line, col] of [
+                [0, 6],
+                [1, 2],
+                [2, 1],
+                [3, 2],
+            ]) {
+                assert.strictEqual(
+                    await provider.provideHover(doc, new vscode.Position(line, col)),
+                    null,
+                );
+            }
+        }
+        sinon.assert.notCalled(aliases);
+        aliases.resolves([{ package: 'stats', name: 'lm', alias: 'lm' }]);
+        const nativeInput = vscode.Uri.from({
+            scheme: 'vscode-interactive-input',
+            path: '/native.R',
+        });
+        binding.withArgs(nativeInput).returns({ interactiveProvider: 'arf' } as session.Session);
+        const input = Object.create(source, { uri: { value: nativeInput } }) as vscode.TextDocument;
+        for (const doc of [source, input]) {
+            const hover = await provider.provideHover(doc, new vscode.Position(0, 6));
+            assert.ok(hover);
+            assert.match(
+                (hover.contents[0] as vscode.MarkdownString).value,
+                /stats::lm.*command:r\.helpPanel\.openForPath/,
+            );
+        }
+        assert.deepEqual(aliases.args, [['lm'], ['lm']]);
+    });
+
     test('punctuation does not look up the entire document as a help alias', async () => {
         const document = await vscode.workspace.openTextDocument({
             language: 'r',

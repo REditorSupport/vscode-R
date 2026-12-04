@@ -1,3 +1,5 @@
+import * as path from 'node:path';
+import { DesktopProjectStorage, ownProjectRuntime } from '../projectStorage';
 import { createWebRFileAccess, type WebRFileAccess } from '../../webr/filesystem';
 import { webcrypto } from 'node:crypto';
 import { DesktopWebRPackageStore } from '../webRPackageStore';
@@ -34,6 +36,10 @@ export class WebRBackend implements SessionBackend {
     private readonly packages: DesktopWebRPackageStore;
     private webRPackageRevision?: number;
     private packageWarning?: string;
+    private project?: DesktopProjectStorage;
+    private releaseProject?: () => Promise<void>;
+    private projectClosing?: Promise<void>;
+    private projectWarning?: string;
 
     constructor(
         private readonly settings: AgentSettings,
@@ -54,6 +60,28 @@ export class WebRBackend implements SessionBackend {
     }
 
     async start(): Promise<void> {
+        if (this.settings.projectBundle) {
+            const storage = new DesktopProjectStorage(
+                this.settings.projectBundle,
+                path.dirname(this.settings.directory),
+            );
+            this.releaseProject = await ownProjectRuntime(storage.bundle, (error) => {
+                this.releaseProject = undefined;
+                this.project = undefined;
+                this.emit({
+                    type: 'error',
+                    message: 'Lost the webR project writer lock: ' + String(error),
+                });
+                void this.stop();
+            }).catch((error) => {
+                throw new Error(
+                    'Cannot acquire the webR project session. Reconnect to its existing session on this host or retry after its agent exits. ' +
+                        String(error),
+                );
+            });
+            this.project = storage;
+            await storage.prepare(true);
+        }
         const { ChannelType, WebR } = await import('webr');
         const runtime = new WebR({
             baseUrl: this.baseUrl,
@@ -187,9 +215,14 @@ export class WebRBackend implements SessionBackend {
                         // The next editor request can see packages installed by this cell
                         // as soon as its finished event is visible, including after reconnect.
                         await this.publishPackages();
+                        const saved = await this.saveProject(submission.id);
                         this.current = undefined;
                         if (!this.stopped) {
-                            this.emit({ type: 'finished', executionId: submission.id, state });
+                            this.emit({
+                                type: 'finished',
+                                executionId: submission.id,
+                                state: state === 'success' && !saved ? 'error' : state,
+                            });
                             // File operations may now use the idle worker.
                             for (const params of this.openFiles.splice(0)) {
                                 this.emit({
@@ -241,17 +274,54 @@ export class WebRBackend implements SessionBackend {
         await this.console?.interrupt();
     }
 
+    private async saveProject(executionId?: string): Promise<boolean> {
+        const project = this.project;
+        if (!project) {
+            return true;
+        }
+        try {
+            await project.checkpoint();
+            this.projectWarning = undefined;
+            return true;
+        } catch (error) {
+            const reason = String(error);
+            const location = reason.includes(project.directory)
+                ? ''
+                : ' Working files: ' + project.directory;
+            const message = 'Could not save webR project. ' + reason + location;
+            if (executionId) {
+                this.emit({ type: 'stream', channel: 'stderr', text: message + '\n', executionId });
+            }
+            if (message !== this.projectWarning) {
+                this.projectWarning = message;
+                if (!executionId) {
+                    this.emit({ type: 'warning', message });
+                }
+                process.stderr.write(message + '\n');
+            }
+            return false;
+        }
+    }
+
     private exit(): void {
         if (!this.stopped) {
             this.stopped = true;
-            this.emit({ type: 'exit' });
+            if (this.releaseProject) {
+                const release = this.releaseProject;
+                this.projectClosing = this.saveProject().then(async () => {
+                    await release().catch((error) => process.stderr.write(String(error) + '\n'));
+                    this.emit({ type: 'exit' });
+                });
+            } else {
+                this.emit({ type: 'exit' });
+            }
         }
     }
 
     stop(): Promise<void> {
         this.console?.close();
         this.exit();
-        return Promise.resolve();
+        return this.projectClosing ?? Promise.resolve();
     }
 
     async dispose(): Promise<void> {

@@ -5,6 +5,8 @@ import { WebRConsole, type WebRConsoleEvent } from '../webr/console';
 import { WEBR_BASE_URL } from '../webr/runtime';
 import type { WebRPackageContext } from '../webr/packageContext';
 import { sessionDirectory } from './files';
+import type { BrowserProject } from './project';
+import { ProjectMirror, projectDirectory } from './projectMirror';
 import { createWebRFileAccess, type WebRFileAccess } from '../webr/filesystem';
 import { BrowserViewers } from './viewers';
 import { webRWidgetHtml } from '../webr/widgetHtml';
@@ -31,6 +33,7 @@ export class BrowserSession implements vscode.Disposable {
         console: WebRConsole;
         ready: Promise<void>;
         files: WebRFileAccess;
+        mirror?: ProjectMirror;
     };
     private current?: ActiveCell;
     private queue = Promise.resolve();
@@ -52,6 +55,7 @@ export class BrowserSession implements vscode.Disposable {
         private readonly stateChanged: () => void,
         private readonly filesChanged: () => void,
         private readonly openFile: (path: string, create: boolean) => Promise<void>,
+        private readonly project?: BrowserProject,
     ) {
         this.viewers = new BrowserViewers(extension, doc, (method, params) =>
             this.run(async () => {
@@ -142,14 +146,17 @@ export class BrowserSession implements vscode.Disposable {
                     this.stateChanged();
                 },
             );
+            const mirror = this.project ? new ProjectMirror(this.project) : undefined;
             const ready = session
                 .start()
                 .then(async () => {
-                    // The execution working directory is distinct from webR's retained
-                    // /home/web_user. Both live in this worker's virtual filesystem.
-                    await runtime.FS.mkdir(sessionDirectory);
+                    if (mirror) {
+                        await mirror.initialize(runtime);
+                    } else {
+                        await runtime.FS.mkdir(sessionDirectory);
+                    }
                     await runtime.evalRVoid('base::setwd(directory)', {
-                        env: { directory: sessionDirectory },
+                        env: { directory: mirror ? projectDirectory : sessionDirectory },
                     });
                 })
                 .catch((error: unknown) => {
@@ -161,7 +168,7 @@ export class BrowserSession implements vscode.Disposable {
                     throw error;
                 });
             const files = createWebRFileAccess(runtime, (operation) => this.run(operation));
-            this.worker = { runtime, console: session, ready, files };
+            this.worker = { runtime, console: session, ready, files, mirror };
             void ready.then(
                 () => this.stateChanged(),
                 () => this.stateChanged(),
@@ -170,10 +177,18 @@ export class BrowserSession implements vscode.Disposable {
         return this.worker;
     }
 
-    async files<T>(operation: (runtime: WebR) => Promise<T>): Promise<T> {
+    async files<T>(operation: (runtime: WebR) => Promise<T>, editing = false): Promise<T> {
         return this.run(async () => {
             const worker = this.getWorker();
             await worker.ready;
+            await worker.mirror?.prepare(worker.runtime);
+            if (editing) {
+                try {
+                    return await operation(worker.runtime);
+                } finally {
+                    await worker.mirror?.settle(worker.runtime);
+                }
+            }
             return operation(worker.runtime);
         });
     }
@@ -222,16 +237,24 @@ export class BrowserSession implements vscode.Disposable {
             if (this.closed) {
                 return;
             }
-            const outcome = await worker.console.execute(
-                cell.document.getText(),
-                this.lifetime.signal,
-            );
-            success = outcome === 'success';
+            await worker.mirror?.prepare(worker.runtime);
+            try {
+                const outcome = await worker.console.execute(
+                    cell.document.getText(),
+                    this.lifetime.signal,
+                );
+                success = outcome === 'success';
+            } finally {
+                if (!this.closed && !this.failed) {
+                    await worker.mirror?.settle(worker.runtime);
+                }
+            }
             await active.output.flush();
             if (active.outputError) {
                 throw active.outputError;
             }
         } catch (error) {
+            success = false;
             await active.output.flush();
             if (!this.closed) {
                 await execution.appendOutput(

@@ -1,9 +1,12 @@
+import { DesktopProjectStorage, withProjectLock } from './projectStorage';
+import { WEBR_PROJECT_SCHEME, webRProjectKey } from '../webr/projectWorkspace';
 import { DesktopWebRPackageSource } from './webRPackageStore';
 import { AgentWebRFileAccess } from './webRFiles';
 import { WEBR_FILE_SCHEME, sessionFileOwner, WebRSessionFiles } from '../webr/sessionFiles';
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
+import { homedir } from 'node:os';
 import { randomUUID } from 'crypto';
 import { AgentClient } from './client';
 import {
@@ -85,6 +88,12 @@ import { createListAdapter, isJdvOutput, listRequest, queryJdvTablePage } from '
 import type { TreeAdapter } from '../jdvAdapter';
 import { acquireInteractiveJdvAddress, disposeInteractiveJdvHostOnControlLoss } from './jdvAddress';
 
+/** Project archives can include .vscode/settings.json. Native executables and agent
+ * storage for their automatically started session come from the host's user settings. */
+function hostSetting(name: string, fallback: string): string {
+    return vscode.workspace.getConfiguration('r').inspect<string>(name)?.globalValue ?? fallback;
+}
+
 interface InteractiveView {
     client: AgentClient;
     target: session.Session;
@@ -148,7 +157,11 @@ export class InteractiveManager
     private output = vscode.window.createOutputChannel('R Interactive');
     private messages = vscode.notebooks.createRendererMessaging('r-interactive-renderer');
     private serializer = new InteractiveSerializer();
-    private root: string;
+    readonly root: string;
+    private readonly projects = new Map<
+        string,
+        { root: vscode.Uri; storage: DesktopProjectStorage }
+    >();
     private restoringConnections?: Promise<void>;
     private closed = false;
     private clientId: string;
@@ -190,7 +203,13 @@ export class InteractiveManager
             this.sessionFiles.waitForReconnect = (id, generation) =>
                 this.opening.get(`${id}:${generation}`) ?? this.restoringConnections;
         }
-        this.root = util.config().get<string>('interactive.storagePath') || defaultStorage();
+        const projectWorkspace = vscode.workspace.workspaceFolders?.some(
+            (folder) => folder.uri.scheme === WEBR_PROJECT_SCHEME,
+        );
+        const configuredStorage = projectWorkspace
+            ? hostSetting('interactive.storagePath', '')
+            : util.config().get<string>('interactive.storagePath');
+        this.root = configuredStorage || defaultStorage();
         this.clientId = randomUUID();
         // Native Interactive tabs restore their URI, but discard notebook metadata.
         // Keep that association outside the notebook, including while R is unreachable.
@@ -423,7 +442,9 @@ export class InteractiveManager
         this.disposables.push(
             vscode.workspace.onDidOpenTextDocument((document) => {
                 const owner = sessionFileOwner(document.uri);
-                const view = owner && this.views.get(`${owner.id}:${owner.generation}`);
+                const view = owner
+                    ? this.views.get(`${owner.id}:${owner.generation}`)
+                    : this.projectView(document.uri);
                 if (view && !view.disposed) {
                     session.bindSessionDocument(document.uri, view.target);
                 }
@@ -539,8 +560,10 @@ export class InteractiveManager
         setInteractiveExecutor(async (code, resource, source, offerTarget) => {
             const mode = util.config(resource).get<string>('interactive.executionTarget', 'auto');
             const sessionFile = resource?.scheme === WEBR_FILE_SCHEME;
+            const projectFile = resource?.scheme === WEBR_PROJECT_SCHEME;
             if (
                 !sessionFile &&
+                !projectFile &&
                 (mode === 'terminal' || (!this.routing && mode !== 'interactive' && !offerTarget))
             ) {
                 return false;
@@ -553,9 +576,11 @@ export class InteractiveManager
                             ? [...this.views.values()].find((item) => item.target === bound)
                             : this.active
                         : undefined;
-                if (sessionFile) {
+                if (sessionFile || projectFile) {
                     const owner = resource && sessionFileOwner(resource);
-                    view = owner ? this.views.get(`${owner.id}:${owner.generation}`) : undefined;
+                    view = owner
+                        ? this.views.get(`${owner.id}:${owner.generation}`)
+                        : resource && this.projectView(resource);
                     if (
                         !view ||
                         view.disposed ||
@@ -1257,45 +1282,100 @@ export class InteractiveManager
         return item;
     }
 
+    private projectView(uri: vscode.Uri): InteractiveView | undefined {
+        const project =
+            uri.scheme === WEBR_PROJECT_SCHEME && this.projects.get(webRProjectKey(uri));
+        return project
+            ? [...this.views.values()].find(
+                  (view) =>
+                      !view.disposed &&
+                      view.client.manifest.projectBundle === project.storage.bundle &&
+                      !['exited', 'stopping'].includes(view.client.manifest.status),
+              )
+            : undefined;
+    }
+
+    projectTerminalSession(root: vscode.Uri): { id: string; generation: string } | undefined {
+        const view = this.projectView(root);
+        if (view?.client.connected) {
+            const { id, generation } = view.client.manifest;
+            return { id, generation };
+        }
+    }
+
+    async openProject(storage: DesktopProjectStorage, root: vscode.Uri): Promise<void> {
+        this.projects.set(root.toString(), { root, storage });
+        await withProjectLock(storage.bundle, 'open', async () => {
+            this.refresh();
+            const [existing] = await runningSessions(
+                this.manifests.filter((m) => m.projectBundle === storage.bundle),
+            );
+            if (existing) {
+                await this.open(existing);
+            } else {
+                await this.create(undefined, root, storage);
+            }
+            const view = this.projectView(root);
+            if (!view) {
+                throw new Error('Could not connect to the webR project session.');
+            }
+            // A restored notebook can have been attached before the workspace provider was ready.
+            this.attachFiles(view);
+        });
+    }
+
     private async create(
         adoptable?: AdoptableArf,
         resource = vscode.window.activeTextEditor?.document.uri,
+        project?: DesktopProjectStorage,
     ): Promise<InteractiveView | undefined> {
         if (!vscode.workspace.isTrusted) {
             throw new Error('Trust this workspace before starting or controlling R');
         }
         const adopt = adoptable?.session;
         const folder = this.sessionFolder(resource);
-        const directory = adopt?.cwd ?? defaultSessionDirectory(folder?.fsPath);
-        const arfCommand = this.arfCommand(folder ?? resource);
+        if (!adopt && !project && folder?.scheme === WEBR_PROJECT_SCHEME) {
+            const owner = this.projects.get(webRProjectKey(folder));
+            if (!owner) {
+                throw new Error('The webR project is opening. Retry when it is ready.');
+            }
+            await this.openProject(owner.storage, owner.root);
+            return this.projectView(owner.root);
+        }
+        const directory =
+            adopt?.cwd ?? project?.directory ?? defaultSessionDirectory(folder?.fsPath);
+        const arfCommand = project ? '' : this.arfCommand(folder ?? resource);
         // An adopted session keeps the listing that found it, which finds the
         // session again if its IPC restarts at another socket path, even if
         // another folder has become active since.
         const listing = adoptable?.listing;
-        let arfPath = listing ? listing.command : resolveArfExecutable(arfCommand, directory);
+        let arfPath =
+            listing?.command ?? (project ? undefined : resolveArfExecutable(arfCommand, directory));
         const webR = {
             label: 'webR',
             detail: 'Experimental backend. Run R in WebAssembly using the project directory and a separate package library.',
             value: 'webr' as const,
         };
-        const provider = adopt
-            ? 'arf-existing'
-            : await vscode.window.showQuickPick<
-                  vscode.QuickPickItem & { value: 'arf' | 'webr' | 'configure' }
-              >(
-                  arfPath
-                      ? [{ label: 'arf', detail: arfPath, value: 'arf' as const }, webR]
-                      : [
-                            webR,
-                            {
-                                label: '$(gear) Configure arf…',
-                                description: 'Native R session',
-                                detail: `Install arf on this host and set its path. Checked: ${arfCommand}`,
-                                value: 'configure' as const,
-                            },
-                        ],
-                  { title: 'R Interactive session provider' },
-              );
+        const provider = project
+            ? 'webr'
+            : adopt
+              ? 'arf-existing'
+              : await vscode.window.showQuickPick<
+                    vscode.QuickPickItem & { value: 'arf' | 'webr' | 'configure' }
+                >(
+                    arfPath
+                        ? [{ label: 'arf', detail: arfPath, value: 'arf' as const }, webR]
+                        : [
+                              webR,
+                              {
+                                  label: '$(gear) Configure arf…',
+                                  description: 'Native R session',
+                                  detail: `Install arf on this host and set its path. Checked: ${arfCommand}`,
+                                  value: 'configure' as const,
+                              },
+                          ],
+                    { title: 'R Interactive session provider' },
+                );
         if (!provider) {
             return;
         }
@@ -1308,10 +1388,13 @@ export class InteractiveManager
         if (kind !== 'webr' && !rPath) {
             return;
         }
-        const label = await vscode.window.showInputBox({
-            title: 'Session name',
-            value: adopt ? `arf ${adopt.pid}` : path.basename(directory),
-        });
+        const label = project
+            ? path.basename(project.bundle, path.extname(project.bundle)).slice(0, 80) ||
+              'webR project'
+            : await vscode.window.showInputBox({
+                  title: 'Session name',
+                  value: adopt ? `arf ${adopt.pid}` : path.basename(directory),
+              });
         if (!label) {
             return;
         }
@@ -1321,9 +1404,11 @@ export class InteractiveManager
         ) {
             return;
         }
-        const supervision = util.config(resource).get<string>('interactive.supervision', 'auto');
-        prepareSupervisor(supervision, directory);
-        const node = await this.nodeRuntime(directory, resource);
+        const supervision = project
+            ? hostSetting('interactive.supervision', 'auto')
+            : util.config(resource).get<string>('interactive.supervision', 'auto');
+        prepareSupervisor(supervision, project ? homedir() : directory);
+        const node = await this.nodeRuntime(directory, resource, !!project);
         return vscode.window.withProgress(
             {
                 location: vscode.ProgressLocation.Notification,
@@ -1343,6 +1428,7 @@ export class InteractiveManager
                     label,
                     directory,
                     storage: path.join(this.root, identity.id),
+                    projectBundle: project?.bundle,
                     provider: kind,
                     ...(kind === 'webr'
                         ? { backend: { kind, options: {} } }
@@ -1437,7 +1523,14 @@ export class InteractiveManager
     private nodeRuntime(
         directory: string,
         resource = vscode.Uri.file(directory),
+        project = false,
     ): Promise<NodeRuntime> {
+        if (project) {
+            const command = hostSetting('interactive.nodePath', '')
+                .replaceAll('${userHome}', homedir())
+                .trim();
+            return prepareNodeRuntime(homedir(), resolveNodeRuntime(command, homedir()));
+        }
         const command = util.substituteVariables(
             util.config(resource).get<string>('interactive.nodePath', ''),
             resource,
@@ -1493,7 +1586,11 @@ export class InteractiveManager
         const terminals: AdoptableArf[] = [];
         // Where `arf ipc list` runs and the configured arf path is resolved.
         const folder = this.sessionFolder(resource);
-        const directory = defaultSessionDirectory(folder?.fsPath);
+        const directory = defaultSessionDirectory(
+            folder?.scheme === WEBR_PROJECT_SCHEME
+                ? this.projects.get(webRProjectKey(folder))?.storage.directory
+                : folder?.fsPath,
+        );
         const arfCommand = this.arfCommand(folder ?? resource);
         // The registry that this listing reads, recorded for an adopted session.
         const registry = registryEnvironmentOf(process.env);
@@ -1911,8 +2008,14 @@ export class InteractiveManager
         if (!this.sessionFiles || provider !== 'webr' || !capabilities.webRFiles) {
             return;
         }
-        let projectUri = vscode.Uri.file(directory);
+        const bundleRoot = [...this.projects.values()].find(
+            (project) => project.storage.bundle === view.client.manifest.projectBundle,
+        )?.root;
+        let projectUri = bundleRoot ?? vscode.Uri.file(directory);
         for (const folder of vscode.workspace.workspaceFolders ?? []) {
+            if (bundleRoot || folder.uri.scheme === WEBR_PROJECT_SCHEME) {
+                continue;
+            }
             const relative = path.relative(folder.uri.fsPath, directory);
             if (
                 relative !== '..' &&
@@ -1950,7 +2053,12 @@ export class InteractiveManager
         });
         for (const doc of vscode.workspace.textDocuments) {
             const owner = sessionFileOwner(doc.uri);
-            if (owner?.id === id && owner.generation === generation) {
+            if (
+                (owner?.id === id && owner.generation === generation) ||
+                (bundleRoot &&
+                    doc.uri.scheme === WEBR_PROJECT_SCHEME &&
+                    webRProjectKey(doc.uri) === bundleRoot.toString())
+            ) {
                 session.bindSessionDocument(doc.uri, view.target);
             }
         }
@@ -2123,7 +2231,9 @@ export class InteractiveManager
         const cells: vscode.NotebookCellData[] = [];
         for (const model of [...view.history, view.model]) {
             if (snapshot.manifest.provider === 'webr') {
-                cells.push(this.webRFileNotice(model.generation));
+                cells.push(
+                    this.webRFileNotice(model.generation, view.client.manifest.projectBundle),
+                );
             }
             for (const cell of model.cells.values()) {
                 if (!view.hidden.has(cell.record.id)) {
@@ -3536,10 +3646,12 @@ export class InteractiveManager
         }
     }
 
-    private webRFileNotice(generation: string): vscode.NotebookCellData {
+    private webRFileNotice(generation: string, bundle?: string): vscode.NotebookCellData {
         const cell = new vscode.NotebookCellData(
             vscode.NotebookCellKind.Markup,
-            '**webR files** · `/project` is the project directory on the R host. Files in `/home/web_user` and `/tmp` disappear when this session stops or restarts. Use **R: Open webR Session File…** to open a file in VS Code.',
+            bundle
+                ? '**webR project** · Explorer and R share `/project`. Editor saves and completed R cells update the .webrproj bundle. Files in `/home/web_user` and `/tmp` belong to this session.'
+                : '**webR files** · `/project` is the project directory on the R host. Files in `/home/web_user` and `/tmp` disappear when this session stops or restarts. Use **R: Open webR Session File…** to open a file in VS Code.',
             'markdown',
         );
         cell.metadata = persistentCellMetadata({ rWebRFileNotice: generation }, 'markdown');
@@ -3656,11 +3768,20 @@ export class InteractiveManager
             ) as AgentConfig;
             // Re-evaluate auto and honor repaired settings; the saved config records
             // the actual supervisor of the old process, not the current preference.
-            config.supervision = util
-                .config(vscode.Uri.file(config.directory))
-                .get<string>('interactive.supervision', 'auto');
-            prepareSupervisor(config.supervision, config.directory);
-            const node = await this.nodeRuntime(config.directory);
+            config.supervision = config.projectBundle
+                ? hostSetting('interactive.supervision', 'auto')
+                : util
+                      .config(vscode.Uri.file(config.directory))
+                      .get<string>('interactive.supervision', 'auto');
+            prepareSupervisor(
+                config.supervision,
+                config.projectBundle ? homedir() : config.directory,
+            );
+            const node = await this.nodeRuntime(
+                config.directory,
+                undefined,
+                !!config.projectBundle,
+            );
             const backend = backendDescriptor(config);
             if (
                 backend.kind === 'sess' &&
@@ -3798,7 +3919,7 @@ export class InteractiveManager
                 const notice = new vscode.WorkspaceEdit();
                 notice.set(view.notebook.uri, [
                     vscode.NotebookEdit.insertCells(view.notebook.cellCount, [
-                        this.webRFileNotice(manifest.generation),
+                        this.webRFileNotice(manifest.generation, manifest.projectBundle),
                     ]),
                 ]);
                 await vscode.workspace.applyEdit(notice);

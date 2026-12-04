@@ -44,16 +44,19 @@ export async function initializeHelp(
     // set context value to indicate that the help related tree-view should be shown
     void vscode.commands.executeCommand('setContext', 'r.helpViewer.show', true);
 
-    // get the "vanilla" R path from config
-    const rPath = await getRpath(false, undefined, false);
+    // A native child can only use a directory on its extension host. In a
+    // pure virtual workspace, leave its cwd unset just as in an empty window.
+    const folder = vscode.workspace.workspaceFolders?.find(
+        ({ uri }) =>
+            uri.scheme === 'file' ||
+            (uri.scheme === 'vscode-remote' &&
+                context.extensionUri.scheme === uri.scheme &&
+                uri.authority === context.extensionUri.authority),
+    );
+    const rPath = await getRpath(false, folder?.uri, false);
     if (!rPath) {
         return undefined;
     }
-
-    // get the current working directory from vscode
-    const cwd = vscode.workspace.workspaceFolders?.length
-        ? vscode.workspace.workspaceFolders[0].uri.fsPath
-        : undefined;
 
     // get the Memento for storing cached help files (or create a dummy for this session)
     const cacheConfig = config().get<'None' | 'Workspace' | 'Global'>('helpPanel.cacheIndexFiles');
@@ -72,7 +75,7 @@ export async function initializeHelp(
         indexTemplatePath: context.asAbsolutePath('./dist/webviews/help/00Index.ejs'),
         rdToHtmlScriptFile: context.asAbsolutePath('./R/help/rdToHtml.R'),
         rPath: rPath,
-        cwd: cwd,
+        cwd: folder?.uri.fsPath,
         persistentState: persistentState,
     };
 

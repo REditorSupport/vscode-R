@@ -8,6 +8,8 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { readSessionManifest } from '../../interactive/launcher';
+import { DesktopProjectStorage } from '../../interactive/projectStorage';
+import { encodeProject, decodeProject } from '../../webr/projectArchive';
 import { prepareNodeWebR } from '../../webr/nodeRuntime';
 import { AgentClient } from '../../interactive/client';
 import { AgentWebRFileAccess } from '../../interactive/webRFiles';
@@ -571,6 +573,77 @@ suite('R Interactive webR provider', function () {
             inspect('dataview_page', { view_id: table.fullViewId, startRow: 0, endRow: 1000000 }),
             /page|rows/i,
         );
+    });
+
+    test('commits project files written by a real webR agent after the editor disconnects', async () => {
+        const bundle = path.join(root, 'portable.webrproj');
+        await fs.promises.writeFile(
+            bundle,
+            await encodeProject(new Map([['value.R', Buffer.from('41L')]])),
+        );
+        const volume = await DesktopProjectStorage.forBundle(bundle, root);
+        await volume.prepare();
+        client.close();
+        manifest = await startAgent({
+            ...config,
+            id: randomUUID(),
+            generation: randomUUID(),
+            storage: path.join(root, 'project-session'),
+            directory: volume.directory,
+            projectBundle: volume.bundle,
+        });
+        assert.equal(manifest.projectBundle, volume.bundle);
+        await connect();
+        const id = await submit(
+            'writeLines("in progress","result.txt"); for(i in 1:500) { if(file.exists("continue")) break; Sys.sleep(0.025) }; stopifnot(file.exists("continue")); writeLines(as.character(source("value.R")$value + 1L), "result.txt")',
+        );
+        await wait(id, 'started');
+        client.close();
+        for (let i = 0; i < 200 && !fs.existsSync(path.join(volume.directory, 'result.txt')); i++) {
+            await delay(25);
+        }
+        assert.equal(
+            await fs.promises.readFile(path.join(volume.directory, 'result.txt'), 'utf8'),
+            'in progress\n',
+        );
+        await volume.prepare(); // Explorer attaches while the original editor is closed and the cell is busy.
+        await volume.edit(
+            () => fs.promises.writeFile(path.join(volume.directory, 'editor.txt'), 'saved'),
+            (next) => {
+                next.set('editor.txt', Buffer.from('saved'));
+            },
+        );
+        const midCell = await decodeProject(await fs.promises.readFile(bundle));
+        assert.ok(midCell.has('editor.txt'));
+        assert.ok(
+            !midCell.has('result.txt'),
+            'A partial cell must not reach the portable archive on an editor save.',
+        );
+        await fs.promises.writeFile(path.join(volume.directory, 'continue'), 'go');
+        let result = '';
+        for (let i = 0; i < 200 && result !== '42'; i++) {
+            const tree = await decodeProject(await fs.promises.readFile(bundle));
+            result = Buffer.from(tree.get('result.txt') ?? [])
+                .toString()
+                .trim();
+            if (result !== '42') {
+                await delay(30);
+            }
+        }
+        assert.equal(result, '42');
+        await connect();
+        await fs.promises.writeFile(
+            bundle,
+            await encodeProject(new Map([['outside', Buffer.from('keep')]])),
+        );
+        const conflict = await submit('writeLines("recover this", "result.txt")');
+        assert.equal((await wait(conflict, 'finished')).data.state, 'error');
+        assert.match(output(conflict), /Could not save webR project/);
+        assert.equal(
+            await fs.promises.readFile(path.join(volume.directory, 'result.txt'), 'utf8'),
+            'recover this\n',
+        );
+        assert.ok((await decodeProject(await fs.promises.readFile(bundle))).has('outside'));
     });
 
     test('mounts a project and retains R objects, files and PNG output across an editor reconnect', async () => {

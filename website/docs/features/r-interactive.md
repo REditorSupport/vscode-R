@@ -21,6 +21,10 @@ Choose **webR** to run R in WebAssembly with no native R or arf installation. Re
 
 You can run `file.edit("/tmp/notes.R")`, edit the file in VS Code, save it, and then run `source("/tmp/notes.R")` in the same session. Virtual R editors use the owning session for Run Selection and language features. A tab from an earlier generation cannot overwrite a file in its replacement. Reopen the current file to compare if R has changed it since your last read.
 
+Use **R: New webR Project…** to keep scripts, data and results together in one
+`.webrproj` file. Opening the file starts an Explorer workspace and a project
+Interactive session whose working directory is `/project`. [Portable webR projects](./webr.md#portable-webr-projects)
+
 
 Choose **arf** to use an installed R and its project libraries. On the R host, install:
 

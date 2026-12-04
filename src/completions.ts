@@ -8,6 +8,8 @@ import { globalRHelp } from './extension';
 import { config } from './util';
 import { getChunks } from './rmarkdown';
 import { CompletionItemKind } from 'vscode-languageclient';
+import { WEBR_FILE_SCHEME } from './webr/sessionFiles';
+import { WEBR_PROJECT_SCHEME } from './webr/projectWorkspace';
 
 // Get with names(roxygen2:::default_tags())
 const roxygenTagCompletionItems = [
@@ -227,6 +229,17 @@ export class HelpLinkHoverProvider implements vscode.HoverProvider {
         if (
             cancellation?.isCancellationRequested ||
             !config().get<boolean>('helpPanel.enableHoverLinks')
+        ) {
+            return null;
+        }
+        // The webR language worker supplies help from its own package library.
+        // Looking up a native Help-panel link here also starts a host R process.
+        const scheme = document.uri.scheme;
+        if (
+            scheme === WEBR_PROJECT_SCHEME ||
+            scheme === WEBR_FILE_SCHEME ||
+            ((scheme === 'vscode-interactive-input' || scheme === 'vscode-notebook-cell') &&
+                session.boundSessionForDocument(document.uri)?.interactiveProvider === 'webr')
         ) {
             return null;
         }
