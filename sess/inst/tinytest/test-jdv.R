@@ -12,6 +12,8 @@ local({
   ns <- asNamespace("sess")
   runtime <- sess:::.sess_env
   previous_con <- runtime$con
+  previous_attach_jdv <- runtime$attach_jdv
+  session_server <- NULL
   previous_plot_path <- runtime$latest_plot_path
   previous_interactive_connected <- runtime$interactive_connected
   original_request_client <- ns$request_client
@@ -19,12 +21,19 @@ local({
   host <- NULL
   on.exit(
     {
-      sess:::runtime_stop()
+      if (is.null(session_server)) {
+        sess:::runtime_stop()
+      } else {
+        sess:::.transport_disconnect(silent = TRUE)
+        close(session_server)
+        if (.Platform$OS.type != "windows") unlink(endpoint)
+      }
       jdv::jdv_disconnect()
       unlockBinding("request_client", ns)
       assign("request_client", original_request_client, envir = ns)
       lockBinding("request_client", ns)
       runtime$con <- previous_con
+      runtime$attach_jdv <- previous_attach_jdv
       runtime$latest_plot_path <- previous_plot_path
       runtime$interactive_connected <- previous_interactive_connected
       if (!is.null(host)) {
@@ -42,20 +51,12 @@ local({
   options(sess.dataviewer = NULL)
   sess:::runtime_start(use_rstudioapi = FALSE, plot_backend = "standard")
 
-  # VS Code answers `jdv/address` with the address of its per-session listener.
-  stub_address <- function(address) {
-    unlockBinding("request_client", ns)
-    assign(
-      "request_client",
-      function(action, args = list()) {
-        if (is.null(address)) stop("no jdv transport") else list(address = address)
-      },
-      envir = ns
-    )
-    lockBinding("request_client", ns)
+  set_address <- function(address) {
+    runtime$attach_jdv <- if (!is.null(address)) list(address = address)
   }
   read_messages <- function() {
-    messages <- strsplit(processx::conn_read_chars(pipe[[1L]]), "\n", fixed = TRUE)[[1L]]
+    peer <- if (is.null(session_server)) pipe[[1L]] else session_server
+    messages <- strsplit(processx::conn_read_chars(peer), "\n", fixed = TRUE)[[1L]]
     lapply(messages[nzchar(messages)], jsonlite::fromJSON, simplifyVector = FALSE)
   }
   used_sess_viewer <- function(messages = read_messages()) {
@@ -103,16 +104,16 @@ local({
 
   # The opt-out keeps the sess data viewer.
   options(sess.dataviewer = "sess")
-  stub_address("tcp://127.0.0.1:1")
+  set_address("tcp://127.0.0.1:1")
   expect_false(sess:::.jdv_connect())
   utils::View(sample)
   expect_true(used_sess_viewer())
   options(sess.dataviewer = NULL)
 
   # Without a transport, or with an unreachable one, View() falls back and leaves jdv alone.
-  stub_address(NULL)
+  set_address(NULL)
   expect_false(sess:::.jdv_connect())
-  stub_address("tcp://127.0.0.1:1")
+  set_address("tcp://127.0.0.1:1")
   expect_false(sess:::.jdv_connect())
   expect_identical(jdv::jdv_connection()$state, "disconnected")
   expect_null(runtime$jdv_address)
@@ -122,63 +123,12 @@ local({
   # An embedded session of another jdv user is never taken over.
   jdv::jdv_register(sample)
   expect_identical(jdv::jdv_connection()$state, "embedded")
-  stub_address("tcp://127.0.0.1:1")
+  set_address("tcp://127.0.0.1:1")
   expect_false(sess:::.jdv_connect())
   utils::View(sample)
   expect_true(used_sess_viewer())
   expect_identical(jdv::jdv_connection()$state, "embedded")
   jdv::jdv_disconnect()
-
-  # A View() reached while sess answers a socket request cannot wait for the
-  # `jdv/address` reply, which only the next poll would read. It falls back to
-  # the sess viewer instead of blocking R.
-  unlockBinding("request_client", ns)
-  assign("request_client", original_request_client, envir = ns)
-  lockBinding("request_client", ns)
-  # Open `sample` through a workspace_view socket request; return what sess sent.
-  view_from_workspace <- function() {
-    workspace_name <- basename(tempfile("jdv_workspace_"))
-    assign(workspace_name, sample, envir = .GlobalEnv)
-    # connect() sets the directory that request IDs are made in.
-    previous_tempdir <- runtime$tempdir
-    runtime$tempdir <- tempdir()
-    on.exit(
-      {
-        setTimeLimit(elapsed = Inf)
-        runtime$tempdir <- previous_tempdir
-        rm(list = workspace_name, envir = .GlobalEnv)
-      },
-      add = TRUE
-    )
-    setTimeLimit(elapsed = 10, transient = TRUE)
-    sess:::dispatch_message(as.character(jsonlite::toJSON(
-      list(
-        jsonrpc = "2.0",
-        id = "workspace-view",
-        method = "workspace_view",
-        params = list(name = workspace_name)
-      ),
-      auto_unbox = TRUE
-    )))
-    read_messages()
-  }
-  messages <- view_from_workspace()
-  reply <- Filter(function(message) identical(message$id, "workspace-view"), messages)
-  expect_identical(length(reply), 1L)
-  expect_true(isTRUE(reply[[1L]]$result))
-  # The time limit only keeps a regression from blocking the tests; its error
-  # would also end in the fallback, so the request itself must not be sent.
-  expect_false(any(vapply(
-    messages,
-    function(message) identical(message$method, "jdv/address"),
-    logical(1L)
-  )))
-  expect_true(any(vapply(
-    messages,
-    function(message) identical(message$method, "dataview"),
-    logical(1L)
-  )))
-  expect_identical(jdv::jdv_connection()$state, "disconnected")
 
   # A minimal viewer host: it records every line that jdv sends.
   received <- tempfile(fileext = ".jsonl")
@@ -214,7 +164,35 @@ local({
     exit_file("no free TCP port for the viewer host")
   }
   address <- sprintf("tcp://127.0.0.1:%d", port)
-  stub_address(address)
+  endpoint <- if (.Platform$OS.type == "windows") {
+    paste0("\\\\?\\pipe\\", basename(tempfile("sess-attach-")))
+  } else {
+    tempfile(fileext = ".sock")
+  }
+  session_server <- processx::conn_create_unix_socket(endpoint, encoding = "")
+  env <- new.env(parent = ns)
+  env$connect <- sess::connect
+  environment(env$connect) <- env
+  send <- function(message) {
+    bytes <- charToRaw(paste0(sess:::ipc_json(message), "\n"))
+    while (length(bytes)) {
+      bytes <- processx::conn_write(session_server, bytes)
+    }
+  }
+  env$.await_attach <- function(con, id) {
+    processx::poll(list(session_server), 1000L)
+    processx::conn_accept_unix_socket(session_server)
+    processx::poll(list(session_server), 1000L)
+    request <- read_messages()[[1L]]
+    expect_identical(request$id, id)
+    expect_identical(request$method, "attach")
+    send(list(jsonrpc = "2.0", id = id, result = list(jdv = list(address = address))))
+    sess:::.await_attach(con, id)
+  }
+  # Leave the pre-attach pipe under the fixture's ownership.
+  runtime$con <- NULL
+  expect_true(env$connect(endpoint, use_rstudioapi = FALSE, plot_backend = "standard"))
+  expect_identical(runtime$attach_jdv$address, address)
   host_messages <- function(n, timeout = 10) {
     deadline <- Sys.time() + timeout
     repeat {
@@ -248,9 +226,52 @@ local({
     expect_null(runtime$jdv_address)
   })
 
+  request_view <- function(method, params) {
+    id <- "view-request"
+    send(list(jsonrpc = "2.0", id = id, method = method, params = params))
+    deadline <- Sys.time() + 5
+    repeat {
+      later::run_now(0.05)
+      messages <- read_messages()
+      expect_false(any(vapply(
+        messages,
+        function(message) identical(message$method, "jdv/address"),
+        logical(1L)
+      )))
+      reply <- Filter(function(message) identical(message$id, id), messages)
+      if (length(reply) || Sys.time() >= deadline) {
+        break
+      }
+    }
+    expect_identical(length(reply), 1L)
+    expect_true(isTRUE(reply[[1L]]$result))
+    expect_false(used_sess_viewer(messages))
+  }
+  # The first workspace view uses the address from attach.
+  workspace_name <- basename(tempfile("jdv_workspace_"))
+  assign(workspace_name, sample, envir = .GlobalEnv)
+  on.exit(rm(list = workspace_name, envir = .GlobalEnv), add = TRUE)
+  expect_identical(jdv::jdv_connection()$state, "disconnected")
+  request_view("workspace_view", list(name = workspace_name))
+  host_messages(2L)
+  expect_identical(opens()[[1L]]$params$title, workspace_name)
+
+  # Navigating a legacy list to its table uses the same attach address.
+  options(sess.dataviewer = "sess")
+  legacy_list <- list(df = sample)
+  utils::View(legacy_list)
+  options(sess.dataviewer = NULL)
+  legacy_view <- Filter(function(message) identical(message$method, "dataview"), read_messages())
+  request_view(
+    "listview_navigate",
+    list(view_id = legacy_view[[1L]]$params$view_id, path = list(1L))
+  )
+  host_messages(3L)
+  expect_identical(opens()[[2L]]$params$kind, "grid")
+
   utils::View(sample)
   expect_false(used_sess_viewer())
-  messages <- host_messages(2L)
+  messages <- host_messages(4L)
   expect_identical(messages[[1L]]$method, "hello")
   expect_identical(messages[[1L]]$params$producer$name, "jdv")
   expect_identical(runtime$jdv_address, address)
@@ -291,7 +312,7 @@ local({
   lockBinding("notify_client", ns)
 
   # Data frames are paged and titled by their expression.
-  open <- opens()[[1L]]$params
+  open <- opens()[[3L]]$params
   expect_identical(open$kind, "grid")
   expect_identical(open$access, "random")
   expect_identical(open$encoding, "jdv-json")
@@ -301,16 +322,16 @@ local({
 
   # The same title replaces the view and increments its generation.
   utils::View(sample)
-  host_messages(3L)
-  reopened <- opens()[[2L]]$params
+  host_messages(5L)
+  reopened <- opens()[[4L]]$params
   expect_identical(reopened$view, open$view)
   expect_identical(reopened$generation, 2L)
 
   # Lists open as trees on the same connection.
   nested <- list(a = 1:3, df = sample)
   utils::View(nested)
-  host_messages(4L)
-  tree <- opens()[[3L]]$params
+  host_messages(6L)
+  tree <- opens()[[5L]]$params
   expect_identical(tree$kind, "tree")
   expect_identical(tree$title, "nested")
   expect_false(used_sess_viewer())
@@ -318,8 +339,8 @@ local({
   # Arrow data is a forward-only stream on the same connection.
   if (requireNamespace("nanoarrow", quietly = TRUE)) {
     utils::View(nanoarrow::as_nanoarrow_array_stream(sample), "stream")
-    host_messages(5L)
-    stream <- opens()[[4L]]$params
+    host_messages(7L)
+    stream <- opens()[[6L]]$params
     expect_identical(stream$access, "sequential")
     expect_identical(stream$title, "stream")
     stream_notifications <- read_messages()
@@ -414,24 +435,25 @@ local({
 
   # Explicit View() in Interactive opens the regular jdv panel before trying
   # the inline rich-output path used by ordinary cell results.
+  unlockBinding("request_client", ns)
+  assign(
+    "request_client",
+    function(action, args = list()) {
+      expect_identical(action, "jdv/address")
+      list(address = address)
+    },
+    envir = ns
+  )
+  lockBinding("request_client", ns)
   runtime$interactive_connected <- TRUE
   utils::View(sample, "interactive explicit")
   runtime$interactive_connected <- FALSE
   expect_identical(wait_generations("interactive explicit", 1L), 1L)
 
-  # While sess answers a socket request, a session that only this client
-  # controls keeps its connection. An Interactive session falls back to the sess
-  # viewer instead: another client may have taken control, and the reply that
-  # names its viewer host could not be read.
+  # An Interactive session answering a request cannot ask for its controller's address.
   unlockBinding("request_client", ns)
   assign("request_client", original_request_client, envir = ns)
   lockBinding("request_client", ns)
-  read_messages()
-  opened_before <- length(opens())
-  lines_before <- length(host_messages(0L))
-  expect_false(used_sess_viewer(view_from_workspace()))
-  host_messages(lines_before + 1L)
-  expect_identical(length(opens()), opened_before + 1L)
   local({
     # Interactive notifications do not use this pipe, so the decision is checked.
     on.exit({
@@ -443,10 +465,13 @@ local({
     expect_false(sess:::.jdv_connect())
   })
   expect_identical(jdv::jdv_connection()$address, address)
-  stub_address(address)
-
-  # Releasing the runtime closes the connection that sess opened.
-  sess:::.jdv_release()
+  configured <- runtime$attach_jdv
+  runtime$attach_jdv <- list(unavailable = list(code = "listener_failed", message = "No listener"))
+  expect_false(sess:::.jdv_connect())
+  runtime$attach_jdv <- configured
+  # Disconnecting clears the attach address and releases the owned jdv connection.
+  sess:::.transport_disconnect(silent = TRUE)
+  expect_null(runtime$attach_jdv)
   expect_identical(jdv::jdv_connection()$state, "disconnected")
   expect_null(runtime$jdv_address)
 })
