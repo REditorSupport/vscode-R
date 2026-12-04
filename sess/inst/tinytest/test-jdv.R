@@ -448,11 +448,7 @@ local({
   runtime$interactive_connected <- TRUE
   utils::View(sample, "interactive explicit")
   runtime$interactive_connected <- FALSE
-  host_messages(1L)
-  expect_identical(
-    tail(vapply(opens(), function(message) message$params$title, ""), 1L),
-    "interactive explicit"
-  )
+  expect_identical(wait_generations("interactive explicit", 1L), 1L)
 
   # An Interactive session answering a request cannot ask for its controller's address.
   unlockBinding("request_client", ns)

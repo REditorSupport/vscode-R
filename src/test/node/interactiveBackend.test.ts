@@ -1107,6 +1107,40 @@ suite('Interactive backend contract', function () {
         await client.request('interrupt');
         assert.strictEqual(backend.interrupts, 1);
     });
+    for (const lateChange of [false, true]) {
+        const name = lateChange
+            ? 'publishes capabilities learned after ready'
+            : 'keeps the published ready manifest';
+        test(name, async () => {
+            const startingConfig = fakeConfig(path.join(root, 'starting'));
+            const startingBackend = new FakeBackend();
+            const ready = startingBackend.start.bind(startingBackend);
+            startingBackend.start = async () => {
+                await ready();
+                if (lateChange) {
+                    startingBackend.capabilities.interrupt = false;
+                } else {
+                    // Make a second atomic write fail after the ready manifest is on disk.
+                    fs.mkdirSync(
+                        path.join(startingConfig.storage, `manifest.json.${process.pid}.tmp`),
+                    );
+                }
+            };
+            const startingAgent = new SessionAgent(startingConfig, () => startingBackend);
+            try {
+                const manifest = await startingAgent.start();
+                const saved = readSessionManifest(
+                    startingConfig.storage,
+                    manifest.id,
+                    manifest.generation,
+                );
+                assert.strictEqual(saved?.status, 'idle');
+                assert.strictEqual(saved.capabilities.interrupt, !lateChange);
+            } finally {
+                await startingAgent.close();
+            }
+        });
+    }
     test('startup failure disposes once, and late events cannot write a closed journal', async () => {
         const id = await submit();
         const stale = backend.listener!;
