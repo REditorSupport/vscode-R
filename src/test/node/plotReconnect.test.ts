@@ -1,3 +1,4 @@
+import { acknowledgeFixtureAttach } from '../common/sessAttachFixture';
 import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
@@ -110,11 +111,11 @@ suite('Live R plot reconnect', function () {
                         buffer += data.toString();
                         let index: number;
                         while ((index = buffer.indexOf('\n')) >= 0) {
-                            notifications.push(
-                                JSON.parse(
-                                    buffer.slice(0, index),
-                                ) as (typeof notifications)[number],
-                            );
+                            const message = JSON.parse(
+                                buffer.slice(0, index),
+                            ) as (typeof notifications)[number];
+                            acknowledgeFixtureAttach(socket, message);
+                            notifications.push(message);
                             buffer = buffer.slice(index + 1);
                         }
                     });

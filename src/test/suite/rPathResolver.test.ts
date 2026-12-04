@@ -406,6 +406,19 @@ suite('R executable resolver', () => {
         );
     });
 
+    test('substituted paths are inserted literally, including replacement-pattern characters', () => {
+        assert.strictEqual(
+            substitutePathVariables('${workspaceFolder}/R/bin/R', {
+                workspaceFolder: '/home/user/cost$$/proj',
+            }),
+            '/home/user/cost$$/proj/R/bin/R',
+        );
+        assert.strictEqual(
+            substitutePathVariables('${userHome}/R', { userHome: "/home/a$&b$'c$`d" }),
+            "/home/a$&b$'c$`d/R",
+        );
+    });
+
     test('workspace selection supports single-root, multi-root, no file, and no workspace', () => {
         const first = { name: 'first' };
         const second = { name: 'second' };

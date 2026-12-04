@@ -26,13 +26,32 @@ local({
   }
   opts <- list(use_rstudioapi = FALSE, plot_backend = "standard")
 
+  server <- NULL
+  # Drive the same-process peer before entering the blocking attach reader.
+  env$.await_attach <- function(con, id) {
+    processx::poll(list(server), 1000L)
+    processx::conn_accept_unix_socket(server)
+    processx::poll(list(server), 1000L)
+    request <- jsonlite::fromJSON(processx::conn_read_chars(server))
+    expect_identical(request$method, "attach")
+    expect_identical(request$id, id)
+    ack <- list(jsonrpc = "2.0", id = request$id, result = list(jdv = NULL))
+    bytes <- charToRaw(paste0(sess:::ipc_json(ack), "\n"))
+    while (length(bytes)) {
+      bytes <- processx::conn_write(server, bytes)
+    }
+    sess:::.await_attach(con, id)
+  }
+
   connect_once <- function(quiet) {
     path <- tempfile(fileext = ".sock")
-    server <- processx::conn_create_unix_socket(path, encoding = "")
+    previous <- server
+    server <<- processx::conn_create_unix_socket(path, encoding = "")
     on.exit(
       {
         sess:::.transport_disconnect(silent = TRUE)
         try(close(server), silent = TRUE)
+        server <<- previous
         unlink(path)
       },
       add = TRUE
@@ -71,7 +90,6 @@ local({
     jsonlite::toJSON(list(version = 1L, endpoint = replacement), auto_unbox = TRUE),
     discovery
   )
-  server <- NULL
   on.exit(
     {
       if (!is.null(server)) {
