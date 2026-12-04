@@ -92,19 +92,15 @@ documents, then edits a declaration and checks the new symbol.
 
 ### Releasing the webR language service
 
-The VSIX includes the R-universe `wasm32-unknown-emscripten` languageserver
-archive because R-universe removes older builds when it publishes a replacement.
-To update it, select the matching webR ABI from the upstream package's
-[`_binaries` metadata](https://reditorsupport.r-universe.dev/api/packages/languageserver),
-replace `src/webr/resources/languageserver.tgz` with that archive, and update
-its upstream URL and SHA-256 in `src/webr/packages.json`.
+The VSIX bundles `src/webr/resources/languageserver.tgz`, a complete R package
+for webR 0.6.1 / R 4.6.0. The package exports `languageserver::run_embedded()`
+and includes the matching compiled parser. Record the upstream Git commit in
+`sourceRevision` and the archive SHA-256 in `src/webr/packages.json`. Desktop
+and browser extension hosts verify the bundled bytes before starting the server.
 
-The pinned Wasm build of languageserver 0.3.22 predates the exported
-`run_embedded()` entry point. Development builds use checksummed upstream R
-modules with that binary. Before releasing this feature, pin a published Wasm
-package that exports the supported entry point from [languageserver #905](https://github.com/REditorSupport/languageserver/pull/905), remove the temporary source
-overlay, and repeat the desktop and browser open-document tests. The loader
-prefers the exported entry point whenever the selected binary provides it.
+The [rebuild instructions](scripts/webr-languageserver/README.md) cover the
+compiler, package assembly and verification. After updating the archive, run
+the open-document activation tests above.
 
 ## Testing R Interactive
 

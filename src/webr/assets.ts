@@ -1,9 +1,10 @@
-export interface WebRAsset {
+interface AssetIdentity {
     name: string;
-    url: string;
     sha256: string;
-    bundledPath?: string;
 }
+
+type RemoteAsset = AssetIdentity & { url: string };
+export type WebRAsset = RemoteAsset | (AssetIdentity & { bundledPath: string });
 
 export type LoadWebRAsset = (
     asset: WebRAsset,
@@ -18,7 +19,10 @@ export async function hasExpectedDigest(
     return Array.from(digest, (octet) => octet.toString(16).padStart(2, '0')).join('') === expected;
 }
 
-export const downloadWebRAsset: LoadWebRAsset = async (asset, signal) => {
+export async function downloadWebRAsset(
+    asset: RemoteAsset,
+    signal?: AbortSignal,
+): Promise<Uint8Array<ArrayBuffer>> {
     const response = await fetch(asset.url, { signal });
     if (!response.ok) {
         throw new Error(`Cannot download ${asset.name}: HTTP ${response.status} from ${asset.url}`);
@@ -28,4 +32,4 @@ export const downloadWebRAsset: LoadWebRAsset = async (asset, signal) => {
         throw new Error(`Invalid checksum for webR dependency ${asset.name}`);
     }
     return bytes;
-};
+}
