@@ -258,7 +258,7 @@ interactive_start <- function(config, managed = FALSE) {
     list(
       pid = Sys.getpid(),
       version = R.version.string,
-      rPath = file.path(R.home("bin"), "R"),
+      rPath = file.path(R.home("bin"), if (.Platform$OS.type == "windows") "R.exe" else "R"),
       libraryPaths = as.list(.libPaths()),
       sessionId = .session_id(),
       nativeConsole = FALSE

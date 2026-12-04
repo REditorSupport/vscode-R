@@ -296,6 +296,12 @@ suite('Interactive real R runtime', function () {
         }
     });
 
+    test('reports the executable of the running R installation in its ready metadata', () => {
+        const executable = client.manifest.rPath;
+        assert.ok(executable && path.isAbsolute(executable));
+        assert.ok(fs.statSync(executable).isFile(), executable);
+    });
+
     test('evaluates CRLF editor code while retaining its original text in history', async () => {
         const code = 'crlf_value <- 41\r\ncrlf_value + 1\r\n';
         const id = await submit(code);
