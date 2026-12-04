@@ -1316,6 +1316,12 @@ suite('Interactive backend contract', function () {
                 assert.strictEqual(opened.params.open_view, true, method);
                 assert.strictEqual(opened.current?.(), true, method);
             }
+            // Other viewer opens ignore the flag and still lapse with control.
+            await client.request('inspect', {
+                method: 'workspace_view',
+                params: { name: 'x', open_view: false },
+            });
+            assert.strictEqual(requests.pop()!.current?.(), true);
         } finally {
             observer.close();
         }
@@ -2232,6 +2238,21 @@ suite('Interactive backend contract', function () {
                 }),
                 'opened',
             );
+            // R ignores the flag elsewhere, so those still wait for the route.
+            requests.length = 0;
+            for (const method of ['workspace_view', 'jdv_open_viewer'] as const) {
+                const waiting = backend.inspect({
+                    method,
+                    params: { open_view: false },
+                    timeout: 1000,
+                });
+                await new Promise((resolve) => setTimeout(resolve, 50));
+                assert.strictEqual(requests.length, 0, method);
+                route!.resolve();
+                assert.strictEqual(await waiting, 'opened');
+                requests.pop();
+                pendingRoute();
+            }
             route!.resolve();
         } finally {
             await backend.dispose();
