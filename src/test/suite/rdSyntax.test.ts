@@ -1,0 +1,172 @@
+import * as assert from 'assert';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import * as vscode from 'vscode';
+
+interface SyntaxToken {
+    /** Token text. */
+    c: string;
+    /** Space-separated TextMate scopes. */
+    t: string;
+}
+
+/** Returns the scopes at the first occurrence of `text` in `line`. */
+type ScopesAt = (line: string, text: string) => string[];
+
+// Tokenize an Rd file with the grammars VS Code has loaded, as VS Code's own
+// colorizer tests do. This includes the R grammar from REditorSupport.r-syntax.
+// Each call also cycles through the built-in color themes, so each test makes one.
+async function tokenizeRd(lines: string[]): Promise<ScopesAt> {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vscode-r-rd-'));
+    const file = path.join(dir, 'example.Rd');
+    let tokens: SyntaxToken[];
+    try {
+        fs.writeFileSync(file, lines.join('\n'));
+        tokens = await vscode.commands.executeCommand<SyntaxToken[]>(
+            '_workbench.captureSyntaxTokens',
+            vscode.Uri.file(file),
+        );
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+
+    // Tokens never span lines and empty tokens are dropped, so map them back.
+    const lineTokens = lines.map(
+        () => [] as { column: number; length: number; scopes: string[] }[],
+    );
+    let row = 0;
+    let column = 0;
+    for (const token of tokens) {
+        while (row < lines.length && column === lines[row].length) {
+            row++;
+            column = 0;
+        }
+        assert.strictEqual(lines[row]?.substring(column, column + token.c.length), token.c);
+        lineTokens[row].push({ column, length: token.c.length, scopes: token.t.split(' ') });
+        column += token.c.length;
+    }
+
+    return (line, text) => {
+        const row = lines.indexOf(line);
+        assert.ok(row >= 0, `No line ${JSON.stringify(line)}`);
+        const index = line.indexOf(text);
+        assert.ok(index >= 0, `No ${JSON.stringify(text)} in ${JSON.stringify(line)}`);
+        const token = lineTokens[row].find((t) => t.column <= index && index < t.column + t.length);
+        assert.ok(token, `No token at ${JSON.stringify(text)} in ${JSON.stringify(line)}`);
+        return token.scopes;
+    };
+}
+
+function isRdComment(scopes: string[]): boolean {
+    return scopes.includes('comment.line.percentage.rd');
+}
+
+function assertComment(scopesAt: ScopesAt, line: string, text: string): void {
+    assert.ok(isRdComment(scopesAt(line, text)), `${JSON.stringify(text)} should be an Rd comment`);
+}
+
+function assertNotComment(scopesAt: ScopesAt, line: string, text: string): void {
+    assert.ok(
+        !isRdComment(scopesAt(line, text)),
+        `${JSON.stringify(text)} should not be an Rd comment`,
+    );
+}
+
+// The section after the R code must not be swallowed by an R string or call.
+function assertSection(scopesAt: ScopesAt, line: string, name: string): void {
+    const scopes = scopesAt(line, name);
+    assert.ok(scopes.includes('keyword.other.section.rd'), `\\${name} should be a section`);
+    assert.ok(!scopes.includes('source.r.embedded'), `\\${name} should not be inside R code`);
+}
+
+suite('Rd syntax highlighting', () => {
+    test('a comment in \\usage does not open an R string', async () => {
+        const comment = '% bad due to "opened quote';
+        const scopesAt = await tokenizeRd([
+            '\\usage{',
+            comment,
+            'foo(x)',
+            '}',
+            '\\value{Foo bar.}',
+            '',
+        ]);
+        assertComment(scopesAt, comment, 'opened quote');
+        assertSection(scopesAt, '\\value{Foo bar.}', 'value');
+    });
+
+    test('comments inside a call and \\dontrun in \\examples', async () => {
+        const inCall = "c(1, % caller's input";
+        const inDontrun = "% don't run this";
+        const scopesAt = await tokenizeRd([
+            '\\examples{',
+            inCall,
+            '  2)',
+            '\\dontrun{',
+            inDontrun,
+            'f()',
+            '}',
+            '}',
+            '\\seealso{Other examples}',
+            '',
+        ]);
+        assertComment(scopesAt, inCall, "caller's input");
+        assertComment(scopesAt, inDontrun, "don't");
+        assertSection(scopesAt, '\\seealso{Other examples}', 'seealso');
+    });
+
+    test('% after an even number of backslashes starts a comment', async () => {
+        const two = "inc <- \\\\% don't show this note";
+        const one = 'lhs \\%in\\% rhs';
+        const three = 'odd <- \\\\\\%% "three backslashes';
+        const four = 'even <- \\\\\\\\% "four backslashes';
+        const halfEscaped = 'half <- lhs \\%in% "escaped, then a comment';
+        const scopesAt = await tokenizeRd([
+            '\\examples{',
+            two,
+            '(x) x + 1L',
+            one,
+            three,
+            four,
+            halfEscaped,
+            '}',
+            '\\seealso{Other examples}',
+            '',
+        ]);
+        assertComment(scopesAt, two, "don't");
+        assertNotComment(scopesAt, one, 'in');
+        assertNotComment(scopesAt, one, 'rhs');
+        assertNotComment(scopesAt, three, '%'); // the escaped one
+        assertComment(scopesAt, three, 'three');
+        assertComment(scopesAt, four, 'four');
+        assertNotComment(scopesAt, halfEscaped, 'in');
+        assertComment(scopesAt, halfEscaped, 'escaped');
+        assertSection(scopesAt, '\\seealso{Other examples}', 'seealso');
+    });
+
+    test('% inside R comments, raw strings and strings', async () => {
+        const rComment = "x <- 1 # it's 50% done";
+        const rawString = 'y <- r"(50% done)"';
+        const singleRawString = "w <- R'-[50% done]-'";
+        // tools::parse_Rd() treats this % as a comment too, so the string ends
+        // only at the quote on the next line.
+        const string = 'z <- "50% done"';
+        const scopesAt = await tokenizeRd([
+            '\\examples{',
+            rComment,
+            rawString,
+            singleRawString,
+            string,
+            '"',
+            '}',
+            '\\seealso{Other examples}',
+            '',
+        ]);
+        assert.ok(scopesAt(rComment, '% done').includes('comment.line.number-sign.r'));
+        assertNotComment(scopesAt, rComment, '% done');
+        assertNotComment(scopesAt, rawString, '% done');
+        assertNotComment(scopesAt, singleRawString, '% done');
+        assertComment(scopesAt, string, '% done');
+        assertSection(scopesAt, '\\seealso{Other examples}', 'seealso');
+    });
+});

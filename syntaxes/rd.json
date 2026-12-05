@@ -56,9 +56,6 @@
             "name" : "meta.usage.rd",
             "patterns" : [
                 {
-                    "include" : "#comment"
-                },
-                {
                     "include" : "source.r"
                 }
             ]
@@ -85,9 +82,6 @@
             },
             "name" : "meta.examples.rd",
             "patterns" : [
-                {
-                    "include" : "#comment"
-                },
                 {
                     "include" : "source.r"
                 }
@@ -118,15 +112,36 @@
             "include" : "text.tex.latex"
         }
     ],
+    "injections" : {
+        "L:source.r.embedded - comment - string.quoted.double.raw - string.quoted.single.raw" : {
+            "patterns" : [
+                {
+                    "include" : "#comment"
+                },
+                {
+                    "include" : "#escape"
+                }
+            ]
+        }
+    },
     "repository" : {
         "comment" : {
-            "match" : "(?<!\\\\)(%).*$",
+            "match" : "(?<!\\\\)((?:\\\\\\\\)*)((%).*)$",
             "captures" : {
                 "1" : {
+                    "name" : "constant.character.escape.rd"
+                },
+                "2" : {
+                    "name" : "comment.line.percentage.rd"
+                },
+                "3" : {
                     "name" : "punctuation.definition.comment.rd"
                 }
-            },
-            "name" : "comment.line.percentage.rd"
+            }
+        },
+        "escape" : {
+            "match" : "(?<!\\\\)(?:\\\\\\\\)*\\\\%",
+            "name" : "constant.character.escape.rd"
         }
     },
     "scopeName" : "text.tex.latex.rd",
