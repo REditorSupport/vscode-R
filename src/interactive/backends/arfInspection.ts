@@ -332,6 +332,11 @@ export class InspectionCalls {
      * that may no longer run, such as a viewer open after control moved, fails.
      */
     private startLimits(job: Job): CallLimits {
+        // TODO: This is the last check before the request leaves the agent.
+        // A viewer open that then waits in R's queue still runs after another
+        // window takes control and R applies the new route, so it opens in
+        // that window. Carry the lease revision the request was accepted under
+        // to R, and have R open the viewer only while its route still matches.
         if (job.request.current && !job.request.current()) {
             throw new Error('Control of the session changed before the viewer could open');
         }

@@ -254,6 +254,11 @@ export class SessBackend implements SessionBackend {
                     `R inspection '${request.method}' waited for the jdv viewer route past its start deadline`,
                 );
             }
+            // TODO: This is the last check before the request leaves the agent.
+            // A viewer open that then waits in R's queue still runs after another
+            // window takes control and R applies the new route, so it opens in
+            // that window. Carry the lease revision the request was accepted under
+            // to R, and have R open the viewer only while its route still matches.
             if (request.current && !request.current()) {
                 throw new Error('Control of the session changed before the viewer could open');
             }
