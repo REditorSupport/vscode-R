@@ -1874,6 +1874,10 @@ export class InteractiveManager
                         this.context.globalState,
                         undefined,
                         true,
+                        // TODO: if the agent publishes a refusal but its reply is
+                        // lost, R keeps the refusal while Don't ask again is not
+                        // saved. A receipt the editor reconciles by request ID on
+                        // reconnect would let it save the preference.
                         (id, content, response) =>
                             client.request<ConsentResponse>('jdvConsentResponse', {
                                 id,
