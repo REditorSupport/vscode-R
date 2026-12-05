@@ -1603,17 +1603,22 @@ suite('Interactive VS Code integration', function () {
             await until(() => opening);
             const address = leaseAddress();
             assert.ok(address, 'The opening window claims control with its jdv listener');
-            await other.connect({ claim: false });
-            assert.strictEqual(await claimControl(other, { force: true }), true);
+            const pipePrefix = 'npipe:////./pipe/';
+            const socketPath = address.startsWith(pipePrefix)
+                ? `\\\\.\\pipe\\${address.slice(pipePrefix.length)}`
+                : address;
             const listening = () =>
                 new Promise<boolean>((resolve) => {
-                    const socket = net.createConnection(address);
+                    const socket = net.createConnection(socketPath);
                     socket.once('connect', () => {
                         socket.destroy();
                         resolve(true);
                     });
                     socket.once('error', () => resolve(false));
                 });
+            assert.strictEqual(await listening(), true, 'The jdv listener accepts connections');
+            await other.connect({ claim: false });
+            assert.strictEqual(await claimControl(other, { force: true }), true);
             const deadline = Date.now() + 5000;
             while ((await listening()) && Date.now() < deadline) {
                 await new Promise((resolve) => setTimeout(resolve, 50));
