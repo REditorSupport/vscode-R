@@ -112,6 +112,49 @@
             "include" : "text.tex.latex"
         }
     ],
+    "injections" : {
+        "L:source.r.embedded - comment - string" : {
+            "patterns" : [
+                {
+                    "include" : "#comment"
+                },
+                {
+                    "include" : "#escape"
+                }
+            ]
+        },
+        "L:source.r.embedded string.quoted - string.quoted.double.raw - string.quoted.single.raw" : {
+            "patterns" : [
+                {
+                    "include" : "#escaped-quote"
+                }
+            ]
+        }
+    },
+    "repository" : {
+        "comment" : {
+            "match" : "(?<!\\\\)((?:\\\\\\\\)*)((%).*)$",
+            "captures" : {
+                "1" : {
+                    "name" : "constant.character.escape.rd"
+                },
+                "2" : {
+                    "name" : "comment.line.percentage.rd"
+                },
+                "3" : {
+                    "name" : "punctuation.definition.comment.rd"
+                }
+            }
+        },
+        "escape" : {
+            "match" : "(?<!\\\\)(?:\\\\\\\\)*\\\\%",
+            "name" : "constant.character.escape.rd"
+        },
+        "escaped-quote" : {
+            "match" : "(?<!\\\\)(?:\\\\\\\\\\\\\\\\)*\\\\\\\\[\"']",
+            "name" : "constant.character.escape.rd"
+        }
+    },
     "scopeName" : "text.tex.latex.rd",
     "uuid" : "80A00288-FE7E-4E66-B5BF-4948A2828203"
 }
