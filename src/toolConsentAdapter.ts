@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import type { PublishConsentResponse } from './fileConsent';
 import {
     ToolConsentChoice,
     ToolConsentRequest,
@@ -15,6 +16,7 @@ function dismissedMinimumVersionKey(packageName: string): string {
 const hostSessionState: ToolConsentSessionState = { promptedPackages: new Set() };
 
 const OPTIONAL_NOTICES: Record<ToolPackageName, string> = {
+    jdv: 'Declining keeps the available data viewer fallback.',
     jgd: 'Automatic plot backend setup is optional; declining uses the available fallback.',
     rstudioapi: 'RStudio API emulation is optional; declining skips installing rstudioapi.',
 };
@@ -46,6 +48,8 @@ export function createToolConsentService(
     isEnabled: () => boolean,
     globalState: vscode.Memento,
     intervalMs?: number,
+    publishJdvAvailability = false,
+    publishResponse?: PublishConsentResponse,
 ): ToolConsentService {
     return new ToolConsentService({
         directory,
@@ -65,6 +69,8 @@ export function createToolConsentService(
             );
         },
         intervalMs,
+        publishJdvAvailability,
+        publishResponse,
         prompt: async (request): Promise<ToolConsentChoice> => {
             const install = 'Install package';
             const notNow = 'Not now';

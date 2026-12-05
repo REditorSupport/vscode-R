@@ -80,8 +80,9 @@ longer forces the standard viewer: if that was your 2.x configuration, set
   viewer. `0` disables pagination.
 - `r.session.viewers.trackVariables`: with [jdv](../features/interactive-viewers.md#jdv)
   and R >= 4.6, update the data viewer when the variable passed to `View()` is
-  reassigned. Applies to R terminals started or attached after the setting is
-  changed.
+  reassigned. If `View()` installs jdv, tracking is available starting with the
+  next `View()`. Applies to R terminals started or attached after the setting
+  is changed.
 
 ## R Markdown Settings
 

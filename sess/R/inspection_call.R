@@ -49,8 +49,13 @@ inspection_handlers <- function() {
     workspace = function(p) get_workspace_data(p$revision),
     workspace_children = function(p) get_workspace_children(p$name, p$path, p$start, p$view_id),
     workspace_view = function(p) handle_workspace_view(p$name, p$path),
-    listview_navigate = function(p) handle_listview_navigate(p$view_id, p$path),
-    listview_view = function(p) handle_listview_view(p$view_id, p$index, p$path),
+    # The sess socket passes parameters unvalidated; terminals send no open_view.
+    listview_navigate = function(p) {
+      handle_listview_navigate(p$view_id, p$path, p$open_view %||% TRUE)
+    },
+    listview_view = function(p) {
+      handle_listview_view(p$view_id, p$index, p$path, p$open_view %||% TRUE)
+    },
     dataview_init = function(p) handle_dataview_init(p),
     dataview_page = function(p) handle_dataview_page(p),
     dataview_dispose = function(p) handle_dataview_dispose(p)
@@ -221,12 +226,14 @@ inspection_validate <- function(method, params) {
     ),
     listview_navigate = fields(
       view_id = one("view_id", string, required = TRUE),
-      path = one("path", inspection_check_index_path, default = list())
+      path = one("path", inspection_check_index_path, default = list()),
+      open_view = one("open_view", inspection_check_flag, default = TRUE)
     ),
     listview_view = fields(
       view_id = one("view_id", string, required = TRUE),
       path = one("path", inspection_check_index_path, default = list()),
-      index = one("index", index, required = TRUE)
+      index = one("index", index, required = TRUE),
+      open_view = one("open_view", inspection_check_flag, default = TRUE)
     ),
     hover = fields(expr = one("expr", string, required = TRUE)),
     completion = fields(

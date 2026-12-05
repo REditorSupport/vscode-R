@@ -1051,6 +1051,81 @@ suite('Interactive backend contract', function () {
         }
     });
 
+    test('settles jdv consent once under the current lease', async () => {
+        const directory = path.join(config.storage, 'jdv-consent', config.generation);
+        fs.mkdirSync(directory, { recursive: true });
+        const request = (id: string) => {
+            const content = [
+                'vscode-r-package-consent-v1',
+                id,
+                'linux-x86_64|4.5',
+                'once',
+                '1',
+                'jdv',
+                '0.1.0',
+                '0.1.0',
+                'https://cloud.r-project.org',
+                'source',
+                'yes',
+                '',
+            ].join('\n');
+            fs.writeFileSync(path.join(directory, `${id}.request`), content);
+            return { id, content };
+        };
+        const refused = request('refused');
+        const pending = request('pending');
+        const returned = request('returned');
+        const expired = request('expired');
+        fs.unlinkSync(path.join(directory, 'expired.request'));
+        const other = new AgentClient(client.manifest);
+        const revision = async (owner: AgentClient) =>
+            (await owner.request<{ leaseRevision: number }>('heartbeat')).leaseRevision;
+        const decide = (
+            owner: AgentClient,
+            leaseRevision: number,
+            offer: ReturnType<typeof request>,
+            response: 'approve' | 'decline' | 'cancel',
+        ) => owner.request('jdvConsentResponse', { ...offer, leaseRevision, response });
+        try {
+            assert.strictEqual(await claimControl(client, { jdvAddress: '/current-jdv' }), true);
+            const oldLease = await revision(client);
+            assert.strictEqual(await decide(client, oldLease, refused, 'decline'), 'decline');
+            await other.connect({ claim: false });
+            assert.strictEqual(
+                await claimControl(other, { force: true, jdvAddress: '/other-jdv' }),
+                true,
+            );
+            const newLease = await revision(other);
+            assert.strictEqual(await decide(other, newLease, refused, 'approve'), 'cancel');
+            assert.strictEqual(await decide(client, oldLease, pending, 'cancel'), 'cancel');
+            assert.ok(!fs.existsSync(path.join(directory, 'pending.response')));
+            assert.strictEqual(await decide(other, newLease, pending, 'approve'), 'approve');
+            assert.strictEqual(await decide(client, oldLease, pending, 'cancel'), 'cancel');
+            assert.strictEqual(await decide(other, newLease, expired, 'decline'), 'cancel');
+            assert.ok(!fs.existsSync(path.join(directory, 'expired.response')));
+            assert.strictEqual(
+                await claimControl(client, { force: true, jdvAddress: '/current-jdv' }),
+                true,
+            );
+            assert.strictEqual(await decide(client, oldLease, returned, 'decline'), 'cancel');
+            assert.ok(!fs.existsSync(path.join(directory, 'returned.response')));
+            assert.strictEqual(
+                await decide(client, await revision(client), returned, 'decline'),
+                'decline',
+            );
+            assert.strictEqual(
+                fs.readFileSync(path.join(directory, 'refused.response'), 'utf8'),
+                'decline\n',
+            );
+            assert.strictEqual(
+                fs.readFileSync(path.join(directory, 'pending.response'), 'utf8'),
+                'approve\n',
+            );
+        } finally {
+            other.close();
+        }
+    });
+
     test('asks an editor without lease revisions to reload instead of taking control', async () => {
         const address = '/tmp/current-jdv.sock';
         assert.strictEqual(await claimControl(client, { jdvAddress: address }), true);
@@ -1292,6 +1367,36 @@ suite('Interactive backend contract', function () {
             assert.strictEqual(requests[0].current, undefined);
             await client.request('inspect', { method: 'workspace_view', params: { name: 'x' } });
             assert.strictEqual(requests[2].current?.(), true);
+
+            // An observer opens no Workspace item, with or without a path.
+            await assert.rejects(
+                observer.request('inspect', { method: 'workspace_view', params: { name: 'x' } }),
+                /observing/,
+            );
+            // It moves within a list view, but R is told not to open a viewer,
+            // whatever the window asked for, and the request never lapses.
+            for (const method of ['listview_view', 'listview_navigate']) {
+                await observer.request('inspect', {
+                    method,
+                    params: { view_id: 'v', index: 1, open_view: true },
+                });
+                const sent = requests.pop()!;
+                assert.strictEqual(sent.params.open_view, false, method);
+                assert.strictEqual(sent.current, undefined, method);
+                await client.request('inspect', {
+                    method,
+                    params: { view_id: 'v', index: 1, open_view: false },
+                });
+                const opened = requests.pop()!;
+                assert.strictEqual(opened.params.open_view, true, method);
+                assert.strictEqual(opened.current?.(), true, method);
+            }
+            // Other viewer opens ignore the flag and still lapse with control.
+            await client.request('inspect', {
+                method: 'workspace_view',
+                params: { name: 'x', open_view: false },
+            });
+            assert.strictEqual(requests.pop()!.current?.(), true);
         } finally {
             observer.close();
         }
@@ -2194,12 +2299,35 @@ suite('Interactive backend contract', function () {
             assert.strictEqual(requests.length, 0);
             routeAccepted = true;
 
-            // Other inspections do not wait for the route.
+            // Other inspections do not wait for the route, nor does a list
+            // view request that R must not answer with a viewer.
             pendingRoute();
             assert.strictEqual(
                 await backend.inspect({ method: 'workspace', params: {} }),
                 'opened',
             );
+            assert.strictEqual(
+                await backend.inspect({
+                    method: 'listview_navigate',
+                    params: { view_id: 'v', open_view: false },
+                }),
+                'opened',
+            );
+            // R ignores the flag elsewhere, so those still wait for the route.
+            requests.length = 0;
+            for (const method of ['workspace_view', 'jdv_open_viewer'] as const) {
+                const waiting = backend.inspect({
+                    method,
+                    params: { open_view: false },
+                    timeout: 1000,
+                });
+                await new Promise((resolve) => setTimeout(resolve, 50));
+                assert.strictEqual(requests.length, 0, method);
+                route!.resolve();
+                assert.strictEqual(await waiting, 'opened');
+                requests.pop();
+                pendingRoute();
+            }
             route!.resolve();
         } finally {
             await backend.dispose();

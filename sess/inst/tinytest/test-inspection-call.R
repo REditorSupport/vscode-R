@@ -155,6 +155,7 @@ local({
   expect_true(invalid("listview_view", json(view_id = "v", path = list(1L))))
   expect_true(invalid("listview_view", json(view_id = "v", index = 0L)))
   expect_true(invalid("listview_view", json(view_id = "v", index = "1")))
+  expect_true(invalid("listview_view", json(view_id = "v", index = 1L, open_view = "no")))
   expect_true(invalid("dataview_init", "{}"))
   expect_true(invalid("dataview_init", json(view_id = list("a"))))
   expect_true(invalid("dataview_page", json(view_id = "v", startRow = "0")))
@@ -181,8 +182,9 @@ local({
   expect_identical(names(validate("completion", decode('{"expr":"x"}'))), "expr")
   expect_identical(
     validate("listview_view", decode('{"view_id":"v","index":2,"unused":1}')),
-    list(view_id = "v", path = list(), index = 2L)
+    list(view_id = "v", path = list(), index = 2L, open_view = TRUE)
   )
+  expect_false(validate("listview_navigate", decode('{"view_id":"v","open_view":false}'))$open_view)
   expect_identical(
     sort(names(validate(
       "dataview_page",

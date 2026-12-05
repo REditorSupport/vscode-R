@@ -133,6 +133,10 @@ suite('Managed package consent persistence', () => {
                 await new Promise((resolve) => setTimeout(resolve, 10));
             }
             assert.strictEqual(await fs.readFile(response, 'utf8'), 'decline\n');
+            // Don't ask again is stored after the refusal is published.
+            while (update.callCount === 0 && Date.now() < deadline) {
+                await new Promise((resolve) => setTimeout(resolve, 10));
+            }
             assert.deepStrictEqual(update.args, [
                 [
                     'rstudioapiInstallPromptDismissedMinimumVersion',

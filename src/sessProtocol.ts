@@ -9,8 +9,21 @@ export type SessAttachJdv =
     | { unavailable: { code: 'listener_failed'; message: string } }
     | null;
 
-export function acknowledgeSessAttach(id: string | number, jdv: SessAttachJdv = null): string {
-    return JSON.stringify({ jsonrpc: '2.0', id, result: { jdv } }) + '\n';
+/**
+ * Managed tool settings of the host that accepted the attachment. A terminal
+ * that reconnects after a window reload uses them instead of those it started
+ * with, whose consent service may be gone.
+ */
+export interface SessAttachTools {
+    consent_directory: string | null;
+}
+
+export function acknowledgeSessAttach(
+    id: string | number,
+    jdv: SessAttachJdv = null,
+    tools?: SessAttachTools,
+): string {
+    return JSON.stringify({ jsonrpc: '2.0', id, result: { jdv, ...(tools && { tools }) } }) + '\n';
 }
 
 export function rejectSessAttach(id: unknown, message: string): string {

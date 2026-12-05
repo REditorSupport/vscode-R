@@ -37,6 +37,17 @@ export const VIEWER_OPENING_METHODS: ReadonlySet<InspectionMethod> = new Set([
     'listview_navigate',
     'jdv_open_viewer',
 ]);
+/**
+ * Whether this inspection can open a viewer. A list view request from a window
+ * without control carries `open_view: false`, and R refuses to open one then.
+ */
+export function opensViewer(method: InspectionMethod, params: Record<string, unknown>): boolean {
+    if (method === 'listview_view' || method === 'listview_navigate') {
+        // Only these carry open_view, and R honors it only for them.
+        return params.open_view !== false;
+    }
+    return VIEWER_OPENING_METHODS.has(method);
+}
 export interface InspectionRequest {
     method: InspectionMethod;
     params: Record<string, unknown>;

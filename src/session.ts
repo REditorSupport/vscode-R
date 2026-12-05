@@ -3,6 +3,7 @@
 import {
     SESS_PROTOCOL_VERSION,
     type SessAttachJdv,
+    type SessAttachTools,
     acknowledgeSessAttach,
     isSessRequestId,
     rejectSessAttach,
@@ -267,6 +268,7 @@ interface PendingSessionAttachment {
     settled?: boolean;
 }
 const nativeJdvAttachments = new WeakMap<IpcSocket, SessAttachJdv>();
+const nativeToolAttachments = new WeakMap<IpcSocket, SessAttachTools>();
 const pendingSessionAttachments = new Map<string, PendingSessionAttachment>();
 function nativeJdvHostKey(connectionId: string): string {
     return `native:${connectionId}`;
@@ -2743,20 +2745,29 @@ export async function showDataView(
                         message.message === 'listview/navigate' ||
                         (message.message === 'listview/view' && Number.isSafeInteger(message.index))
                     ) {
-                        const result = (await sessionRequest(
-                            {
-                                method:
-                                    message.message === 'listview/navigate'
-                                        ? 'listview_navigate'
-                                        : 'listview_view',
-                                params: {
-                                    view_id: viewId,
-                                    index: message.index,
-                                    path: message.path,
+                        let result: ListViewNavigation | boolean | undefined;
+                        let failure: string | undefined;
+                        try {
+                            // The reason, such as an observer's need to take
+                            // control, tells the user what to do next.
+                            result = (await sessionRequest(
+                                {
+                                    method:
+                                        message.message === 'listview/navigate'
+                                            ? 'listview_navigate'
+                                            : 'listview_view',
+                                    params: {
+                                        view_id: viewId,
+                                        index: message.index,
+                                        path: message.path,
+                                    },
                                 },
-                            },
-                            sessionId,
-                        )) as ListViewNavigation | boolean | undefined;
+                                sessionId,
+                                { throwOnError: true },
+                            )) as ListViewNavigation | boolean | undefined;
+                        } catch (error) {
+                            failure = error instanceof Error ? error.message : String(error);
+                        }
                         if (message.documentGeneration !== documentGenerations.get(webview)) {
                             return;
                         }
@@ -2776,7 +2787,9 @@ export async function showDataView(
                             navigation,
                             error: result
                                 ? undefined
-                                : 'Unable to open this item. Check the R session and try again.',
+                                : failure
+                                  ? `Unable to open this item: ${failure}`
+                                  : 'Unable to open this item. Check the R session and try again.',
                         });
                     } else if (
                         message.message === 'listview/page' &&
@@ -4145,7 +4158,13 @@ async function handleAttach(message: Record<string, unknown>, socket: IpcSocket)
                 `Cannot attach R session ${sessionId}: this IPC connection is already bound to session ${boundSessionId}. Reconnect using a new IPC connection.`,
             );
         } else {
-            socket.write(acknowledgeSessAttach(id, nativeJdvAttachments.get(socket)));
+            socket.write(
+                acknowledgeSessAttach(
+                    id,
+                    nativeJdvAttachments.get(socket),
+                    nativeToolAttachments.get(socket),
+                ),
+            );
         }
         return;
     }
@@ -4178,6 +4197,9 @@ async function handleAttach(message: Record<string, unknown>, socket: IpcSocket)
     const selectedTerminal = window.activeTerminal;
 
     const jdv = await prepareNativeJdv(sessionId, hostKey, pendingAttachment);
+    const tools: SessAttachTools = {
+        consent_directory: (await ensureAttachToolConsentService()) || null,
+    };
     if (
         pendingSessionAttachments.get(sessionId) !== pendingAttachment ||
         !isLiveSessionSocket(socket) ||
@@ -4229,8 +4251,9 @@ async function handleAttach(message: Record<string, unknown>, socket: IpcSocket)
     socket._terminalLookup = new Promise<void>((resolve) => {
         lookupDone = resolve;
     });
-    socket.write(acknowledgeSessAttach(id, jdv));
+    socket.write(acknowledgeSessAttach(id, jdv, tools));
     nativeJdvAttachments.set(socket, jdv);
+    nativeToolAttachments.set(socket, tools);
     pendingAttachment.releaseHost = undefined;
     if (pendingAttachment.supersedes) {
         cancelSessionAttachment(pendingAttachment.supersedes);
@@ -4671,7 +4694,7 @@ export async function cleanupSession(sessionId: string, closingSocket?: IpcSocke
 export async function sessionRequest(
     data: Record<string, unknown>,
     target: Session | string | null | undefined = activeSession,
-    options: RpcRequestOptions = {},
+    options: RpcRequestOptions & { throwOnError?: boolean } = {},
 ): Promise<unknown> {
     try {
         const owner = typeof target === 'string' ? sessions.get(target) : target;
@@ -4687,6 +4710,9 @@ export async function sessionRequest(
         }
         return await rpc.request(data, options);
     } catch (error) {
+        if (options.throwOnError) {
+            throw error;
+        }
         if (error instanceof Error && error.name === 'AbortError') {
             return undefined;
         }

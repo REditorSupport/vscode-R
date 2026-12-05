@@ -27,6 +27,15 @@ vscode_r_connect_with_jgd <- function(
   connect(allow_jgd = ready)
 }
 
+# Source the tool helpers once, so a caller can reuse them across preparations.
+vscode_r_load_tool_helpers <- function(helpers) {
+  tools <- new.env(parent = environment(vscode_r_load_tool_helpers))
+  for (helper in helpers) {
+    sys.source(helper, envir = tools)
+  }
+  tools
+}
+
 # Select, install if approved, and eagerly load one tool package. Returns TRUE
 # when a compatible copy is loaded, otherwise prints a short message and
 # returns FALSE so the caller can continue with its fallback. `policy` is the
@@ -43,7 +52,10 @@ vscode_r_prepare_tool_package <- function(
   minimum_version,
   support,
   fallback,
-  report_load_failure = TRUE
+  report_load_failure = TRUE,
+  tool_environment = vscode_r_load_tool_helpers(helpers),
+  consent_available = function() TRUE,
+  on_decline = function() NULL
 ) {
   if (!(is.logical(can_prompt) && length(can_prompt) == 1L && !is.na(can_prompt))) {
     stop("can_prompt must be a single non-NA logical value.", call. = FALSE)
@@ -56,10 +68,6 @@ vscode_r_prepare_tool_package <- function(
 
   tryCatch(
     {
-      tool_environment <- new.env(parent = environment(vscode_r_prepare_tool_package))
-      for (helper in helpers) {
-        sys.source(helper, envir = tool_environment)
-      }
       if (!can_prompt) {
         # A compatible ordinary or managed copy remains usable without resolving a new plan.
         return(!is.null(tool_environment$tool_library_load(package, minimum_version, tool_root)))
@@ -72,7 +80,9 @@ vscode_r_prepare_tool_package <- function(
         policy,
         consent_timeout_seconds = 180,
         install_timeout_seconds = 300,
-        resolution_timeout_seconds = 30
+        resolution_timeout_seconds = 30,
+        consent_available = consent_available,
+        on_decline = on_decline
       )
       if (is.null(prepared)) {
         message("vscode-R optional ", package, " installation was not approved; ", fallback, ".")
@@ -162,5 +172,34 @@ vscode_r_prepare_rstudioapi <- function(
     fallback = "continuing without it",
     # An incompatible loaded namespace is already reported by the loader.
     report_load_failure = FALSE
+  )
+}
+
+# Select an available jdv before permitting an explicit View() to ask for installation.
+vscode_r_prepare_jdv <- function(
+  tool_root,
+  consent_directory,
+  library_helper,
+  consent_helper,
+  minimum_version,
+  can_prompt,
+  tool_environment,
+  consent_available,
+  on_decline
+) {
+  vscode_r_prepare_tool_package(
+    "jdv",
+    "once",
+    tool_root,
+    consent_directory,
+    library_helper,
+    consent_helper,
+    can_prompt,
+    minimum_version,
+    support = "jdv data viewer",
+    fallback = "using the available data viewer fallback; install a compatible jdv in your R library",
+    tool_environment = tool_environment,
+    consent_available = consent_available,
+    on_decline = on_decline
   )
 }

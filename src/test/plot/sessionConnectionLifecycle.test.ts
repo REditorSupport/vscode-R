@@ -331,10 +331,12 @@ suite('Session Connection Lifecycle API', () => {
             const request = await waitForValue(() =>
                 frames.find((frame) => frame.method === 'plot_latest'),
             );
+            // waitForAttach() has checked the tool settings the acknowledgement carries.
+            const { tools } = frames[0].result as { tools?: unknown };
             assert.deepStrictEqual(frames[0], {
                 jsonrpc: '2.0',
                 id: 'attach-test',
-                result: { jdv },
+                result: { jdv, tools },
             });
             socket.emit(
                 'data',

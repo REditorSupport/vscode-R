@@ -96,6 +96,7 @@ export interface AgentSettings extends SessionIdentity {
     maxOutputBytes: number;
     maxJournalBytes: number;
     maxAssetBytes?: number;
+    toolRoot?: string;
 }
 
 /** Persisted backend descriptor. Its definition validates and owns its options. */

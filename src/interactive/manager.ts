@@ -1,3 +1,6 @@
+import { createToolConsentService } from '../toolConsentAdapter';
+import type { ConsentResponse } from '../fileConsent';
+import { jdvConsentDirectory } from './jdvConsent';
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -124,6 +127,7 @@ function interactiveJdvHostKey(id: string, generation: string): string {
 export class InteractiveManager
     implements vscode.Disposable, vscode.TreeDataProvider<SessionManifest>
 {
+    private readonly stopToolConsent = new WeakMap<AgentClient, () => void>();
     private views = new Map<string, InteractiveView>();
     private opening = new Map<string, Promise<void>>();
     private presentationRefresh = new Set<InteractiveView>();
@@ -1225,6 +1229,7 @@ export class InteractiveManager
                     label,
                     directory,
                     storage: path.join(this.root, identity.id),
+                    toolRoot: this.context.globalStorageUri.fsPath,
                     rPath,
                     provider: kind,
                     arfPath,
@@ -1834,6 +1839,60 @@ export class InteractiveManager
     }
 
     private listen(view: InteractiveView, client: AgentClient): void {
+        // The agent alone writes responses. TODO: An acknowledgement from R
+        // would distinguish publication from R timing out just before reading it.
+        let watching: { revision: number } | undefined;
+        let stopConsent: (() => Promise<void>) | undefined;
+        let consentTransition = Promise.resolve();
+        const watchConsent = (enabled: boolean) => {
+            const revision = client.controlRevision;
+            const shouldWatch = enabled && revision >= 0;
+            if (shouldWatch ? watching?.revision === revision : !watching) {
+                return;
+            }
+            const watch = shouldWatch ? { revision } : undefined;
+            watching = watch;
+            consentTransition = consentTransition
+                .then(async () => {
+                    await stopConsent?.();
+                    stopConsent = undefined;
+                    if (!watch || watching !== watch) {
+                        return;
+                    }
+                    const consent = createToolConsentService(
+                        jdvConsentDirectory(
+                            path.join(this.root, client.manifest.id),
+                            client.manifest.generation,
+                        ),
+                        () =>
+                            watching === watch &&
+                            !view.disposed &&
+                            view.client === client &&
+                            client.connected &&
+                            client.control &&
+                            client.controlRevision === watch.revision,
+                        this.context.globalState,
+                        undefined,
+                        true,
+                        // TODO: if the agent publishes a refusal but its reply is
+                        // lost, R keeps the refusal while Don't ask again is not
+                        // saved. A receipt the editor reconciles by request ID on
+                        // reconnect would let it save the preference.
+                        (id, content, response) =>
+                            client.request<ConsentResponse>('jdvConsentResponse', {
+                                id,
+                                content,
+                                response,
+                                leaseRevision: watch.revision,
+                            }),
+                    );
+                    stopConsent = () => consent.stop();
+                    await consent.start();
+                })
+                .catch((error: unknown) => this.report(error));
+        };
+        this.stopToolConsent.set(client, () => watchConsent(false));
+        watchConsent(client.connected && client.control);
         client.on('event', (event: SessionEvent) => {
             if (view.client !== client) {
                 return;
@@ -1846,10 +1905,12 @@ export class InteractiveManager
             if (view.client !== client) {
                 return;
             }
+            watchConsent(client.connected && client.control);
             this.updateStatus();
             this.changes.fire(undefined);
         });
         client.on('disconnect', () => {
+            watchConsent(false);
             if (view.client !== client || view.restarting) {
                 return;
             }
@@ -3445,6 +3506,7 @@ export class InteractiveManager
             ) as AgentConfig;
             // Re-evaluate auto and honor repaired settings; the saved config records
             // the actual supervisor of the old process, not the current preference.
+            config.toolRoot = this.context.globalStorageUri.fsPath;
             config.supervision = util
                 .config(vscode.Uri.file(config.directory))
                 .get<string>('interactive.supervision', 'auto');
@@ -3531,6 +3593,7 @@ export class InteractiveManager
                 task.end(undefined);
             }
             view.executions.clear();
+            this.stopToolConsent.get(view.client)?.();
             view.client.close();
             const manifest = await launchAgent(config, runtime.agent, node, (text) =>
                 this.output.appendLine(text),
@@ -3795,6 +3858,7 @@ export class InteractiveManager
         disposeJdvHost(
             interactiveJdvHostKey(view.client.manifest.id, view.client.manifest.generation),
         );
+        this.stopToolConsent.get(view.client)?.();
         view.client.close();
         for (const { task } of view.executions.values()) {
             task.end(undefined);

@@ -198,6 +198,10 @@ connect <- function(
     }
 
     .set_jdv_route(acknowledgement$jdv)
+    if (!is.null(acknowledgement$tools)) {
+      # A terminal that reconnects after a window reload asks the new host.
+      .set_jdv_consent_directory(acknowledgement$tools$consent_directory)
+    }
     if (is.na(use_rstudioapi)) {
       use_rstudioapi <- TRUE
     }
@@ -585,6 +589,16 @@ connect <- function(
   if (!.ipc_json_object(result) || !"jdv" %in% names(result)) {
     return(FALSE)
   }
+  if ("tools" %in% names(result)) {
+    tools <- result[["tools"]]
+    if (!.ipc_json_object(tools) || !"consent_directory" %in% names(tools)) {
+      return(FALSE)
+    }
+    directory <- tools[["consent_directory"]]
+    if (!(is.null(directory) || .ipc_json_string(directory))) {
+      return(FALSE)
+    }
+  }
   jdv <- result[["jdv"]]
   if (is.null(jdv)) {
     return(TRUE)
@@ -647,6 +661,7 @@ connect <- function(
           return(list(
             status = "accepted",
             jdv = reply[["result"]][["jdv"]],
+            tools = reply[["result"]][["tools"]],
             lines = c(lines, frames$lines[-seq_len(i)]),
             tail = tail
           ))

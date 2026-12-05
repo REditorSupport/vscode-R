@@ -91,6 +91,25 @@ vscode_r_with_rstudioapi <- function(
   invisible(FALSE)
 }
 
+vscode_r_configure_jdv <- function(
+  ns,
+  tool_root = Sys.getenv("VSCODE_R_TOOL_ROOT", unset = ""),
+  consent_directory = Sys.getenv("VSCODE_R_TOOL_CONSENT_DIRECTORY", unset = ""),
+  library_helper = Sys.getenv("VSCODE_R_TOOL_LIBRARY_HELPER", unset = ""),
+  consent_helper = Sys.getenv("VSCODE_R_TOOL_CONSENT_HELPER", unset = ""),
+  prepare_helper = Sys.getenv("VSCODE_R_TOOL_PREPARE_HELPER", unset = "")
+) {
+  if (exists(".configure_jdv_tools", envir = ns, inherits = FALSE)) {
+    get(".configure_jdv_tools", envir = ns)(list(
+      tool_root = tool_root,
+      consent_directory = consent_directory,
+      library_helper = library_helper,
+      consent_helper = consent_helper,
+      prepare_helper = prepare_helper
+    ))
+  }
+}
+
 vscode_r_prepare_sess <- function(
   pkg_path,
   managed_root,
@@ -384,6 +403,14 @@ vscode_r_attach_sess <- function(
       args$attachment_id <- attachment_id
       args$auto_activate <- auto_activate
     }
+    vscode_r_configure_jdv(
+      ns,
+      tool_root,
+      tool_consent_directory,
+      tool_library_helper,
+      tool_consent_helper,
+      tool_prepare_helper
+    )
     vscode_r_with_rstudioapi(
       use_rstudioapi,
       tool_prepare_helper,

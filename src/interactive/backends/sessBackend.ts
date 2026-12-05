@@ -3,6 +3,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { randomBytes } from 'crypto';
 import { atomicJson } from '../journal';
+import { jdvConsentDirectory } from '../jdvConsent';
 import { AgentSettings, ArfRegistryEnvironment, object, Submission } from '../protocol';
 import {
     BackendCapabilities,
@@ -15,7 +16,7 @@ import {
     ResizePlotRequest,
     SessionBackend,
     socketInspectionMethod,
-    VIEWER_OPENING_METHODS,
+    opensViewer,
 } from '../backend';
 import { SessBridge } from './sessBridge';
 import { SessGraphics } from './sessGraphics';
@@ -186,6 +187,18 @@ export class SessBackend implements SessionBackend {
             jgd: this.graphics.endpoint,
             token: this.token,
             useJgd: this.graphics.enabled,
+            jdvTools: this.settings.toolRoot
+                ? {
+                      tool_root: this.settings.toolRoot,
+                      consent_directory: jdvConsentDirectory(
+                          this.settings.storage,
+                          this.settings.generation,
+                      ),
+                      library_helper: path.join(this.options.resources, 'tool-library.R'),
+                      consent_helper: path.join(this.options.resources, 'tool-consent.R'),
+                      prepare_helper: path.join(this.options.resources, 'prepare-tools.R'),
+                  }
+                : undefined,
         });
         // renv can overwrite these variables in arf. Its host-only support packages
         // remain reachable with the library environment inherited by the agent.
@@ -239,7 +252,7 @@ export class SessBackend implements SessionBackend {
         }
     }
     async inspect(request: InspectionRequest): Promise<unknown> {
-        if (VIEWER_OPENING_METHODS.has(request.method)) {
+        if (opensViewer(request.method, request.params)) {
             // These open a viewer at the route R has applied, so they first
             // wait for R to apply the latest one. Over arf they run
             // independently of the sess socket, and over the socket a route

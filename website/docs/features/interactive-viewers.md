@@ -18,9 +18,20 @@ display tabular data, graphics, [htmlwidgets](http://www.htmlwidgets.org/) and
 
 ### jdv
 
-When the [jdv](https://cran.r-project.org/package=jdv) package is installed in
-the library that the R session uses (`install.packages("jdv")`), `View()` on a
-data frame, matrix, list or Arrow data is served by jdv when it can be used.
+A compatible [jdv](https://cran.r-project.org/package=jdv) package serves
+`View()` on a data frame, matrix, list or Arrow data when available.
+If the session has no compatible jdv, an explicit `View()` can offer to install
+it in the vscode-R-managed tool library. The installed copy is loaded without
+changing the project's library paths. If an older jdv is already loaded,
+restart R before using a compatible copy. An unloaded older copy in a project
+library can be superseded by a compatible managed namespace for that R process.
+In R Interactive, if R receives a **Don't ask again** refusal but the
+connection to the session drops before VS Code is told, jdv is not installed,
+but the choice is not saved, so a later session can offer jdv again.
+
+Opening a nested Workspace item uses the built-in viewer if jdv is unavailable.
+To use jdv for these items, first run `View()` on a table in the same R session.
+
 The table and list viewers stay the same; jdv reads the pages, sorts and
 filters in R.
 
@@ -30,7 +41,8 @@ filters in R.
   frames. This requires the nanoarrow package, and these views cannot be sorted
   or filtered.
 - On R >= 4.6, `View(df)` follows the variable `df`: assigning a new value to it
-  updates the open view. Turn this off with `options(sess.dataviewer.track =
+  updates the open view. If `View()` installs jdv, run `View(df)` again to open
+  a view that follows `df`. Turn tracking off with `options(sess.dataviewer.track =
   FALSE)` in R, or for R terminals with `r.session.viewers.trackVariables`; the
   R option takes precedence.
 - When jdv cannot be used (for example, it is not installed or is already

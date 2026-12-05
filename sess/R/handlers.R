@@ -374,13 +374,17 @@ listview_navigation <- function(location) {
   )
 }
 
-handle_listview_navigate <- function(view_id, path = list()) {
+# `open_view = FALSE` comes from an Interactive window that does not control the
+# session: it may move within a list but not open a viewer, which would open at
+# the controlling window's jdv listener.
+handle_listview_navigate <- function(view_id, path = list(), open_view = TRUE) {
   state <- dataview_get_state(view_id)
   if (!identical(state$type, "list")) {
     stop("Not a list view")
   }
   location <- listview_location(state, path)
   if (dataview_is_table(location$data)) {
+    listview_require_open(open_view)
     return(workspace_show_view(location$data, location$title, state$owner %||% state$title))
   }
   if (!listview_supported(location$data)) {
@@ -670,7 +674,7 @@ get_workspace_children <- function(name = NULL, path = list(), start = 1L, view_
   )
 }
 
-handle_listview_view <- function(view_id, index, path = list()) {
+handle_listview_view <- function(view_id, index, path = list(), open_view = TRUE) {
   state <- .sess_env$dataviews[[as.character(view_id)]]
   if (is.null(state) || !identical(state$type, "list")) {
     return(FALSE)
@@ -683,7 +687,14 @@ handle_listview_view <- function(view_id, index, path = list()) {
   if (listview_supported(location$data)) {
     return(listview_navigation(location))
   }
+  listview_require_open(open_view)
   workspace_show_view(location$data, location$title, state$owner %||% state$title)
+}
+
+listview_require_open <- function(open_view) {
+  if (!isTRUE(open_view)) {
+    stop("Take control of this session to open this item.", call. = FALSE)
+  }
 }
 
 # Hover and completion for the socket session. Requests are resolved with the
@@ -1486,12 +1497,101 @@ handle_dataview_dispose <- function(params) {
 # The oldest jdv release whose handle API and protocol sess implements.
 .jdv_min_version <- "0.1.0"
 
-# Whether the jdv namespace loads and is a supported version. An older
-# development build can load but lack parts of the API, such as
-# jdv_handle_register(), so the version is checked rather than single functions.
-.jdv_supported <- function() {
-  requireNamespace("jdv", quietly = TRUE) &&
-    package_version(getNamespaceVersion("jdv")) >= .jdv_min_version
+.configure_jdv_tools <- function(config) {
+  .sess_env$jdv_tools <- if (
+    is.list(config) &&
+      all(vapply(
+        config[c("tool_root", "library_helper", "consent_helper", "prepare_helper")],
+        .ipc_json_string,
+        logical(1L)
+      ))
+  ) {
+    config
+  }
+}
+
+# The consent directory of the host that accepted the latest attachment. NULL
+# means that host has no consent service, so View() does not offer to install.
+.set_jdv_consent_directory <- function(directory) {
+  config <- .sess_env$jdv_tools
+  if (!is.null(config)) {
+    config$consent_directory <- directory %||% ""
+    .sess_env$jdv_tools <- config
+  }
+}
+
+.jdv_tool_preparer <- function() {
+  config <- .sess_env$jdv_tools
+  if (is.null(config)) {
+    return(NULL)
+  }
+  setup <- new.env(parent = baseenv())
+  sys.source(config$prepare_helper, envir = setup)
+  tool_environment <- setup$vscode_r_load_tool_helpers(c(
+    config$library_helper,
+    config$consent_helper
+  ))
+  consent_available <- function() {
+    directory <- config$consent_directory
+    if (!.ipc_json_string(directory) || !dir.exists(directory)) {
+      return(FALSE)
+    }
+    if (!isTRUE(config$require_live_consent)) {
+      return(TRUE)
+    }
+    # Interactive services refresh a marker every second while they control the
+    # session. The expiry also handles a host that exited without removing it.
+    markers <- list.files(
+      directory,
+      "^\\.jdv-consent-live-[a-f0-9]+$",
+      all.files = TRUE,
+      full.names = TRUE
+    )
+    age <- as.numeric(difftime(Sys.time(), file.mtime(markers), units = "secs"))
+    any(age <= 3, na.rm = TRUE)
+  }
+  function(install) {
+    setup$vscode_r_prepare_jdv(
+      config$tool_root,
+      config$consent_directory,
+      config$library_helper,
+      config$consent_helper,
+      as.character(.jdv_min_version),
+      can_prompt = install && !isTRUE(.sess_env$jdv_offer_declined) && consent_available(),
+      tool_environment = tool_environment,
+      consent_available = consent_available,
+      on_decline = function() .sess_env$jdv_offer_declined <- TRUE
+    )
+  }
+}
+
+# Whether the jdv namespace loads and meets the supported minimum version.
+.jdv_supported <- function(install = FALSE, prepare = .jdv_tool_preparer()) {
+  if (isNamespaceLoaded("jdv")) {
+    compatible <- package_version(getNamespaceVersion("jdv")) >= .jdv_min_version
+    if (!compatible && install) {
+      message("Restart R before using a compatible jdv version; an older jdv is already loaded.")
+    }
+    return(compatible)
+  }
+  prepared <- tryCatch(
+    if (!is.null(prepare)) prepare(install),
+    error = function(e) {
+      if (install) message("Could not prepare jdv: ", conditionMessage(e))
+      FALSE
+    }
+  )
+  if (isTRUE(prepared)) {
+    return(TRUE)
+  }
+  # A manually connected sess can still use a compatible user library.
+  for (library in .libPaths()) {
+    version <- tryCatch(utils::packageVersion("jdv", lib.loc = library), error = function(e) NULL)
+    if (!is.null(version) && version >= .jdv_min_version) {
+      return(requireNamespace("jdv", lib.loc = library, quietly = TRUE))
+    }
+  }
+  FALSE
 }
 
 # Make sure jdv has a persistent connection to the viewer host of the client
@@ -1581,13 +1681,17 @@ handle_dataview_dispose <- function(params) {
 # sess only adds the gates: the VS Code setting `r.session.viewers.trackVariables`
 # (passed to connect() as `track_variables`, default on), which
 # `options(sess.dataviewer.track = TRUE/FALSE)` overrides in both directions.
-.jdv_track_binding <- function(expression, env) {
+# View() calls this before it evaluates its argument, so a jdv that is installed
+# but not loaded yet is loaded here, without installing one. That happens before
+# View() knows whether the value can use jdv at all (an Arrow source without
+# nanoarrow cannot), as tracking must look at the binding before it is forced.
+.jdv_track_binding <- function(expression, env, prepare = .jdv_tool_preparer()) {
   track <- getOption("sess.dataviewer.track", .sess_env$track_variables %||% TRUE)
   if (
     !is.symbol(expression) ||
       !nzchar(as.character(expression)) ||
       !isTRUE(track) ||
-      !.jdv_supported()
+      !.jdv_supported(prepare = prepare)
   ) {
     return(NULL)
   }

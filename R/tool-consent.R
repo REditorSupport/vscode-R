@@ -70,7 +70,9 @@
   list(id = id, lines = lines, request_path = request_path, response_path = response_path)
 }
 
-.tool_wait_for_consent <- function(request, timeout_seconds = 180) {
+.tool_wait_for_consent <- function(request, timeout_seconds = 180, consent_available = function() {
+    TRUE
+  }, on_decline = function() NULL) {
   directory <- dirname(request$request_path)
   on.exit(unlink(c(request$request_path, request$response_path)), add = TRUE)
   if (
@@ -112,9 +114,20 @@
         return(TRUE)
       }
       if (identical(response, "decline")) {
+        on_decline()
+        return(FALSE)
+      }
+      # The request ended undecided, for example because VS Code stopped the
+      # consent service or the user closed the prompt; a later one may ask again.
+      if (identical(response, "cancel")) {
         return(FALSE)
       }
       stop("Invalid response to the managed tool consent request.", call. = FALSE)
+    }
+    # Checked after the response: while control moves between windows, no
+    # window may advertise the service, yet an answer can already be there.
+    if (!consent_available()) {
+      return(FALSE)
     }
     if (Sys.time() >= deadline) {
       return(FALSE)
@@ -123,7 +136,17 @@
   }
 }
 
-.tool_request_consent <- function(plan, policy, directory, timeout_seconds = 180) {
+.tool_request_consent <- function(
+  plan,
+  policy,
+  directory,
+  timeout_seconds = 180,
+  consent_available = function() TRUE,
+  on_decline = function() NULL
+) {
+  if (!consent_available()) {
+    return(FALSE)
+  }
   if (
     !(is.character(directory) &&
       length(directory) == 1L &&
@@ -150,7 +173,7 @@
     if (!file.exists(request_path) && !file.exists(response_path)) break
   }
   request <- .tool_publish_consent_request(plan, id, policy, directory)
-  .tool_wait_for_consent(request, timeout_seconds)
+  .tool_wait_for_consent(request, timeout_seconds, consent_available, on_decline)
 }
 
 # Request consent only when no compatible namespace is already available.
@@ -165,7 +188,9 @@ tool_library_prepare <- function(
   repos = getOption("repos"),
   consent_timeout_seconds = 180,
   install_timeout_seconds = 300,
-  resolution_timeout_seconds = 30
+  resolution_timeout_seconds = 30,
+  consent_available = function() TRUE,
+  on_decline = function() NULL
 ) {
   available <- tool_library_check(package, minimum_version, root)
   if (!available$install_required) {
@@ -194,7 +219,9 @@ tool_library_prepare <- function(
     plan,
     policy,
     consent_directory,
-    timeout_seconds = consent_timeout_seconds
+    timeout_seconds = consent_timeout_seconds,
+    consent_available = consent_available,
+    on_decline = on_decline
   )
   if (!isTRUE(approved)) {
     return(invisible(NULL))

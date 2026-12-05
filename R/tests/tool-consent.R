@@ -72,8 +72,44 @@ local({
 
   declined <- .tool_publish_consent_request(plan, strrep("e", 32L), "always", directory)
   writeLines("decline", declined$response_path)
-  stopifnot(!.tool_wait_for_consent(declined, timeout_seconds = 0))
+  refusals <- 0L
+  stopifnot(
+    !.tool_wait_for_consent(
+      declined,
+      timeout_seconds = 0,
+      on_decline = function() refusals <<- refusals + 1L
+    )
+  )
+  stopifnot(refusals == 1L)
   stopifnot(!file.exists(declined$request_path), !file.exists(declined$response_path))
+
+  # While control moves between windows, no service may be advertised, but a
+  # refusal that the previous controller already published still counts.
+  handed_off <- .tool_publish_consent_request(plan, strrep("8", 32L), "always", directory)
+  writeLines("decline", handed_off$response_path)
+  stopifnot(
+    !.tool_wait_for_consent(
+      handed_off,
+      timeout_seconds = 0,
+      consent_available = function() FALSE,
+      on_decline = function() refusals <<- refusals + 1L
+    )
+  )
+  stopifnot(refusals == 2L)
+  stopifnot(!file.exists(handed_off$request_path), !file.exists(handed_off$response_path))
+
+  # A request that VS Code ended without the user's decision is not a refusal.
+  cancelled <- .tool_publish_consent_request(plan, strrep("c", 32L), "always", directory)
+  writeLines("cancel", cancelled$response_path)
+  stopifnot(
+    !.tool_wait_for_consent(
+      cancelled,
+      timeout_seconds = 0,
+      on_decline = function() refusals <<- refusals + 1L
+    )
+  )
+  stopifnot(refusals == 2L)
+  stopifnot(!file.exists(cancelled$request_path), !file.exists(cancelled$response_path))
 
   stopifnot(!.tool_request_consent(plan, "once", directory, timeout_seconds = 0))
   stopifnot(length(list.files(directory)) == 0L)
@@ -109,7 +145,8 @@ local({
     received,
     policy,
     directory,
-    timeout_seconds
+    timeout_seconds,
+    ...
   ) {
     prompt_calls <<- prompt_calls + 1L
     stopifnot(
@@ -161,7 +198,8 @@ local({
     received,
     policy,
     directory,
-    timeout_seconds
+    timeout_seconds,
+    ...
   ) {
     request <- .tool_publish_consent_request(received, strrep("1", 32L), policy, directory)
     prepare_environment$.tool_wait_for_consent(request, timeout_seconds)

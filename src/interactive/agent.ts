@@ -14,7 +14,7 @@ import {
     DispatchNotSentError,
     SessionBackend,
     StopRefusedError,
-    VIEWER_OPENING_METHODS,
+    opensViewer,
     inspectionMethod,
 } from './backend';
 import {
@@ -31,6 +31,7 @@ import {
     sessionLabel,
 } from './protocol';
 import { MessagePages, boundedJson } from './messagePages';
+import { jdvConsentDirectory, publishJdvConsentResponse } from './jdvConsent';
 import { normalizeJdvDisplay } from './jdvTable';
 import { isDeepStrictEqual } from 'node:util';
 import { WorkspaceRefreshScheduler } from '../workspaceRefresh';
@@ -58,6 +59,7 @@ export class SessionAgent {
     private journal: SessionJournal;
     private assets: AssetStore;
     private clients = new Set<Client>();
+    // TODO: Consolidate lease transitions and the checks that depend on them.
     private lease?: {
         client: string;
         until: number;
@@ -441,8 +443,12 @@ export class SessionAgent {
         this.leaseTimer.unref();
     }
 
+    private controls(client: Client): boolean {
+        return !!this.lease && this.lease.client === client.id && this.lease.until >= Date.now();
+    }
+
     private requireControl(client: Client): void {
-        if (!this.lease || this.lease.client !== client.id || this.lease.until < Date.now()) {
+        if (!this.controls(client)) {
             throw new Error(
                 'This window is observing the session. Take control before changing it.',
             );
@@ -526,6 +532,17 @@ export class SessionAgent {
                 result = { accepted: result, leaseRevision: this.leaseRevision };
                 break;
             }
+            case 'jdvConsentResponse':
+                result =
+                    this.controls(client) &&
+                    this.lease?.jdv?.socket === client.socket &&
+                    params.leaseRevision === this.leaseRevision
+                        ? publishJdvConsentResponse(
+                              jdvConsentDirectory(this.config.storage, this.manifest.generation),
+                              params,
+                          )
+                        : 'cancel';
+                break;
             case 'heartbeat':
                 if (this.lease?.client === client.id && this.lease.until >= Date.now()) {
                     this.renewLease();
@@ -717,13 +734,24 @@ export class SessionAgent {
                 const method = inspectionMethod(params.method);
                 // Opening a viewer and closing a handle change what every client
                 // of the session sees, while reading a page does not.
-                if (method === 'jdv_open_viewer' || method === 'jdv_handle_close') {
+                const inspectionParams = object(params.params ?? {});
+                if (
+                    method === 'workspace_view' ||
+                    method === 'jdv_open_viewer' ||
+                    method === 'jdv_handle_close'
+                ) {
                     this.requireControl(client);
+                }
+                if (method === 'listview_view' || method === 'listview_navigate') {
+                    // Moving within a list is a read, but reaching a table opens a
+                    // viewer at the controlling window's route, so R opens one only
+                    // for the window in control. This does not renew the lease.
+                    inspectionParams.open_view = this.controls(client);
                 }
                 if (this.current) {
                     // A cleared output must not keep its value alive. R releases
                     // the handle once it is idle, before the next cell runs.
-                    const handle = object(params.params ?? {}).handle_id;
+                    const handle = inspectionParams.handle_id;
                     if (method === 'jdv_handle_close' && typeof handle === 'string') {
                         this.pendingHandleCloses.set(handle, 0);
                         result = true;
@@ -731,8 +759,7 @@ export class SessionAgent {
                     }
                     throw new Error('R is busy; cached data remains available. Retry when idle.');
                 }
-                const inspectionParams = object(params.params ?? {});
-                if (method === 'jdv_open_viewer') {
+                if (method === 'jdv_open_viewer' || method === 'workspace_view') {
                     delete inspectionParams.address;
                 }
                 // A viewer opened after control moved, even back to this
@@ -743,7 +770,7 @@ export class SessionAgent {
                     method,
                     params: inspectionParams,
                     timeout: 5000,
-                    current: VIEWER_OPENING_METHODS.has(method)
+                    current: opensViewer(method, inspectionParams)
                         ? () => this.leaseRevision === leaseRevision
                         : undefined,
                 });
