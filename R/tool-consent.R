@@ -86,7 +86,7 @@
   }
   deadline <- Sys.time() + timeout_seconds
   repeat {
-    if (!consent_available() || !dir.exists(directory) || !file.exists(request$request_path)) {
+    if (!dir.exists(directory) || !file.exists(request$request_path)) {
       return(FALSE)
     }
     request_size <- file.info(request$request_path)$size
@@ -123,6 +123,11 @@
         return(FALSE)
       }
       stop("Invalid response to the managed tool consent request.", call. = FALSE)
+    }
+    # Checked after the response: while control moves between windows, no
+    # window may advertise the service, yet an answer can already be there.
+    if (!consent_available()) {
+      return(FALSE)
     }
     if (Sys.time() >= deadline) {
       return(FALSE)
