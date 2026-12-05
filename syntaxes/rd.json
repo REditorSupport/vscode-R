@@ -122,6 +122,13 @@
                     "include" : "#escape"
                 }
             ]
+        },
+        "L:source.r.embedded string.quoted - string.quoted.double.raw - string.quoted.single.raw" : {
+            "patterns" : [
+                {
+                    "include" : "#escaped-quote"
+                }
+            ]
         }
     },
     "repository" : {
@@ -141,6 +148,10 @@
         },
         "escape" : {
             "match" : "(?<!\\\\)(?:\\\\\\\\)*\\\\%",
+            "name" : "constant.character.escape.rd"
+        },
+        "escaped-quote" : {
+            "match" : "(?<!\\\\)(?:\\\\\\\\\\\\\\\\)*\\\\\\\\[\"']",
             "name" : "constant.character.escape.rd"
         }
     },

@@ -169,4 +169,24 @@ suite('Rd syntax highlighting', () => {
         assertComment(scopesAt, string, '% done');
         assertSection(scopesAt, '\\seealso{Other examples}', 'seealso');
     });
+
+    // In Rd, two backslashes stand for one R backslash. A quote after 2, 6, 10, ...
+    // backslashes is therefore escaped, although the R grammar alone would end
+    // the string there. After 4, 8, ... backslashes it does end the string.
+    test('an Rd-escaped quote does not end the R string', async () => {
+        const lines = [
+            'quote_char <- "\\\\"" # 100% of fields use the same delimiter (")',
+            "apostrophe <- '\\\\'' # it's 100% the same (')",
+            'six <- "\\\\\\\\\\\\"" # 100% (")',
+            'four <- c("\\\\\\\\", "z") # 100% (")',
+        ];
+        const scopesAt = await tokenizeRd(['\\examples{', ...lines, '}', '\\value{An answer}', '']);
+        for (const line of lines) {
+            assert.ok(
+                scopesAt(line, '%').includes('comment.line.number-sign.r'),
+                `"%" should be in an R comment in ${line}`,
+            );
+        }
+        assertSection(scopesAt, '\\value{An answer}', 'value');
+    });
 });
