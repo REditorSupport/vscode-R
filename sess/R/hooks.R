@@ -153,8 +153,8 @@ runtime_start <- function(
     if (
       (view_type %in% c("table", "list") || arrow) &&
         jdv_enabled &&
-        !is.null(.jdv_route_address()) &&
-        (!arrow || requireNamespace("nanoarrow", quietly = TRUE))
+        (!arrow || requireNamespace("nanoarrow", quietly = TRUE)) &&
+        !is.null(.jdv_route_address())
     ) {
       can_install <- is.null(.sess_env$view_owner) && !isTRUE(.sess_env$answering_request)
       if (
