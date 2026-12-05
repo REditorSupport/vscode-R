@@ -707,6 +707,53 @@ suite('managed package consent bridge', () => {
         assert.deepStrictEqual([...sessionState.promptedPackages], ['jgd']);
     });
 
+    test('an Interactive request R gave up on sends no answer to the agent', async () => {
+        const finishers: ((value: ToolConsentChoice) => void)[] = [];
+        const submitted: string[] = [];
+        const broker = new ToolConsentService({
+            directory,
+            isEnabled: () => true,
+            isPromptEnabled: (name) => !dismissed.has(name),
+            sessionState,
+            rememberPromptDismissal: (name) => {
+                dismissed.add(name);
+                return Promise.resolve();
+            },
+            prompt: (request) => {
+                prompts.push(request);
+                return new Promise<ToolConsentChoice>((resolve) => {
+                    finishers.push(resolve);
+                });
+            },
+            intervalMs: 5,
+            publishResponse: (id, _content, response) => {
+                submitted.push(`${id}:${response}`);
+                return Promise.resolve(response);
+            },
+        });
+        services.push(broker);
+        await broker.start();
+        const request = await writeRequest('stale', 'once', undefined, directory, 'jdv');
+        while (prompts.length === 0) {
+            await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+        await fs.rm(request);
+        await writeRequest('retry', 'once', undefined, directory, 'jdv');
+        const deadline = Date.now() + 3000;
+        while (prompts.length === 1 && Date.now() < deadline) {
+            await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+        assert.strictEqual(prompts.length, 2, 'The retry was not offered');
+        finishers[0]('dontAskAgain');
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        assert.deepStrictEqual(submitted, []);
+        assert.strictEqual(dismissed.size, 0);
+        finishers[1]('notNow');
+        await settled();
+        assert.deepStrictEqual(submitted, ['retry:decline']);
+        assert.deepStrictEqual([...sessionState.promptedPackages], ['jdv']);
+    });
+
     test("stopping before Don't ask again is answered keeps no preference", async () => {
         let finishPrompt!: (value: ToolConsentChoice) => void;
         const broker = service(

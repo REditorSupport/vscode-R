@@ -105,8 +105,13 @@ export class FileConsentService<Request> {
         // R removes a request it stopped waiting for. Its decision is
         // abandoned before new requests are processed, so a retry in this
         // scan is not held back by the stale one.
+        // Scans can overlap, so a listing taken before a request was written
+        // is checked against the request itself.
         for (const [id, abandon] of this.abandons) {
-            if (!present.has(id)) {
+            if (
+                !present.has(id) &&
+                !fsSync.existsSync(path.join(this.options.directory, `${id}.request`))
+            ) {
                 abandon.abort();
             }
         }
@@ -148,6 +153,9 @@ export class FileConsentService<Request> {
             if (!this.stopped && !publish) {
                 await this.respond(id, this.undecided);
             }
+            return;
+        }
+        if (abandoned.aborted) {
             return;
         }
         if (publish) {

@@ -245,6 +245,9 @@ export class ToolConsentService {
     ): Promise<void> {
         const names = request.packages.map((item) => item.name);
         const once = request.policy === 'once';
+        if (abandoned.aborted) {
+            return;
+        }
         if (!this.running || !this.options.isEnabled()) {
             await respond('cancel');
             return;
