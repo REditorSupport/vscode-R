@@ -29,6 +29,9 @@ export class AgentClient extends EventEmitter {
         return this.claimAttempt !== undefined;
     }
     control = false;
+    get controlRevision(): number {
+        return this.leaseRevision;
+    }
     get usesLeaseRevisions(): boolean {
         return this.leaseRevision >= 0;
     }

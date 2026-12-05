@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { rmSync, writeFileSync } from 'node:fs';
 import * as path from 'node:path';
-import { ConsentResponse, FileConsentService } from './fileConsent';
+import { ConsentResponse, FileConsentService, PublishConsentResponse } from './fileConsent';
 import { isToolPackageName } from './toolVersions';
 
 /**
@@ -45,6 +45,7 @@ export interface ToolConsentServiceOptions {
     prompt: (request: ToolConsentRequest) => Promise<ToolConsentChoice>;
     intervalMs?: number;
     publishJdvAvailability?: boolean;
+    publishResponse?: PublishConsentResponse;
 }
 
 const REQUEST_NAME = /^[A-Za-z0-9_-]{1,64}\.request$/;
@@ -145,6 +146,7 @@ export class ToolConsentService {
             parseRequest: parseToolConsentRequest,
             processRequest: (request, respond) => this.processRequest(request, respond),
             undecided: 'cancel',
+            publishResponse: options.publishResponse,
         });
     }
 

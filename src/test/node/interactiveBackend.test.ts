@@ -1051,6 +1051,81 @@ suite('Interactive backend contract', function () {
         }
     });
 
+    test('settles jdv consent once under the current lease', async () => {
+        const directory = path.join(config.storage, 'jdv-consent', config.generation);
+        fs.mkdirSync(directory, { recursive: true });
+        const request = (id: string) => {
+            const content = [
+                'vscode-r-package-consent-v1',
+                id,
+                'linux-x86_64|4.5',
+                'once',
+                '1',
+                'jdv',
+                '0.1.0',
+                '0.1.0',
+                'https://cloud.r-project.org',
+                'source',
+                'yes',
+                '',
+            ].join('\n');
+            fs.writeFileSync(path.join(directory, `${id}.request`), content);
+            return { id, content };
+        };
+        const refused = request('refused');
+        const pending = request('pending');
+        const returned = request('returned');
+        const expired = request('expired');
+        fs.unlinkSync(path.join(directory, 'expired.request'));
+        const other = new AgentClient(client.manifest);
+        const revision = async (owner: AgentClient) =>
+            (await owner.request<{ leaseRevision: number }>('heartbeat')).leaseRevision;
+        const decide = (
+            owner: AgentClient,
+            leaseRevision: number,
+            offer: ReturnType<typeof request>,
+            response: 'approve' | 'decline' | 'cancel',
+        ) => owner.request('jdvConsentResponse', { ...offer, leaseRevision, response });
+        try {
+            assert.strictEqual(await claimControl(client, { jdvAddress: '/current-jdv' }), true);
+            const oldLease = await revision(client);
+            assert.strictEqual(await decide(client, oldLease, refused, 'decline'), 'decline');
+            await other.connect({ claim: false });
+            assert.strictEqual(
+                await claimControl(other, { force: true, jdvAddress: '/other-jdv' }),
+                true,
+            );
+            const newLease = await revision(other);
+            assert.strictEqual(await decide(other, newLease, refused, 'approve'), 'cancel');
+            assert.strictEqual(await decide(client, oldLease, pending, 'cancel'), 'cancel');
+            assert.ok(!fs.existsSync(path.join(directory, 'pending.response')));
+            assert.strictEqual(await decide(other, newLease, pending, 'approve'), 'approve');
+            assert.strictEqual(await decide(client, oldLease, pending, 'cancel'), 'cancel');
+            assert.strictEqual(await decide(other, newLease, expired, 'decline'), 'cancel');
+            assert.ok(!fs.existsSync(path.join(directory, 'expired.response')));
+            assert.strictEqual(
+                await claimControl(client, { force: true, jdvAddress: '/current-jdv' }),
+                true,
+            );
+            assert.strictEqual(await decide(client, oldLease, returned, 'decline'), 'cancel');
+            assert.ok(!fs.existsSync(path.join(directory, 'returned.response')));
+            assert.strictEqual(
+                await decide(client, await revision(client), returned, 'decline'),
+                'decline',
+            );
+            assert.strictEqual(
+                fs.readFileSync(path.join(directory, 'refused.response'), 'utf8'),
+                'decline\n',
+            );
+            assert.strictEqual(
+                fs.readFileSync(path.join(directory, 'pending.response'), 'utf8'),
+                'approve\n',
+            );
+        } finally {
+            other.close();
+        }
+    });
+
     test('asks an editor without lease revisions to reload instead of taking control', async () => {
         const address = '/tmp/current-jdv.sock';
         assert.strictEqual(await claimControl(client, { jdvAddress: address }), true);

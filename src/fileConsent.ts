@@ -9,6 +9,12 @@ import * as crypto from 'node:crypto';
  */
 export type ConsentResponse = 'approve' | 'decline' | 'cancel';
 
+export type PublishConsentResponse = (
+    id: string,
+    content: string,
+    response: ConsentResponse,
+) => Promise<ConsentResponse>;
+
 export interface FileConsentServiceOptions<Request> {
     directory: string;
     requestName: RegExp;
@@ -20,6 +26,8 @@ export interface FileConsentServiceOptions<Request> {
         request: Request,
         respond: (response: ConsentResponse) => Promise<ConsentResponse>,
     ) => Promise<void>;
+    /** An external authority owns all responses, including cancellation. */
+    publishResponse?: PublishConsentResponse;
     intervalMs?: number;
     /**
      * Written when a request ends without a decision. Readers that only
@@ -62,7 +70,11 @@ export class FileConsentService<Request> {
             clearInterval(this.timer);
             this.timer = undefined;
         }
-        await Promise.all([...this.pending.keys()].map((id) => this.respond(id, this.undecided)));
+        if (!this.options.publishResponse) {
+            await Promise.all(
+                [...this.pending.keys()].map((id) => this.respond(id, this.undecided)),
+            );
+        }
         await Promise.all(this.activeWrites);
         this.seen.clear();
     }
@@ -100,23 +112,43 @@ export class FileConsentService<Request> {
                 continue;
             }
             this.seen.add(id);
-            const work = this.processFile(id).finally(() => {
-                this.pending.delete(id);
-                this.contents.delete(id);
-            });
+            const work = this.processFile(id)
+                .catch(() => undefined)
+                .finally(() => {
+                    this.pending.delete(id);
+                    this.contents.delete(id);
+                });
             this.pending.set(id, work);
         }
     }
 
     private async processFile(id: string): Promise<void> {
         const requestPath = path.join(this.options.directory, `${id}.request`);
+        const publish = this.options.publishResponse;
         let content: string;
         try {
             content = await this.readBoundedRequest(requestPath);
         } catch {
-            if (!this.stopped) {
+            if (!this.stopped && !publish) {
                 await this.respond(id, this.undecided);
             }
+            return;
+        }
+        if (publish) {
+            // A decision from an earlier lease can still be awaiting R.
+            if (
+                this.stopped ||
+                !this.options.isEnabled() ||
+                fsSync.existsSync(path.join(this.options.directory, `${id}.response`))
+            ) {
+                return;
+            }
+            const request = this.options.parseRequest(id, content);
+            await this.options.processRequest(request, (response) =>
+                !this.stopped && this.options.isEnabled()
+                    ? publish(id, content, response)
+                    : Promise.resolve(this.undecided),
+            );
             return;
         }
         this.contents.set(id, content);

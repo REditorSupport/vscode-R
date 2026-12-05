@@ -3,6 +3,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { randomBytes } from 'crypto';
 import { atomicJson } from '../journal';
+import { jdvConsentDirectory } from '../jdvConsent';
 import { AgentSettings, ArfRegistryEnvironment, object, Submission } from '../protocol';
 import {
     BackendCapabilities,
@@ -189,9 +190,8 @@ export class SessBackend implements SessionBackend {
             jdvTools: this.settings.toolRoot
                 ? {
                       tool_root: this.settings.toolRoot,
-                      consent_directory: path.join(
+                      consent_directory: jdvConsentDirectory(
                           this.settings.storage,
-                          'jdv-consent',
                           this.settings.generation,
                       ),
                       library_helper: path.join(this.options.resources, 'tool-library.R'),

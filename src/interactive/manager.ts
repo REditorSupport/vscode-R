@@ -1,4 +1,6 @@
 import { createToolConsentService } from '../toolConsentAdapter';
+import type { ConsentResponse } from '../fileConsent';
+import { jdvConsentDirectory } from './jdvConsent';
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -1837,29 +1839,52 @@ export class InteractiveManager
     }
 
     private listen(view: InteractiveView, client: AgentClient): void {
-        // TODO: Every window of a session watches the same consent directory,
-        // and each answers only while it believes it controls the session. A
-        // window that has not yet learned it lost control can still publish an
-        // approval or a refusal over the answer of the window that took over,
-        // and checking the request before the rename is not atomic with R
-        // removing it. Tie each request to the lease, so that only the
-        // controlling window can settle it.
-        const consent = createToolConsentService(
-            path.join(this.root, client.manifest.id, 'jdv-consent', client.manifest.generation),
-            () => !view.disposed && view.client === client && client.connected && client.control,
-            this.context.globalState,
-            undefined,
-            true,
-        );
-        let watching = false;
+        // The agent alone writes responses. TODO: An acknowledgement from R
+        // would distinguish publication from R timing out just before reading it.
+        let watching: { revision: number } | undefined;
+        let stopConsent: (() => Promise<void>) | undefined;
         let consentTransition = Promise.resolve();
         const watchConsent = (enabled: boolean) => {
-            if (enabled === watching) {
+            const revision = client.controlRevision;
+            const shouldWatch = enabled && revision >= 0;
+            if (shouldWatch ? watching?.revision === revision : !watching) {
                 return;
             }
-            watching = enabled;
+            const watch = shouldWatch ? { revision } : undefined;
+            watching = watch;
             consentTransition = consentTransition
-                .then(() => (enabled ? consent.start() : consent.stop()))
+                .then(async () => {
+                    await stopConsent?.();
+                    stopConsent = undefined;
+                    if (!watch || watching !== watch) {
+                        return;
+                    }
+                    const consent = createToolConsentService(
+                        jdvConsentDirectory(
+                            path.join(this.root, client.manifest.id),
+                            client.manifest.generation,
+                        ),
+                        () =>
+                            watching === watch &&
+                            !view.disposed &&
+                            view.client === client &&
+                            client.connected &&
+                            client.control &&
+                            client.controlRevision === watch.revision,
+                        this.context.globalState,
+                        undefined,
+                        true,
+                        (id, content, response) =>
+                            client.request<ConsentResponse>('jdvConsentResponse', {
+                                id,
+                                content,
+                                response,
+                                leaseRevision: watch.revision,
+                            }),
+                    );
+                    stopConsent = () => consent.stop();
+                    await consent.start();
+                })
                 .catch((error: unknown) => this.report(error));
         };
         this.stopToolConsent.set(client, () => watchConsent(false));

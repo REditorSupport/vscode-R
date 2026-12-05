@@ -141,6 +141,103 @@ suite('managed package consent bridge', () => {
         assert.deepEqual(await markers(), []);
     });
 
+    test('only an accepted agent response records a preference or consumes a once offer', async () => {
+        const submitted: string[] = [];
+        const options = {
+            directory,
+            isEnabled: () => true,
+            isPromptEnabled: (name: string) => !dismissed.has(name),
+            sessionState,
+            rememberPromptDismissal: (name: string) => {
+                dismissed.add(name);
+                return Promise.resolve();
+            },
+            prompt: (request: ToolConsentRequest): Promise<ToolConsentChoice> => {
+                prompts.push(request);
+                return Promise.resolve('dontAskAgain');
+            },
+            publishResponse: (id: string, content: string, response: string) => {
+                assert.equal(content, requestContent(id, 'once', undefined, 'jdv'));
+                assert.equal(response, 'decline');
+                submitted.push(id);
+                return Promise.resolve<'cancel' | 'decline'>(id === 'stale' ? 'cancel' : 'decline');
+            },
+            intervalMs: 5,
+        };
+        const broker = new ToolConsentService(options);
+        services.push(broker);
+        await broker.start();
+        const waitForDecision = async (id: string) => {
+            const deadline = Date.now() + 3000;
+            while (!submitted.includes(id) && Date.now() < deadline) {
+                await new Promise((resolve) => setTimeout(resolve, 5));
+            }
+            assert.ok(submitted.includes(id));
+            await settled();
+        };
+        await writeRequest('stale', 'once', undefined, directory, 'jdv');
+        await waitForDecision('stale');
+        assert.deepEqual([...dismissed], []);
+        assert.deepEqual([...sessionState.promptedPackages], []);
+        await writeRequest('accepted', 'once', undefined, directory, 'jdv');
+        await waitForDecision('accepted');
+        assert.deepEqual([...dismissed], ['jdv']);
+        assert.deepEqual([...sessionState.promptedPackages], ['jdv']);
+        assert.deepEqual((await fs.readdir(directory)).sort(), [
+            'accepted.request',
+            'stale.request',
+        ]);
+    });
+
+    test('stopping delegated consent leaves the pending R request available for the next lease', async () => {
+        let finish!: (choice: ToolConsentChoice) => void;
+        const prompt = new Promise<ToolConsentChoice>((resolve) => {
+            finish = resolve;
+        });
+        const options = {
+            directory,
+            isEnabled: () => true,
+            isPromptEnabled: () => true,
+            sessionState,
+            rememberPromptDismissal: (name: string) => {
+                dismissed.add(name);
+                return Promise.resolve();
+            },
+            prompt: async (request: ToolConsentRequest) => {
+                prompts.push(request);
+                return prompt;
+            },
+            intervalMs: 5,
+        };
+        let submissions = 0;
+        const broker = new ToolConsentService({
+            ...options,
+            publishResponse: () => {
+                submissions++;
+                return Promise.resolve('cancel');
+            },
+        });
+        services.push(broker);
+        await broker.start();
+        await writeRequest('handoff', 'once', undefined, directory, 'jdv');
+        const deadline = Date.now() + 3000;
+        try {
+            while (!prompts.length && Date.now() < deadline) {
+                await new Promise((resolve) => setTimeout(resolve, 5));
+            }
+            assert.equal(prompts.length, 1);
+            await broker.stop();
+            assert.deepEqual(await fs.readdir(directory), ['handoff.request']);
+            assert.deepEqual([...(sessionState.promptingPackages ?? [])], []);
+        } finally {
+            finish('dontAskAgain');
+        }
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assert.equal(submissions, 0);
+        assert.deepEqual([...dismissed], []);
+        assert.deepEqual([...sessionState.promptedPackages], []);
+    });
+
     test('explicit jgd asks on each request and does not alter automatic prompt preference', async () => {
         const broker = service();
         await broker.start();

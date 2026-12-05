@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import type { PublishConsentResponse } from './fileConsent';
 import {
     ToolConsentChoice,
     ToolConsentRequest,
@@ -48,6 +49,7 @@ export function createToolConsentService(
     globalState: vscode.Memento,
     intervalMs?: number,
     publishJdvAvailability = false,
+    publishResponse?: PublishConsentResponse,
 ): ToolConsentService {
     return new ToolConsentService({
         directory,
@@ -68,6 +70,7 @@ export function createToolConsentService(
         },
         intervalMs,
         publishJdvAvailability,
+        publishResponse,
         prompt: async (request): Promise<ToolConsentChoice> => {
             const install = 'Install package';
             const notNow = 'Not now';

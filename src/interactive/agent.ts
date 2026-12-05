@@ -31,6 +31,7 @@ import {
     sessionLabel,
 } from './protocol';
 import { MessagePages, boundedJson } from './messagePages';
+import { jdvConsentDirectory, publishJdvConsentResponse } from './jdvConsent';
 import { normalizeJdvDisplay } from './jdvTable';
 import { isDeepStrictEqual } from 'node:util';
 import { WorkspaceRefreshScheduler } from '../workspaceRefresh';
@@ -58,6 +59,7 @@ export class SessionAgent {
     private journal: SessionJournal;
     private assets: AssetStore;
     private clients = new Set<Client>();
+    // TODO: Consolidate lease transitions and the checks that depend on them.
     private lease?: {
         client: string;
         until: number;
@@ -530,6 +532,17 @@ export class SessionAgent {
                 result = { accepted: result, leaseRevision: this.leaseRevision };
                 break;
             }
+            case 'jdvConsentResponse':
+                result =
+                    this.controls(client) &&
+                    this.lease?.jdv?.socket === client.socket &&
+                    params.leaseRevision === this.leaseRevision
+                        ? publishJdvConsentResponse(
+                              jdvConsentDirectory(this.config.storage, this.manifest.generation),
+                              params,
+                          )
+                        : 'cancel';
+                break;
             case 'heartbeat':
                 if (this.lease?.client === client.id && this.lease.until >= Date.now()) {
                     this.renewLease();
