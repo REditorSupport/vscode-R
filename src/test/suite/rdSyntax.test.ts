@@ -148,16 +148,21 @@ suite('Rd syntax highlighting', () => {
         const rComment = "x <- 1 # it's 50% done";
         const rawString = 'y <- r"(50% done)"';
         const singleRawString = "w <- R'-[50% done]-'";
-        // tools::parse_Rd() treats this % as a comment too, so the string ends
-        // only at the quote on the next line.
+        // tools::parse_Rd() reads these % as comments too, but \dontrun{} is
+        // verbatim, so it ignores the quotes and the next section is fine. The
+        // grammar can't tell \dontrun{} apart, so % inside a string is left
+        // alone, as on main.
         const string = 'z <- "50% done"';
+        const singleString = "z2 <- '50% done'";
         const scopesAt = await tokenizeRd([
             '\\examples{',
             rComment,
             rawString,
             singleRawString,
+            '\\dontrun{',
             string,
-            '"',
+            singleString,
+            '}',
             '}',
             '\\seealso{Other examples}',
             '',
@@ -166,7 +171,8 @@ suite('Rd syntax highlighting', () => {
         assertNotComment(scopesAt, rComment, '% done');
         assertNotComment(scopesAt, rawString, '% done');
         assertNotComment(scopesAt, singleRawString, '% done');
-        assertComment(scopesAt, string, '% done');
+        assertNotComment(scopesAt, string, '% done');
+        assertNotComment(scopesAt, singleString, '% done');
         assertSection(scopesAt, '\\seealso{Other examples}', 'seealso');
     });
 

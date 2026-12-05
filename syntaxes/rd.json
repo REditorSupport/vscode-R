@@ -113,7 +113,7 @@
         }
     ],
     "injections" : {
-        "L:source.r.embedded - comment - string.quoted.double.raw - string.quoted.single.raw" : {
+        "L:source.r.embedded - comment - string" : {
             "patterns" : [
                 {
                     "include" : "#comment"
