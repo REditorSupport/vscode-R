@@ -115,9 +115,9 @@ export function parseToolConsentRequest(id: string, content: string): ToolConsen
 interface ConsentHold {
     /** Once offers held while this request is decided. */
     names: Set<string>;
-    /** Whether the answer is being published; a stop no longer ends the request then. */
+    /** Whether the answer is being published; a stop or R giving up no longer ends the request then. */
     publishing: boolean;
-    /** Whether a stop ended this request before it was answered. */
+    /** Whether a stop, or R giving up on the request, ended it before it was answered. */
     stopped: boolean;
 }
 
@@ -144,7 +144,8 @@ export class ToolConsentService {
             intervalMs: options.intervalMs,
             isEnabled: options.isEnabled,
             parseRequest: parseToolConsentRequest,
-            processRequest: (request, respond) => this.processRequest(request, respond),
+            processRequest: (request, respond, abandoned) =>
+                this.processRequest(request, respond, abandoned),
             undecided: 'cancel',
             publishResponse: options.publishResponse,
         });
@@ -175,11 +176,7 @@ export class ToolConsentService {
         // prompt has no effect. A request already publishing its answer keeps
         // the offer until that answer is recorded.
         for (const hold of this.holds) {
-            if (!hold.publishing) {
-                hold.stopped = true;
-                this.release(hold);
-                this.holds.delete(hold);
-            }
+            this.end(hold);
         }
         clearInterval(this.markerTimer);
         this.refreshJdvMarker();
@@ -227,6 +224,14 @@ export class ToolConsentService {
         return (this.options.sessionState.declinedPackages ??= new Set());
     }
 
+    /** Ends a request whose prompt is open: it gives up its once offer, and its later answer has no effect. */
+    private end(hold: ConsentHold): void {
+        if (!hold.publishing && this.holds.delete(hold)) {
+            hold.stopped = true;
+            this.release(hold);
+        }
+    }
+
     private release(hold: ConsentHold): void {
         for (const name of hold.names) {
             this.prompting.delete(name);
@@ -236,6 +241,7 @@ export class ToolConsentService {
     private async processRequest(
         request: ToolConsentRequest,
         respond: (response: ConsentResponse) => Promise<ConsentResponse>,
+        abandoned: AbortSignal,
     ): Promise<void> {
         const names = request.packages.map((item) => item.name);
         const once = request.policy === 'once';
@@ -266,9 +272,17 @@ export class ToolConsentService {
             this.prompting.add(name);
         }
         this.holds.add(hold);
+        // R gave up waiting, so another request may offer the package now. A
+        // notification cannot be closed, so its eventual answer is ignored.
+        const abandon = () => this.end(hold);
+        abandoned.addEventListener('abort', abandon, { once: true });
         let published: ConsentResponse = 'cancel';
         try {
             const choice = await this.decide(request, hold);
+            abandoned.removeEventListener('abort', abandon);
+            if (abandoned.aborted) {
+                return;
+            }
             hold.publishing = !hold.stopped;
             published = await respond(choice.response);
             // Don't ask again is kept only once R has the refusal it goes with.

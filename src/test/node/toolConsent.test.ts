@@ -633,6 +633,48 @@ suite('managed package consent bridge', () => {
         assert.strictEqual(broker.canPrompt(['jgd'], 'once'), true);
     });
 
+    test('a request R gave up on frees its once offer while its prompt stays open', async () => {
+        const finishers: ((value: ToolConsentChoice) => void)[] = [];
+        const broker = service(
+            () =>
+                new Promise<ToolConsentChoice>((resolve) => {
+                    finishers.push(resolve);
+                }),
+        );
+        await broker.start();
+        const stale = 'e'.repeat(32);
+        const request = await writeRequest(stale, 'once');
+        while (prompts.length === 0) {
+            await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+        // R's wait expires while the notification is still open, and another
+        // R process asks for the same package.
+        await fs.rm(request);
+        const retry = 'f'.repeat(32);
+        await writeRequest(retry, 'once');
+        const deadline = Date.now() + 3000;
+        while (prompts.length === 1 && Date.now() < deadline) {
+            await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+        assert.strictEqual(prompts.length, 2, 'The retry was not offered');
+        assert.strictEqual(prompts[1].id, retry);
+        // The stale notification is answered: it neither stores a preference
+        // nor frees the offer the retry holds.
+        finishers[0]('dontAskAgain');
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        assert.strictEqual(dismissed.size, 0);
+        assert.strictEqual(sessionState.promptedPackages.size, 0);
+        assert.ok(sessionState.promptingPackages?.has('jgd'));
+        assert.strictEqual(fsSync.existsSync(path.join(directory, `${stale}.response`)), false);
+        finishers[1]('install');
+        assert.strictEqual(
+            await waitForFile(path.join(directory, `${retry}.response`)),
+            'approve\n',
+        );
+        await settled();
+        assert.deepStrictEqual([...sessionState.promptedPackages], ['jgd']);
+    });
+
     test("stopping before Don't ask again is answered keeps no preference", async () => {
         let finishPrompt!: (value: ToolConsentChoice) => void;
         const broker = service(

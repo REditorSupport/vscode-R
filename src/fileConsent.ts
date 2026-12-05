@@ -21,10 +21,14 @@ export interface FileConsentServiceOptions<Request> {
     maxBytes: number;
     isEnabled: () => boolean;
     parseRequest: (id: string, content: string) => Request;
-    /** `respond` resolves to the response actually published, which can differ from the one given. */
+    /**
+     * `respond` resolves to the response actually published, which can differ from the one given.
+     * `abandoned` aborts once R removes the request while it is being decided.
+     */
     processRequest: (
         request: Request,
         respond: (response: ConsentResponse) => Promise<ConsentResponse>,
+        abandoned: AbortSignal,
     ) => Promise<void>;
     /** An external authority owns all responses, including cancellation. */
     publishResponse?: PublishConsentResponse;
@@ -41,6 +45,7 @@ export class FileConsentService<Request> {
     private timer: NodeJS.Timeout | undefined;
     private stopped = true;
     private readonly pending = new Map<string, Promise<void>>();
+    private readonly abandons = new Map<string, AbortController>();
     private readonly seen = new Set<string>();
     private readonly contents = new Map<string, string>();
     private readonly responses = new Map<string, Promise<ConsentResponse>>();
@@ -97,6 +102,14 @@ export class FileConsentService<Request> {
                 .filter((name) => this.options.requestName.test(name))
                 .map((name) => name.slice(0, -'.request'.length)),
         );
+        // R removes a request it stopped waiting for. Its decision is
+        // abandoned before new requests are processed, so a retry in this
+        // scan is not held back by the stale one.
+        for (const [id, abandon] of this.abandons) {
+            if (!present.has(id)) {
+                abandon.abort();
+            }
+        }
         for (const id of this.seen) {
             if (!present.has(id) && !this.pending.has(id)) {
                 this.seen.delete(id);
@@ -112,17 +125,20 @@ export class FileConsentService<Request> {
                 continue;
             }
             this.seen.add(id);
-            const work = this.processFile(id)
+            const abandon = new AbortController();
+            this.abandons.set(id, abandon);
+            const work = this.processFile(id, abandon.signal)
                 .catch(() => undefined)
                 .finally(() => {
                     this.pending.delete(id);
+                    this.abandons.delete(id);
                     this.contents.delete(id);
                 });
             this.pending.set(id, work);
         }
     }
 
-    private async processFile(id: string): Promise<void> {
+    private async processFile(id: string, abandoned: AbortSignal): Promise<void> {
         const requestPath = path.join(this.options.directory, `${id}.request`);
         const publish = this.options.publishResponse;
         let content: string;
@@ -144,10 +160,13 @@ export class FileConsentService<Request> {
                 return;
             }
             const request = this.options.parseRequest(id, content);
-            await this.options.processRequest(request, (response) =>
-                !this.stopped && this.options.isEnabled()
-                    ? publish(id, content, response)
-                    : Promise.resolve(this.undecided),
+            await this.options.processRequest(
+                request,
+                (response) =>
+                    !this.stopped && this.options.isEnabled()
+                        ? publish(id, content, response)
+                        : Promise.resolve(this.undecided),
+                abandoned,
             );
             return;
         }
@@ -168,7 +187,11 @@ export class FileConsentService<Request> {
             return;
         }
         try {
-            await this.options.processRequest(request, (response) => this.respond(id, response));
+            await this.options.processRequest(
+                request,
+                (response) => this.respond(id, response),
+                abandoned,
+            );
         } catch {
             await this.respond(id, this.undecided);
         }
