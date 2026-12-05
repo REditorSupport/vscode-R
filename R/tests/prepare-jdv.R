@@ -225,7 +225,7 @@ local({
     )
     .libPaths(c(user, .Library), include.site = FALSE)
     expected_paths <- .libPaths()
-    if (mode == "arrow") {
+    if (mode %in% c("arrow", "route_lost")) {
       install(valid, tool_library_path(tool_root))
     }
     if (mode == "old_loaded") {
@@ -285,7 +285,9 @@ local({
     }
     if (mode == "route_lost") {
       # The listener goes away while View() evaluates its argument, so jdv is
-      # not offered even though the route was there when View() began.
+      # neither offered nor loaded from the managed library, where a compatible
+      # version is already installed, even though the route was there when
+      # View() began.
       child <- responder(consent, "approve", log)
       View(
         local({

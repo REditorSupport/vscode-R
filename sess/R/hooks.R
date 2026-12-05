@@ -148,16 +148,16 @@ runtime_start <- function(
     }
     title_key <- paste(as.character(title), collapse = "\n")
     arrow <- .jdv_is_arrow(x)
+    # Load or install jdv only after the value passes the Arrow eligibility
+    # check, and while there is still a listener: evaluating x can take a while.
     if (
       (view_type %in% c("table", "list") || arrow) &&
         jdv_enabled &&
+        !is.null(.jdv_route_address()) &&
         (!arrow || requireNamespace("nanoarrow", quietly = TRUE))
     ) {
-      # Install jdv only after the value passes the Arrow eligibility check, and
-      # while there is still a listener: evaluating x can take a while.
       can_install <- is.null(.sess_env$view_owner) &&
-        !isTRUE(.sess_env$answering_request) &&
-        !is.null(.jdv_route_address())
+        !isTRUE(.sess_env$answering_request)
       if (
         .jdv_supported(prepare = prepare) ||
           (can_install && .jdv_supported(install = TRUE, prepare = prepare))
