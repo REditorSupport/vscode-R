@@ -3659,6 +3659,10 @@ cat("\n")`;
                     panels.length === 1 &&
                     /const documentGeneration = \d+/.test(panels[0].webview.html),
             );
+            // The agent answers a busy R before it checks control.
+            await until(
+                () => (agents[0] as unknown as { current?: unknown }).current === undefined,
+            );
             await other.connect({ claim: false });
             assert.strictEqual(await claimControl(other, { force: true }), true);
             const documentGeneration = Number(
