@@ -25,9 +25,9 @@ it in the vscode-R-managed tool library. The installed copy is loaded without
 changing the project's library paths. If an older jdv is already loaded,
 restart R before using a compatible copy. An unloaded older copy in a project
 library can be superseded by a compatible managed namespace for that R process.
-In R Interactive, if the connection to the session drops just as you choose
-**Don't ask again**, jdv is still not installed, but the choice may not be
-saved, so a later session can offer jdv again.
+In R Interactive, if R receives a **Don't ask again** refusal but the
+connection to the session drops before VS Code is told, jdv is not installed,
+but the choice is not saved, so a later session can offer jdv again.
 
 Opening a nested Workspace item uses the built-in viewer if jdv is unavailable.
 To use jdv for these items, first run `View()` on a table in the same R session.
