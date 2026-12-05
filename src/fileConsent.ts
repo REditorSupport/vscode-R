@@ -188,21 +188,25 @@ export class FileConsentService<Request> {
             });
             await this.setOwnerOnlyPermissions(temporaryPath, 0o600);
             const requestPath = path.join(this.options.directory, `${id}.request`);
-            // A decision is published only while this service may still answer:
-            // R remembers a decline, so one from a service that has lost control
-            // must not replace the answer of the one that took over.
-            let publish =
+            let current: string | undefined;
+            try {
+                current = fsSync.readFileSync(requestPath, 'utf8');
+            } catch {
+                // R stopped waiting and removed the request: nobody reads an
+                // answer now, and a decision the user made for it must not be
+                // kept as if R had received it.
+                await fs.rm(temporaryPath, { force: true });
+                return this.undecided;
+            }
+            // A decision is published only while this service may still answer,
+            // and only for the request the user saw: R remembers a decline, so
+            // one from a service that has lost control must not replace the
+            // answer of the one that took over.
+            const publish =
                 response === this.undecided ||
                 (!this.stopped &&
                     this.options.isEnabled() &&
-                    (response !== 'approve' || fsSync.existsSync(requestPath)));
-            if (publish && response === 'approve' && expectedContent !== undefined) {
-                try {
-                    publish = fsSync.readFileSync(requestPath, 'utf8') === expectedContent;
-                } catch {
-                    publish = false;
-                }
-            }
+                    (expectedContent === undefined || current === expectedContent));
             if (!publish) {
                 response = this.undecided;
                 await fs.writeFile(temporaryPath, `${response}\n`, {

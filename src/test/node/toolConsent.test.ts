@@ -511,6 +511,31 @@ suite('managed package consent bridge', () => {
         assert.ok(responseSeen);
     });
 
+    test("Don't ask again for a request R stopped waiting for keeps no preference", async () => {
+        let finishPrompt!: (value: ToolConsentChoice) => void;
+        const broker = service(
+            () =>
+                new Promise<ToolConsentChoice>((resolve) => {
+                    finishPrompt = resolve;
+                }),
+        );
+        await broker.start();
+        const id = 'c'.repeat(31) + 'd';
+        const request = await writeRequest(id, 'once');
+        while (prompts.length === 0) {
+            await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+        // R's wait expires and it removes its request while the prompt is open.
+        await fs.rm(request);
+        finishPrompt('dontAskAgain');
+        await settled();
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        assert.strictEqual(fsSync.existsSync(path.join(directory, `${id}.response`)), false);
+        assert.strictEqual(dismissed.size, 0);
+        assert.strictEqual(sessionState.promptedPackages.size, 0);
+        assert.strictEqual(broker.canPrompt(['jgd'], 'once'), true);
+    });
+
     test("stopping before Don't ask again is answered keeps no preference", async () => {
         let finishPrompt!: (value: ToolConsentChoice) => void;
         const broker = service(
