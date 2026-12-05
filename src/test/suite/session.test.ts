@@ -1886,6 +1886,38 @@ suite('Session Communication', () => {
         }
     }).timeout(10000);
 
+    test('tells a protocol 2 attach notification how to recover', async () => {
+        const showError = sandbox.stub(vscode.window, 'showErrorMessage');
+        const endpoint = await session.getGlobalPipePath();
+        const client = net.createConnection(endpoint);
+        try {
+            await new Promise<void>((resolve, reject) => {
+                client.once('connect', resolve);
+                client.once('error', reject);
+            });
+            // sess before protocol 3 sends attach as a notification without an id.
+            client.write(
+                JSON.stringify({
+                    jsonrpc: '2.0',
+                    method: 'attach',
+                    params: { protocol_version: 2, session_id: 'legacy-notification' },
+                }) + '\n',
+            );
+            await waitFor(() => showError.called);
+            assert.match(
+                String(showError.firstCall.args[0]),
+                /unsupported sess protocol version 2; this extension requires protocol version 3/,
+            );
+            assert.match(
+                String(showError.firstCall.args[0]),
+                /Restart R terminals that VS Code started/,
+            );
+            assert.notStrictEqual(session.activeSession?.sessionId, 'legacy-notification');
+        } finally {
+            client.destroy();
+        }
+    }).timeout(10000);
+
     test('rejects attach session paths that are not strings', async () => {
         const showError = sandbox.stub(vscode.window, 'showErrorMessage');
         const endpoint = await session.getGlobalPipePath();

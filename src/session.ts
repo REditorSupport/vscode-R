@@ -4046,6 +4046,14 @@ async function prepareNativeJdv(
     }
 }
 
+function unsupportedSessProtocol(protocolVersion: unknown): string {
+    const found = protocolVersion === undefined ? 'missing' : JSON.stringify(protocolVersion);
+    return (
+        `Cannot attach R session: unsupported sess protocol version ${found}; this extension requires protocol version ${SESS_PROTOCOL_VERSION}. ` +
+        'Restart R terminals that VS Code started; in other R consoles, update sess to a version that supports this protocol.'
+    );
+}
+
 async function handleAttach(message: Record<string, unknown>, socket: IpcSocket) {
     if (!isLiveSessionSocket(socket)) {
         socket.destroy();
@@ -4056,6 +4064,21 @@ async function handleAttach(message: Record<string, unknown>, socket: IpcSocket)
         void window.showErrorMessage(reason);
     };
     const id = message.id;
+    const legacyParams =
+        message.params && typeof message.params === 'object' && !Array.isArray(message.params)
+            ? (message.params as Record<string, unknown>)
+            : undefined;
+    if (
+        message.jsonrpc === '2.0' &&
+        id === undefined &&
+        legacyParams?.protocol_version !== undefined &&
+        legacyParams.protocol_version !== SESS_PROTOCOL_VERSION
+    ) {
+        // sess before protocol 3 sends attach as a notification without an id;
+        // tell its user how to recover instead of reporting a malformed request.
+        reject(unsupportedSessProtocol(legacyParams.protocol_version));
+        return;
+    }
     if (message.jsonrpc !== '2.0' || !isSessRequestId(id)) {
         reject('Cannot attach R session: expected a JSON-RPC 2.0 request with an id.');
         return;
@@ -4094,11 +4117,7 @@ async function handleAttach(message: Record<string, unknown>, socket: IpcSocket)
     }
     const autoActivate = autoActivateValue !== false;
     if (protocolVersion !== SESS_PROTOCOL_VERSION) {
-        const found = protocolVersion === undefined ? 'missing' : JSON.stringify(protocolVersion);
-        reject(
-            `Cannot attach R session: unsupported sess protocol version ${found}; this extension requires protocol version ${SESS_PROTOCOL_VERSION}. ` +
-                'Restart R terminals that VS Code started; in other R consoles, update sess to a version that supports this protocol.',
-        );
+        reject(unsupportedSessProtocol(protocolVersion));
         return;
     }
     if (!sessionId) {
