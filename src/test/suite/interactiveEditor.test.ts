@@ -1569,6 +1569,84 @@ suite('Interactive VS Code integration', function () {
             await vscode.commands.executeCommand('r.interactive.open', manifests[0]);
         }
     });
+    test('a takeover while the notebook is still opening closes this window’s jdv listener', async () => {
+        const id = randomUUID();
+        const config = JSON.parse(
+            fs.readFileSync(path.join(root, manifests[0].id, 'config.json'), 'utf8'),
+        ) as AgentConfig;
+        const agent = new SessionAgent({
+            ...config,
+            id,
+            generation: randomUUID(),
+            label: 'Takeover while opening',
+            storage: path.join(root, id),
+        });
+        const manifest = await agent.start();
+        const leaseAddress = () =>
+            (agent as unknown as { lease?: { jdv?: { address: string } } }).lease?.jdv?.address;
+        // Connecting claims control before the notebook opens; hold it there.
+        let release!: () => void;
+        const released = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+        let opening = false;
+        const execute = sinon.stub(vscode.commands, 'executeCommand').callThrough();
+        execute.withArgs('interactive.open').callsFake(async (...args: unknown[]) => {
+            opening = true;
+            await released;
+            return execute.wrappedMethod.apply(vscode.commands, args as [string, ...unknown[]]);
+        });
+        const other = new AgentClient(manifest);
+        let open: Thenable<unknown> | undefined;
+        try {
+            open = vscode.commands.executeCommand('r.interactive.open', manifest);
+            await until(() => opening);
+            const address = leaseAddress();
+            assert.ok(address, 'The opening window claims control with its jdv listener');
+            await other.connect({ claim: false });
+            assert.strictEqual(await claimControl(other, { force: true }), true);
+            const listening = () =>
+                new Promise<boolean>((resolve) => {
+                    const socket = net.createConnection(address);
+                    socket.once('connect', () => {
+                        socket.destroy();
+                        resolve(true);
+                    });
+                    socket.once('error', () => resolve(false));
+                });
+            const deadline = Date.now() + 5000;
+            while ((await listening()) && Date.now() < deadline) {
+                await new Promise((resolve) => setTimeout(resolve, 50));
+            }
+            assert.strictEqual(
+                await listening(),
+                false,
+                'A window that lost control keeps no jdv listener for the session',
+            );
+        } finally {
+            release();
+            await Promise.resolve(open).catch(() => undefined);
+            execute.restore();
+            other.close();
+            const notebook = vscode.workspace.notebookDocuments.find(
+                (doc) => doc.metadata.rSessionId === id,
+            );
+            if (notebook) {
+                await vscode.commands.executeCommand('r.interactive.detach', notebook.uri);
+                const edit = new vscode.WorkspaceEdit();
+                edit.set(notebook.uri, [
+                    vscode.NotebookEdit.updateNotebookMetadata({
+                        rSessionId: null,
+                        rGeneration: null,
+                    }),
+                ]);
+                await vscode.workspace.applyEdit(edit);
+                await until(() => !notebook.metadata.rSessionId);
+            }
+            await agent.close();
+            await vscode.commands.executeCommand('r.interactive.open', manifests[0]);
+        }
+    });
     test('restores native tabs with execution identities, outputs and draft positions intact', async () => {
         // Load the activated bundle's context/constructor, so execution routing and
         // command registration use the same module instances as the real extension.
