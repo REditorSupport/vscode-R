@@ -3633,6 +3633,76 @@ cat("\n")`;
         }
     });
 
+    test('an observing list viewer tells the user to take control', async () => {
+        await vscode.commands.executeCommand('r.interactive.open', manifests[0]);
+        const original = vscode.window.createWebviewPanel;
+        const panels: vscode.WebviewPanel[] = [];
+        const receivers: sinon.SinonSpy[] = [];
+        const posted: sinon.SinonSpy[] = [];
+        const create = sinon
+            .stub(vscode.window, 'createWebviewPanel')
+            .callsFake((type, title, column, options) => {
+                const panel = original(type, title, column, options);
+                panels.push(panel);
+                receivers.push(sinon.spy(panel.webview, 'onDidReceiveMessage'));
+                posted.push(sinon.spy(panel.webview, 'postMessage'));
+                return panel;
+            });
+        const other = new AgentClient(manifests[0]);
+        try {
+            await vscode.commands.executeCommand(
+                'r.runSelection',
+                'observed_view <- structure(list(table=data.frame(value=1:2)), class="test_list"); View(observed_view)',
+            );
+            await until(
+                () =>
+                    panels.length === 1 &&
+                    /const documentGeneration = \d+/.test(panels[0].webview.html),
+            );
+            await other.connect({ claim: false });
+            assert.strictEqual(await claimControl(other, { force: true }), true);
+            const documentGeneration = Number(
+                /const documentGeneration = (\d+)/.exec(panels[0].webview.html)?.[1],
+            );
+            await Promise.all(
+                receivers[0].getCalls().map((call) => {
+                    const receive = call.args[0] as (message: unknown) => unknown;
+                    return receive({
+                        message: 'listview/view',
+                        documentGeneration,
+                        requestId: 7,
+                        path: [],
+                        index: 1,
+                    });
+                }),
+            );
+            const reply = () =>
+                posted[0]
+                    .getCalls()
+                    .map((call) => call.args[0] as { message?: string; requestId?: number })
+                    .find(
+                        (message) =>
+                            message.message === 'listview/navigation' && message.requestId === 7,
+                    ) as { error?: string } | undefined;
+            await until(() => reply() !== undefined);
+            assert.match(reply()?.error ?? '', /Take control of this session to open this item/);
+            assert.strictEqual(panels.length, 1, 'An observer opens no viewer');
+        } finally {
+            other.close();
+            panels.forEach((panel) => {
+                panel.dispose();
+            });
+            receivers.forEach((receiver) => {
+                receiver.restore();
+            });
+            posted.forEach((spy) => {
+                spy.restore();
+            });
+            create.restore();
+            await vscode.commands.executeCommand('r.interactive.takeControl', manifests[0]);
+        }
+    });
+
     test('large native cells export their snapshot scope and open the full data viewer', async () => {
         await vscode.commands.executeCommand('r.interactive.open', manifests[0]);
         const notebook = vscode.workspace.notebookDocuments.find(
