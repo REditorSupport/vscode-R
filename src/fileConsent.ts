@@ -243,16 +243,6 @@ export class FileConsentService<Request> {
             });
             await this.setOwnerOnlyPermissions(temporaryPath, 0o600);
             const requestPath = path.join(this.options.directory, `${id}.request`);
-            let current: string | undefined;
-            try {
-                current = fsSync.readFileSync(requestPath, 'utf8');
-            } catch {
-                // R stopped waiting and removed the request: nobody reads an
-                // answer now, and a decision the user made for it must not be
-                // kept as if R had received it.
-                await fs.rm(temporaryPath, { force: true });
-                return this.undecided;
-            }
             // A decision is published only while this service may still answer,
             // and only for the request the user saw: R remembers a decline, so
             // one from a service that has lost control must not replace the
@@ -261,7 +251,8 @@ export class FileConsentService<Request> {
                 response === this.undecided ||
                 (!this.stopped &&
                     this.options.isEnabled() &&
-                    (expectedContent === undefined || current === expectedContent));
+                    (expectedContent === undefined ||
+                        requestFileMatches(requestPath, expectedContent)));
             if (!publish) {
                 response = this.undecided;
                 await fs.writeFile(temporaryPath, `${response}\n`, {
@@ -269,6 +260,13 @@ export class FileConsentService<Request> {
                     mode: 0o600,
                 });
                 await this.setOwnerOnlyPermissions(temporaryPath, 0o600);
+            }
+            if (!fsSync.existsSync(requestPath)) {
+                // R stopped waiting and removed the request: nobody reads an
+                // answer now, and a decision the user made for it must not be
+                // kept as if R had received it.
+                await fs.rm(temporaryPath, { force: true });
+                return this.undecided;
             }
             fsSync.renameSync(temporaryPath, finalPath);
             // R can read the answer from here on; the file already had these permissions.
@@ -285,5 +283,29 @@ export class FileConsentService<Request> {
         if (process.platform !== 'win32') {
             await fs.chmod(filePath, mode);
         }
+    }
+}
+
+/**
+ * Whether a request file still holds exactly `expected`. It reads one byte
+ * more than expected, so a replaced or extended request does not match, and
+ * never reads the rest of a file grown past that.
+ */
+export function requestFileMatches(filePath: string, expected: string): boolean {
+    const bytes = Buffer.from(expected, 'utf8');
+    const current = Buffer.alloc(bytes.length + 1);
+    let fd: number;
+    try {
+        fd = fsSync.openSync(filePath, 'r');
+    } catch {
+        return false;
+    }
+    try {
+        const length = fsSync.readSync(fd, current, 0, current.length, 0);
+        return current.subarray(0, length).equals(bytes);
+    } catch {
+        return false;
+    } finally {
+        fsSync.closeSync(fd);
     }
 }

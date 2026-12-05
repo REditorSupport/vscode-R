@@ -582,6 +582,38 @@ suite('managed package consent bridge', () => {
         }
     });
 
+    test('a request far past the size limit is answered without reading it whole', async function () {
+        // NTFS does not make a sparse file by extending it, so the request
+        // would take gigabytes of disk there.
+        if (process.platform === 'win32') {
+            this.skip();
+        }
+        const bridge = new FileConsentService<string>({
+            directory,
+            requestName: /^[a-z]+\.request$/,
+            maxBytes: 1024,
+            intervalMs: 5,
+            isEnabled: () => true,
+            parseRequest: (id) => id,
+            processRequest: () => Promise.reject(new Error('An oversized request is never parsed')),
+            undecided: 'cancel',
+        });
+        // Larger than Node reads into one buffer, so reading it whole fails.
+        const request = path.join(directory, 'huge.tmp');
+        await fs.writeFile(request, '');
+        await fs.truncate(request, 2 ** 31 + 1);
+        await fs.rename(request, path.join(directory, 'huge.request'));
+        await bridge.start();
+        try {
+            assert.strictEqual(
+                await waitForFile(path.join(directory, 'huge.response')),
+                'cancel\n',
+            );
+        } finally {
+            await bridge.stop();
+        }
+    });
+
     test("Don't ask again is kept only with the refusal R receives", async () => {
         let saved = 0;
         let responseSeen = false;

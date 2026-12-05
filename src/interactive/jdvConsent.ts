@@ -1,7 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { randomBytes } from 'node:crypto';
-import type { ConsentResponse } from '../fileConsent';
+import { requestFileMatches, type ConsentResponse } from '../fileConsent';
 import { parseToolConsentRequest } from '../toolConsent';
 
 export function jdvConsentDirectory(storage: string, generation: string): string {
@@ -29,16 +29,8 @@ export function publishJdvConsentResponse(
             return 'cancel';
         }
         fs.writeFileSync(temporary, `${response}\n`, { mode: 0o600, flag: 'wx' });
-        const expected = Buffer.from(content, 'utf8');
-        const current = Buffer.alloc(expected.length + 1);
-        const fd = fs.openSync(path.join(directory, `${id}.request`), 'r');
-        try {
-            const length = fs.readSync(fd, current);
-            if (!current.subarray(0, length).equals(expected)) {
-                return 'cancel';
-            }
-        } finally {
-            fs.closeSync(fd);
+        if (!requestFileMatches(path.join(directory, `${id}.request`), content)) {
+            return 'cancel';
         }
         // R removes both files once it stops waiting. Checking its request and
         // publishing an answer cannot be atomic with that cleanup.
