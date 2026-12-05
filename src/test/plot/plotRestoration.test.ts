@@ -1702,8 +1702,9 @@ suite('Standalone plot restoration', () => {
     /** How long one live httpgd evaluation may take, and when to log its timeline. */
     const evaluationTimeoutMs = 25000;
     const slowEvaluationMs = 5000;
-    /** Room for a slow first evaluation and the steps after it. */
-    const liveHttpgdTestTimeoutMs = 60000;
+    // Opening and drawing on the first httpgd device can exceed 25s on Windows CI.
+    const windowsStartupAllowanceMs = process.platform === 'win32' ? 60000 : 0;
+    const liveHttpgdTestTimeoutMs = 60000 + windowsStartupAllowanceMs;
 
     async function startHttpgdR(context: Mocha.Context) {
         try {
@@ -1795,9 +1796,7 @@ suite('Standalone plot restoration', () => {
                 });
             let line: string;
             try {
-                // R's first httpgd device and plot in a process can take
-                // several seconds on Windows, far longer than a transition
-                // inside the extension host, so allow more than the default.
+                const timeoutMs = evaluationTimeoutMs + (id === 1 ? windowsStartupAllowanceMs : 0);
                 line = await waitForValue(() => {
                     if (r.exitCode !== null || r.signalCode !== null) {
                         throw new Error(`R exited: ${errors}`);
@@ -1807,7 +1806,7 @@ suite('Standalone plot restoration', () => {
                     return start >= 0 && end >= 0
                         ? output.slice(start + marker.length, end)
                         : undefined;
-                }, evaluationTimeoutMs);
+                }, timeoutMs);
             } catch (error) {
                 throw new Error(`${(error as Error).message}\nDiagnostics: ${describe()}`, {
                     cause: error,
@@ -1846,7 +1845,7 @@ suite('Standalone plot restoration', () => {
             sandbox.stub(session, 'resolvePlotSession').returns(source);
             const first = await manager();
             const firstUrl = await evaluate(
-                'options(device=function(...) httpgd::hgd(silent=TRUE)); plot(1:10, main="FIRST DEVICE"); first_device <- dev.cur(); httpgd::hgd_url()',
+                'options(device=function(...) httpgd::hgd(silent=TRUE)); dev.new(); plot(1:10, main="FIRST DEVICE"); first_device <- dev.cur(); httpgd::hgd_url()',
             );
             await first.showHttpgdPlot(firstUrl, source);
             const viewer = first.httpgdManager.viewers[0];
@@ -1978,7 +1977,7 @@ suite('Standalone plot restoration', () => {
             source.host = os.hostname();
             const value = await manager();
             const first = await process.evaluate(
-                'options(device=function(...) httpgd::hgd(silent=TRUE)); plot(1:5, main="FIRST DEVICE"); first_device <- dev.cur(); httpgd::hgd_url()',
+                'options(device=function(...) httpgd::hgd(silent=TRUE)); dev.new(); plot(1:5, main="FIRST DEVICE"); first_device <- dev.cur(); httpgd::hgd_url()',
             );
             await value.showHttpgdPlot(first, source);
             viewer = value.httpgdManager.viewers[0];
