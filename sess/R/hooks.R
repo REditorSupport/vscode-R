@@ -156,8 +156,7 @@ runtime_start <- function(
         !is.null(.jdv_route_address()) &&
         (!arrow || requireNamespace("nanoarrow", quietly = TRUE))
     ) {
-      can_install <- is.null(.sess_env$view_owner) &&
-        !isTRUE(.sess_env$answering_request)
+      can_install <- is.null(.sess_env$view_owner) && !isTRUE(.sess_env$answering_request)
       if (
         .jdv_supported(prepare = prepare) ||
           (can_install && .jdv_supported(install = TRUE, prepare = prepare))
