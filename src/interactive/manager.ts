@@ -73,7 +73,7 @@ import {
 import { InteractiveInputFeatures } from './inputFeatures';
 import { createListAdapter, isJdvOutput, listRequest, queryJdvTablePage } from './jdvTable';
 import type { TreeAdapter } from '../jdvAdapter';
-import { acquireInteractiveJdvAddress, disposeInteractiveJdvHostOnControlLoss } from './jdvAddress';
+import { acquireInteractiveJdvAddress, watchInteractiveJdvHost } from './jdvAddress';
 
 interface InteractiveView {
     client: AgentClient;
@@ -1787,7 +1787,7 @@ export class InteractiveManager
     }
 
     private createClient(manifest: SessionManifest): AgentClient {
-        return new AgentClient(manifest, this.clientId, async (current) => {
+        const client = new AgentClient(manifest, this.clientId, async (current) => {
             if (current.status === 'exited' || current.status === 'stopping') {
                 throw new Error('The R session is unavailable.');
             }
@@ -1795,6 +1795,13 @@ export class InteractiveManager
             const address = await getJdvAddress(`${current.id}:${current.generation}`, hostKey);
             return { address, dispose: () => disposeJdvHost(hostKey, address) };
         });
+        const sessionId = `${manifest.id}:${manifest.generation}`;
+        const hostKey = interactiveJdvHostKey(manifest.id, manifest.generation);
+        watchInteractiveJdvHost(client, {
+            rowCount: (params) => applyJdvRowCount(sessionId, params),
+            disposeHost: () => disposeJdvHost(hostKey),
+        });
+        return client;
     }
 
     private registerTarget(client: AgentClient): session.Session {
@@ -1827,8 +1834,6 @@ export class InteractiveManager
     }
 
     private listen(view: InteractiveView, client: AgentClient): void {
-        const hostKey = interactiveJdvHostKey(client.manifest.id, client.manifest.generation);
-        let hadControl = client.control;
         client.on('event', (event: SessionEvent) => {
             if (view.client !== client) {
                 return;
@@ -1837,29 +1842,14 @@ export class InteractiveManager
                 .then(() => this.event(view, event))
                 .catch((error) => this.report(error));
         });
-        client.on('hint', (method: string, params: Record<string, unknown>) => {
-            if (view.client === client && method === 'jdv/rowCount') {
-                applyJdvRowCount(view.target.sessionId, params);
-            }
-        });
         client.on('activity', () => {
             if (view.client !== client) {
                 return;
-            }
-            const hasControl = client.control;
-            // A queued loss notice can precede a successful claim on this socket.
-            if (!client.claimingControl) {
-                disposeInteractiveJdvHostOnControlLoss(hadControl, hasControl, () =>
-                    disposeJdvHost(hostKey),
-                );
-                hadControl = hasControl;
             }
             this.updateStatus();
             this.changes.fire(undefined);
         });
         client.on('disconnect', () => {
-            disposeJdvHost(hostKey);
-            hadControl = false;
             if (view.client !== client || view.restarting) {
                 return;
             }

@@ -11,7 +11,10 @@ import { localEndpoint } from '../../interactive/transport';
 import { JsonLines } from '../../interactive/framing';
 import { SESS_PROTOCOL_VERSION } from '../../sessProtocol';
 import { SessBridge } from '../../interactive/backends/sessBridge';
-import { disposeInteractiveJdvHostOnControlLoss } from '../../interactive/jdvAddress';
+import {
+    disposeInteractiveJdvHostOnControlLoss,
+    watchInteractiveJdvHost,
+} from '../../interactive/jdvAddress';
 import { SessionAgent } from '../../interactive/agent';
 import { AgentClient } from '../../interactive/client';
 import { readSessionManifest } from '../../interactive/launcher';
@@ -1011,6 +1014,40 @@ suite('Interactive backend contract', function () {
             assert.ok(!JSON.stringify([observed, snapshot]).includes(address));
         } finally {
             observer.close();
+        }
+    });
+
+    test('a client watched from creation keeps jdv hints and control loss that precede its view', async () => {
+        const address = '/tmp/opening-jdv.sock';
+        const opening = new AgentClient(client.manifest, undefined, () =>
+            Promise.resolve({ address, dispose: () => undefined }),
+        );
+        const other = new AgentClient(client.manifest);
+        const rowCounts: Record<string, unknown>[] = [];
+        let disposed = 0;
+        // As the Interactive manager does, watch the client before it connects
+        // and claims: its notebook opens only afterwards.
+        watchInteractiveJdvHost(opening, {
+            rowCount: (params) => rowCounts.push(params),
+            disposeHost: () => {
+                disposed++;
+            },
+        });
+        try {
+            await opening.connect({ claim: false });
+            assert.strictEqual(await opening.claim(true), true);
+            const hint = { view: 'v1', generation: 1, nrow: 3, address };
+            backend.emit({ type: 'notification', method: 'jdv/rowCount', params: hint });
+            await until(() => rowCounts.length > 0);
+            assert.deepStrictEqual(rowCounts, [hint]);
+            await other.connect({ claim: false });
+            assert.strictEqual(await claimControl(other, { force: true }), true);
+            await until(() => disposed > 0);
+            assert.strictEqual(opening.control, false);
+            assert.strictEqual(disposed, 1);
+        } finally {
+            opening.close();
+            other.close();
         }
     });
 
