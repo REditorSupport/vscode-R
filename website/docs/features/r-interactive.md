@@ -256,6 +256,7 @@ Cleanup preserves distinct historical plots. Compression savings depend on the o
 - Persistence does not checkpoint R memory. An R crash, process termination, host reboot, or server logout policy can still end a session.
 - Native Interactive input drafts are not guaranteed to survive a full application exit. Save unfinished code in a source file before quitting.
 - VS Code's accessibility announcements can expose the selected custom MIME payload as JSON. The public renderer/controller API does not provide separate announcement text.
+- If another window takes control just after you open a data viewer from Workspace, a list view, or an inline table, and R is still finishing other work, the viewer can open in the window that took control instead. Close it there and open the item again from the window in control.
 - Widget frames use a fixed height, and an already-open native Interactive tab can retain its original title after renaming the session.
 - Local lifecycle tests and Linux tmux CI do not establish behavior for every Remote SSH connection or server-specific systemd/logout policy. Validate those on the intended host.
 

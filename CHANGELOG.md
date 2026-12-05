@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Compatibility and upgrade notes
+
+- Restart R sessions started before updating the extension, or they cannot reconnect. (#2014)
+- Reload VS Code windows still running an older extension version before they take control of an R Interactive session. (#2015)
+
 ## 3.4.0 - 2026-11-09
 
 ### Compatibility and upgrade notes

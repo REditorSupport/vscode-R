@@ -273,7 +273,7 @@ interactive_start <- function(config, managed = FALSE) {
 #' @param code R code to evaluate in the global environment.
 #' @param source Optional source-location metadata.
 #' @keywords internal
-interactive_execute <- function(id, code, source = NULL) {
+interactive_execute <- function(id, code, source = NULL, jdv_revision = NULL) {
   .sess_env$interactive_skip_task <- TRUE
   if (!isTRUE(.sess_env$interactive_connected)) {
     stop("No Interactive agent connected")
@@ -287,8 +287,17 @@ interactive_execute <- function(id, code, source = NULL) {
   if (exists(id, envir = .sess_env$interactive_seen, inherits = FALSE)) {
     stop("Execution identifier already evaluated; query the agent for its result")
   }
+  if (
+    !is.null(jdv_revision) &&
+      (!is.numeric(jdv_revision) || length(jdv_revision) != 1L || is.na(jdv_revision))
+  ) {
+    stop("Invalid jdv route revision")
+  }
   assign(id, TRUE, envir = .sess_env$interactive_seen)
   .sess_env$interactive_id <- id
+  # A viewer opened by this code needs the route the agent expected when it
+  # dispatched the code, or a later one; see .jdv_route_address().
+  .sess_env$interactive_jdv_revision <- jdv_revision
   .sess_env$interactive_plot_groups <- integer()
   on.exit(
     {
@@ -296,6 +305,7 @@ interactive_execute <- function(id, code, source = NULL) {
       # may have edited their data by reference (including failed executions).
       .sess_env$dataview_revision <- (.sess_env$dataview_revision %||% 0) + 1
       .sess_env$interactive_id <- NULL
+      .sess_env$interactive_jdv_revision <- NULL
       .interactive_plot_context()
     },
     add = TRUE

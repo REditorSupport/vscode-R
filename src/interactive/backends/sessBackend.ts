@@ -8,18 +8,20 @@ import {
     BackendCapabilities,
     BackendEvent,
     ClientReply,
+    type DispatchOptions,
     DispatchNotSentError,
     InputReply,
     InspectionRequest,
     ResizePlotRequest,
     SessionBackend,
     socketInspectionMethod,
+    VIEWER_OPENING_METHODS,
 } from '../backend';
 import { SessBridge } from './sessBridge';
 import { SessGraphics } from './sessGraphics';
 import { Arf } from './arf';
 import { rString } from './rCode';
-import { exposeInspectionExpression } from './arfInspection';
+import { exposeInspectionExpression, InspectionError } from './arfInspection';
 
 export interface SessOptions {
     frontend: 'r' | 'arf';
@@ -199,7 +201,10 @@ export class SessBackend implements SessionBackend {
             `${rString(this.options.library)}, ${rString(bootstrap)}, ${support}, managed=${this.ownership === 'managed' ? 'TRUE' : 'FALSE'})`;
         await this.frontend.bootstrap(code);
     }
-    async dispatch(submission: Submission, options?: { signal?: AbortSignal }): Promise<void> {
+    setJdvRoute(revision: number, address?: string): void {
+        this.bridge.setJdvRoute(revision, address);
+    }
+    async dispatch(submission: Submission, options?: DispatchOptions): Promise<void> {
         await this.startup;
         if (this.closed) {
             throw new Error('Backend is disposed');
@@ -209,7 +214,19 @@ export class SessBackend implements SessionBackend {
         this.stderrFlushed = false;
         this.outputDrained = false;
         try {
-            await this.frontend.dispatch(submission, options?.signal);
+            // A route that R failed to apply earlier is tried once more per dispatch.
+            // If sess stops answering while arf still runs cells, every cell then
+            // waits for the route request to time out (10 seconds) before it runs.
+            // A retry interval per failed revision would avoid repeating that wait.
+            let retry = true;
+            await this.frontend.dispatch(submission, options?.signal, {
+                pending: (signal) => {
+                    const pending = this.bridge.pendingJdvRoute(signal, retry);
+                    retry = false;
+                    return pending;
+                },
+                revision: () => this.bridge.jdvRouteRevision(),
+            });
         } catch (error) {
             if (error instanceof DispatchNotSentError) {
                 this.current = undefined;
@@ -221,12 +238,56 @@ export class SessBackend implements SessionBackend {
             this.finish(this.completion);
         }
     }
-    inspect(request: InspectionRequest): Promise<unknown> {
+    async inspect(request: InspectionRequest): Promise<unknown> {
+        if (VIEWER_OPENING_METHODS.has(request.method)) {
+            // These open a viewer at the route R has applied, so they first
+            // wait for R to apply the latest one. Over arf they run
+            // independently of the sess socket, and over the socket a route
+            // that R rejected would still leave the previous one in place.
+            // The wait counts towards the time the request has to start.
+            const startBy = request.startBy ?? Date.now() + (request.timeout ?? 5000);
+            request = { ...request, startBy };
+            await this.untilJdvRouteApplied(startBy);
+            if (Date.now() >= startBy) {
+                throw new InspectionError(
+                    'queue_timeout',
+                    `R inspection '${request.method}' waited for the jdv viewer route past its start deadline`,
+                );
+            }
+            // TODO: This is the last check before the request leaves the agent.
+            // A viewer open that then waits in R's queue still runs after another
+            // window takes control and R applies the new route, so it opens in
+            // that window. Carry the lease revision the request was accepted under
+            // to R, and have R open the viewer only while its route still matches.
+            if (request.current && !request.current()) {
+                throw new Error('Control of the session changed before the viewer could open');
+            }
+            if (!this.bridge.jdvRouteApplied()) {
+                // R may still hold the route of a window that lost control.
+                throw new Error('R has not applied the current jdv viewer route; try again');
+            }
+        }
         // An adopted session that does not publish the handlers keeps the socket,
         // as do the methods that are never published.
         return this.frontend.callsInspection() && !socketInspectionMethod(request.method)
             ? this.frontend.inspect(request)
             : this.bridge.request(request.method, request.params, request.timeout ?? 5000);
+    }
+    private async untilJdvRouteApplied(startBy: number): Promise<void> {
+        // A route that R failed to apply is tried once more per open.
+        let pending = this.bridge.pendingJdvRoute(undefined, true);
+        while (pending && Date.now() < startBy) {
+            let timer: NodeJS.Timeout | undefined;
+            const expired = new Promise<void>((resolve) => {
+                timer = setTimeout(resolve, startBy - Date.now());
+            });
+            try {
+                await Promise.race([pending, expired]);
+            } finally {
+                clearTimeout(timer);
+            }
+            pending = this.bridge.pendingJdvRoute();
+        }
     }
     replyInput(_reply: InputReply): Promise<void> {
         return Promise.reject(

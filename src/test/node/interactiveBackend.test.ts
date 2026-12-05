@@ -5,8 +5,16 @@ import * as path from 'path';
 import { randomUUID } from 'crypto';
 import { createServer } from 'http';
 import * as net from 'net';
+import * as sinon from 'sinon';
 import { spawn } from 'child_process';
 import { localEndpoint } from '../../interactive/transport';
+import { JsonLines } from '../../interactive/framing';
+import { SESS_PROTOCOL_VERSION } from '../../sessProtocol';
+import { SessBridge } from '../../interactive/backends/sessBridge';
+import {
+    disposeInteractiveJdvHostOnControlLoss,
+    watchInteractiveJdvHost,
+} from '../../interactive/jdvAddress';
 import { SessionAgent } from '../../interactive/agent';
 import { AgentClient } from '../../interactive/client';
 import { readSessionManifest } from '../../interactive/launcher';
@@ -22,6 +30,7 @@ import {
     BackendEvent,
     ClientReply,
     DispatchNotSentError,
+    type DispatchOptions,
     InspectionRequest,
     SessionBackend,
     StopRefusedError,
@@ -36,8 +45,23 @@ import {
 } from '../../interactive/backendRegistry';
 import { Arf } from '../../interactive/backends/arf';
 import { ARF_METHOD_NOT_FOUND, ArfRpcError } from '../../interactive/arf';
-import { INSPECTION_SELECTORS, inspectionFailure } from '../../interactive/backends/arfInspection';
+import {
+    INSPECTION_SELECTORS,
+    InspectionError,
+    inspectionFailure,
+} from '../../interactive/backends/arfInspection';
 import { SessBackend } from '../../interactive/backends/sessBackend';
+import { claimControl } from '../agentClaim';
+
+async function until(predicate: () => boolean): Promise<void> {
+    const deadline = Date.now() + 3000;
+    while (!predicate()) {
+        if (Date.now() > deadline) {
+            throw new Error('Timed out waiting for backend event');
+        }
+        await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+}
 
 class FakeBackend implements SessionBackend {
     readonly ownership = 'managed' as const;
@@ -71,7 +95,11 @@ class FakeBackend implements SessionBackend {
     }
     /** The cancellation signal of the latest dispatch. */
     signal?: AbortSignal;
-    dispatch(submission: Submission, options?: { signal?: AbortSignal }): Promise<void> {
+    jdvAddress?: string;
+    setJdvRoute(_revision: number, address?: string): void {
+        this.jdvAddress = address;
+    }
+    dispatch(submission: Submission, options?: DispatchOptions): Promise<void> {
         this.submissions.push(submission);
         this.signal = options?.signal;
         return this.dispatchResult();
@@ -185,15 +213,6 @@ suite('Interactive backend contract', function () {
         await agent?.close();
         fs.rmSync(root, { recursive: true, force: true });
     });
-    async function until(predicate: () => boolean): Promise<void> {
-        const deadline = Date.now() + 3000;
-        while (!predicate()) {
-            if (Date.now() > deadline) {
-                throw new Error('Timed out waiting for backend event');
-            }
-            await new Promise((resolve) => setTimeout(resolve, 5));
-        }
-    }
     async function submit(): Promise<string> {
         const id = randomUUID();
         await client.request('submit', { submission: { id, code: 'side_effect()' } });
@@ -582,6 +601,19 @@ suite('Interactive backend contract', function () {
         await stopSession(manifest, client.clientId);
         assert.strictEqual(stops, 1);
     });
+    test('stops from a second connection without revoking its window control', async () => {
+        let stops = 0;
+        backend.stopResult = async () => {
+            stops++;
+            const heartbeat = await client.request<{ control: boolean }>('heartbeat');
+            assert.strictEqual(heartbeat.control, true);
+            assert.strictEqual(client.control, true);
+            backend.emit({ type: 'exit', code: 0 });
+        };
+        await stopSession(client.manifest, client.clientId);
+        assert.strictEqual(stops, 1);
+    });
+
     test('overlapping Stop requests each receive the outcome of the one in flight', async () => {
         let refuse!: () => void;
         let stops = 0;
@@ -909,6 +941,297 @@ suite('Interactive backend contract', function () {
             next.close();
         }
     });
+    test('pushes the live lease address without persisting it', async () => {
+        const firstAddress = '/tmp/first-jdv.sock';
+        const nextAddress = '/tmp/next-jdv.sock';
+        let released = 0;
+        const next = new AgentClient(client.manifest, undefined, () =>
+            Promise.resolve({
+                address: nextAddress,
+                dispose: () => {
+                    released++;
+                },
+            }),
+        );
+        try {
+            assert.strictEqual(await claimControl(client, { jdvAddress: firstAddress }), true);
+            await next.connect();
+            assert.strictEqual(next.control, false);
+            assert.strictEqual(released, 1);
+            const id = await submit();
+            await until(() => backend.jdvAddress !== undefined);
+            assert.strictEqual(backend.jdvAddress, firstAddress);
+
+            // arf can still be opening its connection when ownership changes.
+            assert.strictEqual(await next.claim(true), true);
+            await until(() => !client.control);
+            assert.strictEqual(backend.jdvAddress, nextAddress);
+            const { manifest } = await next.snapshot();
+            assert.ok(!JSON.stringify(manifest).includes(nextAddress));
+            assert.ok(!JSON.stringify(await record(id)).includes(firstAddress));
+            assert.ok(!JSON.stringify(await record(id)).includes(nextAddress));
+
+            next.close();
+            await until(() => backend.jdvAddress === undefined);
+        } finally {
+            next.close();
+        }
+    });
+
+    test('sends jdv row-count hints live to the listener owner without journaling them', async () => {
+        const address = '/tmp/hinted-jdv.sock';
+        const observer = new AgentClient(client.manifest);
+        const received: { client: string; params: Record<string, unknown> }[] = [];
+        const observed: SessionEvent[] = [];
+        client.on('hint', (_method: string, params: Record<string, unknown>) =>
+            received.push({ client: 'controller', params }),
+        );
+        try {
+            await observer.connect({ claim: false });
+            observer.on('hint', (_method: string, params: Record<string, unknown>) =>
+                received.push({ client: 'observer', params }),
+            );
+            observer.on('event', (event: SessionEvent) => observed.push(event));
+            await observer.subscribe(0);
+            assert.strictEqual(await claimControl(client, { jdvAddress: address }), true);
+            const hint = { view: 'v1', generation: 1, nrow: 3 };
+            // A hint for a listener the lease no longer names is dropped.
+            backend.emit({
+                type: 'notification',
+                method: 'jdv/rowCount',
+                params: { ...hint, address: '/tmp/previous-jdv.sock' },
+            });
+            backend.emit({
+                type: 'notification',
+                method: 'jdv/rowCount',
+                params: { ...hint, address },
+            });
+            await until(() => received.length > 0);
+            assert.deepStrictEqual(received, [
+                { client: 'controller', params: { ...hint, address } },
+            ]);
+            const snapshot = await observer.snapshot();
+            assert.ok(!JSON.stringify([observed, snapshot]).includes(address));
+        } finally {
+            observer.close();
+        }
+    });
+
+    test('a client watched from creation keeps jdv hints and control loss that precede its view', async () => {
+        const address = '/tmp/opening-jdv.sock';
+        const opening = new AgentClient(client.manifest, undefined, () =>
+            Promise.resolve({ address, dispose: () => undefined }),
+        );
+        const other = new AgentClient(client.manifest);
+        const rowCounts: Record<string, unknown>[] = [];
+        let disposed = 0;
+        // As the Interactive manager does, watch the client before it connects
+        // and claims: its notebook opens only afterwards.
+        watchInteractiveJdvHost(opening, {
+            rowCount: (params) => rowCounts.push(params),
+            disposeHost: () => {
+                disposed++;
+            },
+        });
+        try {
+            await opening.connect({ claim: false });
+            assert.strictEqual(await opening.claim(true), true);
+            const hint = { view: 'v1', generation: 1, nrow: 3, address };
+            backend.emit({ type: 'notification', method: 'jdv/rowCount', params: hint });
+            await until(() => rowCounts.length > 0);
+            assert.deepStrictEqual(rowCounts, [hint]);
+            await other.connect({ claim: false });
+            assert.strictEqual(await claimControl(other, { force: true }), true);
+            await until(() => disposed > 0);
+            assert.strictEqual(opening.control, false);
+            assert.strictEqual(disposed, 1);
+        } finally {
+            opening.close();
+            other.close();
+        }
+    });
+
+    test('asks an editor without lease revisions to reload instead of taking control', async () => {
+        const address = '/tmp/current-jdv.sock';
+        assert.strictEqual(await claimControl(client, { jdvAddress: address }), true);
+        const legacy = new AgentClient(client.manifest);
+        try {
+            await legacy.connect({ claim: false });
+            await assert.rejects(
+                legacy.request('claim', { force: true, jdvAddress: '/tmp/legacy-jdv.sock' }),
+                /Reload the window/,
+            );
+            assert.strictEqual(client.control, true);
+            assert.strictEqual(backend.jdvAddress, address);
+        } finally {
+            legacy.close();
+        }
+    });
+
+    test('shares control by client ID and publishes the last registered listener', async () => {
+        const first = '/tmp/first-jdv.sock';
+        const second = '/tmp/second-jdv.sock';
+        const helper = new AgentClient(client.manifest, client.clientId);
+        const other = new AgentClient(client.manifest);
+        try {
+            assert.strictEqual(await claimControl(client, { jdvAddress: first }), true);
+            await helper.connect({ claim: false });
+            assert.strictEqual(
+                (await helper.request<{ control: boolean }>('heartbeat')).control,
+                true,
+            );
+            assert.strictEqual(await helper.claim(), true);
+            await submit();
+            await until(() => backend.jdvAddress !== undefined);
+            assert.strictEqual(backend.jdvAddress, first);
+            assert.strictEqual(client.control, true);
+
+            assert.strictEqual(await claimControl(helper, { jdvAddress: second }), true);
+            assert.strictEqual(backend.jdvAddress, second);
+            assert.strictEqual(client.control, true);
+            await helper.request('detach');
+            assert.strictEqual(
+                (await client.request<{ control: boolean }>('heartbeat')).control,
+                false,
+            );
+            assert.strictEqual(backend.jdvAddress, undefined);
+
+            await client.claim();
+            assert.strictEqual(await claimControl(helper, { jdvAddress: second }), true);
+            helper.close();
+            await until(() => backend.jdvAddress === undefined);
+            assert.strictEqual(
+                (await client.request<{ control: boolean }>('heartbeat')).control,
+                true,
+            );
+
+            await helper.connect();
+            await other.connect({ claim: false });
+            assert.strictEqual(await other.claim(true), true);
+            await until(() => !client.control && !helper.control);
+            assert.strictEqual(backend.jdvAddress, undefined);
+        } finally {
+            helper.close();
+            other.close();
+        }
+    });
+
+    test('clears the jdv route when the lease expires without more client requests', async () => {
+        const clock = sinon.useFakeTimers({
+            toFake: ['Date', 'setTimeout', 'clearTimeout'],
+            shouldClearNativeTimers: true,
+        });
+        try {
+            const address = '/tmp/expires-jdv.sock';
+            assert.strictEqual(await claimControl(client, { jdvAddress: address }), true);
+            assert.strictEqual(backend.jdvAddress, address);
+            await clock.tickAsync(60001);
+            assert.strictEqual(backend.jdvAddress, undefined);
+        } finally {
+            clock.restore();
+        }
+        await until(() => !client.control);
+    });
+
+    for (const lossFirst of [true, false]) {
+        test(`keeps the listener for the newest lease when control loss is delivered ${lossFirst ? 'before' : 'after'} claim success`, async () => {
+            const otherAddress = '/tmp/other-jdv.sock';
+            const candidateAddress = '/tmp/candidate-jdv.sock';
+            let disposed = false;
+            const dispose = () => {
+                disposed = true;
+            };
+            const candidate = new AgentClient(client.manifest, undefined, () =>
+                Promise.resolve({ address: candidateAddress, dispose }),
+            );
+            const other = new AgentClient(client.manifest);
+            try {
+                await candidate.connect();
+                assert.strictEqual(await candidate.claim(true), true);
+                disposed = false;
+                let hadControl = candidate.control;
+                candidate.on('activity', () => {
+                    if (!candidate.claimingControl) {
+                        disposeInteractiveJdvHostOnControlLoss(
+                            hadControl,
+                            candidate.control,
+                            dispose,
+                        );
+                        hadControl = candidate.control;
+                    }
+                });
+                await other.connect({ claim: false });
+                await claimControl(candidate, { force: true, jdvAddress: '/tmp/old-jdv.sock' });
+                const { socket } = candidate as unknown as { socket: net.Socket };
+                socket.pause();
+                const takeOther = () =>
+                    claimControl(other, { force: true, jdvAddress: otherAddress });
+                if (lossFirst) {
+                    await takeOther();
+                }
+                const leaseAddress = () =>
+                    (agent as unknown as { lease?: { jdv?: { address: string } } }).lease?.jdv
+                        ?.address;
+                const claim = candidate.claim(true);
+                // The agent has processed the claim while A's replies are held.
+                await until(() => leaseAddress() === candidateAddress);
+                if (!lossFirst) {
+                    await takeOther();
+                }
+                socket.resume();
+                const claimed = await claim;
+                if (lossFirst) {
+                    assert.strictEqual(claimed, true);
+                }
+                await until(() => candidate.control === lossFirst && disposed === !lossFirst);
+                assert.strictEqual(leaseAddress(), lossFirst ? candidateAddress : otherAddress);
+            } finally {
+                candidate.close();
+                other.close();
+            }
+        });
+    }
+
+    test('a claim whose reply times out reconnects with a live jdv listener', async () => {
+        const addresses: string[] = [];
+        const disposed: string[] = [];
+        const candidate = new AgentClient(client.manifest, undefined, () => {
+            const address = `/tmp/candidate-${addresses.length}-jdv.sock`;
+            addresses.push(address);
+            return Promise.resolve({
+                address,
+                dispose: () => {
+                    disposed.push(address);
+                },
+            });
+        });
+        const routes: (string | undefined)[] = [];
+        const setJdvRoute = backend.setJdvRoute.bind(backend);
+        backend.setJdvRoute = (revision, address) => {
+            routes.push(address);
+            setJdvRoute(revision, address);
+        };
+        try {
+            await candidate.connect({ claim: false });
+            const { socket } = candidate as unknown as { socket: net.Socket };
+            socket.pause();
+            const disconnected = new Promise((resolve) => candidate.once('disconnect', resolve));
+            // The agent registers the listener, but its reply is not read in time.
+            await assert.rejects(candidate.claim(true, 300), /timed out/);
+            // The agent accepted the claim; only its reply was lost.
+            assert.ok(routes.includes(addresses[0]));
+            await disconnected;
+            assert.deepStrictEqual(disposed, [addresses[0]]);
+            await until(() => backend.jdvAddress === undefined);
+
+            await candidate.connect();
+            assert.strictEqual(candidate.control, true);
+            assert.strictEqual(backend.jdvAddress, addresses[1]);
+        } finally {
+            candidate.close();
+        }
+    });
+
     test('observer requests and stale generations cannot invoke the backend', async () => {
         const observer = new AgentClient(client.manifest);
         await observer.connect();
@@ -965,6 +1288,10 @@ suite('Interactive backend contract', function () {
                 requests.map((request) => request.method),
                 ['jdv_handle_request', 'jdv_handle_close'],
             );
+            // Only a viewer open lapses when control moves; reading does not.
+            assert.strictEqual(requests[0].current, undefined);
+            await client.request('inspect', { method: 'workspace_view', params: { name: 'x' } });
+            assert.strictEqual(requests[2].current?.(), true);
         } finally {
             observer.close();
         }
@@ -1271,6 +1598,8 @@ suite('Interactive backend contract', function () {
         calls: Record<string, unknown>[];
         /** Methods requested over HTTP and, prefixed with `attach:`, over attach connections. */
         methods: string[];
+        /** The code of each evaluate request on an attach connection. */
+        evaluated: string[];
         /**
          * Serve another arf from now on, as a socket path reused by a new
          * session would. Open connections close unless `keepConnections`.
@@ -1287,6 +1616,7 @@ suite('Interactive backend contract', function () {
     }> {
         const calls: Record<string, unknown>[] = [];
         const methods: string[] = [];
+        const evaluated: string[] = [];
         let sessionId = 'fake';
         const http = createServer((request, response) => {
             let body = '';
@@ -1353,6 +1683,11 @@ suite('Interactive backend contract', function () {
                     } else {
                         const method = String(message.method);
                         methods.push(`attach:${method}`);
+                        if (method === 'evaluate') {
+                            evaluated.push(
+                                String((message.params as Record<string, unknown>).code),
+                            );
+                        }
                         const result =
                             method === 'session' ? sessionMetadata?.() : { status: 'ok' };
                         socket.write(
@@ -1385,6 +1720,7 @@ suite('Interactive backend contract', function () {
             endpoint,
             calls,
             methods,
+            evaluated,
             replace: (id, keepConnections = false) => {
                 sessionId = id;
                 if (!keepConnections) {
@@ -1416,6 +1752,7 @@ suite('Interactive backend contract', function () {
         arf: Awaited<ReturnType<typeof fakeAttachedArf>>;
         calls: Record<string, unknown>[];
         methods: string[];
+        evaluated: string[];
         close(): Promise<void>;
     }> {
         const arf = await fakeAttachedArf(handlerApi, sessionMetadata, answer);
@@ -1435,6 +1772,7 @@ suite('Interactive backend contract', function () {
             arf,
             calls: arf.calls,
             methods: arf.methods,
+            evaluated: arf.evaluated,
             close: async () => {
                 await adapter.dispose();
                 await arf.close();
@@ -1766,6 +2104,108 @@ suite('Interactive backend contract', function () {
         assert.strictEqual(requests.length, 2);
     });
 
+    test('viewer opens over arf wait for the jdv route within their start deadline', async () => {
+        const requests: InspectionRequest[] = [];
+        let route: { promise: Promise<void>; resolve(): void } | undefined;
+        const backend = sessBackend('managed');
+        const internals = backend as unknown as { frontend: unknown; bridge: unknown };
+        const bridge = internals.bridge as { dispose(): void };
+        internals.frontend = {
+            callsInspection: () => true,
+            inspect: (request: InspectionRequest) => {
+                requests.push(request);
+                return Promise.resolve('opened');
+            },
+            dispose: () => undefined,
+        };
+        let routeAccepted = true;
+        internals.bridge = {
+            pendingJdvRoute: () => route?.promise,
+            jdvRouteApplied: () => route === undefined && routeAccepted,
+            request: (method: InspectionRequest['method']) => {
+                requests.push({ method, params: {} });
+                return Promise.resolve('opened');
+            },
+            dispose: () => bridge.dispose(),
+        };
+        const pendingRoute = () => {
+            let resolve!: () => void;
+            const promise = new Promise<void>((done) => (resolve = done));
+            route = {
+                promise,
+                resolve: () => {
+                    route = undefined;
+                    resolve();
+                },
+            };
+            return route;
+        };
+        try {
+            for (const method of [
+                'workspace_view',
+                'listview_view',
+                'listview_navigate',
+                'jdv_open_viewer',
+            ] as const) {
+                const applied = pendingRoute();
+                const opened = backend.inspect({ method, params: {}, timeout: 1000 });
+                await new Promise((resolve) => setTimeout(resolve, 50));
+                assert.strictEqual(requests.length, 0, method);
+                applied.resolve();
+                assert.strictEqual(await opened, 'opened');
+                const sent = requests.pop()!;
+                assert.strictEqual(sent.method, method);
+                if (method !== 'jdv_open_viewer') {
+                    // arf gets only what is left of the start deadline.
+                    assert.ok(sent.startBy !== undefined && sent.startBy - Date.now() < 1000);
+                }
+            }
+
+            // A route acknowledged after the deadline does not open a late viewer.
+            pendingRoute();
+            await assert.rejects(
+                backend.inspect({ method: 'workspace_view', params: {}, timeout: 100 }),
+                (error: unknown) =>
+                    error instanceof InspectionError && error.kind === 'queue_timeout',
+            );
+            route!.resolve();
+
+            // Nor does a request whose window lost control while it waited.
+            let current = true;
+            const applied = pendingRoute();
+            const moved = backend.inspect({
+                method: 'listview_view',
+                params: {},
+                timeout: 1000,
+                current: () => current,
+            });
+            current = false;
+            applied.resolve();
+            await assert.rejects(moved, /Control of the session changed/);
+            assert.strictEqual(requests.length, 0);
+
+            // A route that R rejected leaves the previous one in place, so no
+            // viewer opens, even over the sess socket.
+            routeAccepted = false;
+            await assert.rejects(
+                backend.inspect({ method: 'jdv_open_viewer', params: {}, timeout: 1000 }),
+                /has not applied the current jdv viewer route/,
+            );
+            assert.strictEqual(requests.length, 0);
+            routeAccepted = true;
+
+            // Other inspections do not wait for the route.
+            pendingRoute();
+            assert.strictEqual(
+                await backend.inspect({ method: 'workspace', params: {} }),
+                'opened',
+            );
+            route!.resolve();
+        } finally {
+            await backend.dispose();
+        }
+    });
+
     /** Stands in for the adopted R process, which Stop must never terminate. */
     async function standIn(): Promise<{ pid: number; alive(): boolean; end(): void }> {
         const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], {
@@ -1899,6 +2339,140 @@ suite('Interactive backend contract', function () {
             await session.close();
         }
     });
+    test('waits for the latest jdv route before writing to arf and resends on sess reconnect', async () => {
+        let execution = 0;
+        const session = await adopt({}, undefined, (method) =>
+            method === 'evaluate'
+                ? { result: { status: 'ok', execution_id: ++execution } }
+                : undefined,
+        );
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'r-jdv-route-'));
+        let disconnected = false;
+        const bridge = new SessBridge(
+            directory,
+            'route-test',
+            (event) => {
+                disconnected ||= event.type === 'unavailable';
+            },
+            () => {},
+            () => {},
+        );
+        const sockets: net.Socket[] = [];
+        const attach = () => {
+            const socket = net.createConnection(bridge.endpoint);
+            sockets.push(socket);
+            const messages: Record<string, unknown>[] = [];
+            const parser = new JsonLines((message) => messages.push(message));
+            socket.on('data', (chunk: Buffer) => parser.push(chunk));
+            const send = (message: Record<string, unknown>) =>
+                socket.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
+            send({
+                id: 'attach',
+                method: 'attach',
+                params: {
+                    protocol_version: SESS_PROTOCOL_VERSION,
+                    interactive_token: 'route-test',
+                    session_id: 'r',
+                },
+            });
+            return {
+                socket,
+                messages,
+                ack: (request: Record<string, unknown>) => send({ id: request.id, result: true }),
+            };
+        };
+        const evaluations = () =>
+            session.methods.filter((method) => method.endsWith('evaluate')).length;
+        try {
+            await bridge.start();
+            bridge.setJdvRoute(1, '/tmp/first.sock');
+            const r = attach();
+            await until(() => r.messages.length === 2);
+            assert.deepStrictEqual(r.messages[1]?.params, {
+                revision: 1,
+                address: '/tmp/first.sock',
+            });
+            const before = evaluations();
+            let checkedRoute = 0;
+            const route = (retry = false) => ({
+                pending: (signal?: AbortSignal) => {
+                    checkedRoute++;
+                    return bridge.pendingJdvRoute(signal, retry);
+                },
+                revision: () => bridge.jdvRouteRevision(),
+            });
+            const queued = randomUUID();
+            const submitted = session.adapter.dispatch(
+                { id: queued, code: 'queued()' },
+                undefined,
+                route(),
+            );
+            await until(() => checkedRoute === 1);
+            bridge.setJdvRoute(2, '/tmp/second.sock');
+            await until(() => r.messages.length === 3);
+            r.ack(r.messages[1]);
+            await until(() => checkedRoute === 2);
+            assert.strictEqual(evaluations(), before);
+            r.ack(r.messages[2]);
+            await submitted;
+            session.adapter.finished(queued);
+            assert.strictEqual(evaluations(), before + 1);
+            assert.match(session.evaluated.at(-1)!, /, jdv_revision=2\)$/);
+
+            // A route that R rejects does not hold code back: the code carries
+            // the revision, so R does not open a viewer at an older route.
+            bridge.setJdvRoute(3, '/tmp/rejected.sock');
+            await until(() => r.messages.length === 4);
+            r.socket.write(
+                JSON.stringify({
+                    jsonrpc: '2.0',
+                    id: r.messages[3].id,
+                    error: { code: -32000, message: 'Invalid jdv listener address' },
+                }) + '\n',
+            );
+            const next = randomUUID();
+            await session.adapter.dispatch({ id: next, code: 'next()' }, undefined, route());
+            session.adapter.finished(next);
+            assert.strictEqual(evaluations(), before + 2);
+            assert.match(session.evaluated.at(-1)!, /, jdv_revision=3\)$/);
+            assert.strictEqual(bridge.jdvRouteApplied(), false);
+            // The next dispatch tries the failed route once more.
+            const retried = session.adapter.dispatch(
+                { id: randomUUID(), code: 'retried()' },
+                undefined,
+                route(true),
+            );
+            await until(() => r.messages.length === 5);
+            assert.deepStrictEqual(r.messages[4]?.params, {
+                revision: 3,
+                address: '/tmp/rejected.sock',
+            });
+            r.ack(r.messages[4]);
+            await retried;
+            assert.strictEqual(bridge.jdvRouteApplied(), true);
+
+            bridge.setJdvRoute(4);
+            await until(() => r.messages.length === 6);
+            assert.deepStrictEqual(r.messages[5]?.params, { revision: 4 });
+            r.ack(r.messages[5]);
+            await bridge.pendingJdvRoute();
+            r.socket.destroy();
+            await until(() => disconnected);
+            const reconnected = attach();
+            await until(() => reconnected.messages.length === 2);
+            assert.deepStrictEqual(reconnected.messages[1]?.params, { revision: 4 });
+            reconnected.ack(reconnected.messages[1]);
+            await bridge.pendingJdvRoute();
+        } finally {
+            for (const socket of sockets) {
+                socket.destroy();
+            }
+            bridge.dispose();
+            fs.rmSync(directory, { recursive: true, force: true });
+            await session.close();
+        }
+    });
+
     test('an adopted execution is interrupted on the connection that started it', async () => {
         const session = await adopt({}, undefined, (method) =>
             method === 'evaluate' ? { result: { status: 'ok', execution_id: 7 } } : undefined,

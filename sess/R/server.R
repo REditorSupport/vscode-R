@@ -197,7 +197,7 @@ connect <- function(
       return(FALSE)
     }
 
-    .sess_env$attach_jdv <- acknowledgement$jdv
+    .set_jdv_route(acknowledgement$jdv)
     if (is.na(use_rstudioapi)) {
       use_rstudioapi <- TRUE
     }
@@ -521,7 +521,7 @@ connect <- function(
   settings <- .sess_env$reconnect
   .sess_env$attaching_generation <- NULL
   .sess_env$reconnect <- NULL
-  .sess_env$attach_jdv <- NULL
+  .set_jdv_route(NULL)
   .sess_env$con <- NULL
   .sess_env$transport_generation <- if (is.null(.sess_env$transport_generation)) {
     1L
@@ -669,6 +669,11 @@ connect <- function(
   }
 }
 
+# Both the terminal attach reply and Interactive route updates feed the next open.
+.set_jdv_route <- function(jdv) {
+  .sess_env$attach_jdv <- jdv
+}
+
 #' Poll the IPC connection for incoming messages (internal)
 #'
 #' Runs as a recurring later callback; dispatches NDJSON messages from vscode.
@@ -753,6 +758,16 @@ dispatch_message <- function(line) {
         "hover" = function(p) handle_hover(p$expr),
         "completion" = function(p) handle_complete(p$expr, p$trigger),
         "plot_latest" = function(p) handle_plot_latest(p),
+        "jdv_route" = function(p) {
+          if (!is.null(p$address) && !.ipc_json_string(p$address)) {
+            stop("Invalid jdv listener address")
+          }
+          if (!is.numeric(p$revision) || length(p$revision) != 1L || is.na(p$revision)) {
+            stop("Invalid jdv route revision")
+          }
+          .set_jdv_route(list(address = p$address, revision = p$revision))
+          TRUE
+        },
         "jdv_handle_request" = function(p) handle_jdv_request(p),
         "jdv_handle_close" = function(p) handle_jdv_handle_close(p),
         "jdv_open_viewer" = function(p) handle_jdv_open_viewer(p)

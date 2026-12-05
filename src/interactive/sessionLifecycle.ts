@@ -55,7 +55,7 @@ export async function stopSession(manifest: SessionManifest, clientId: string): 
         if (unavailable) {
             throw new Error(unavailable);
         }
-        if (!(await client.request<boolean>('claim', {}, 1500))) {
+        if (!(await client.claim(false, 1500))) {
             throw new Error(
                 'Controlled by another window. Use Take Control of Interactive Session before retrying.',
             );

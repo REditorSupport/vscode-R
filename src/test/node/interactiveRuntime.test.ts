@@ -5,6 +5,8 @@ import * as path from 'path';
 import { execFile, spawn } from 'child_process';
 import { promisify, stripVTControlCharacters } from 'util';
 import { randomUUID } from 'crypto';
+import { DatabaseSync } from 'node:sqlite';
+import { disposeInteractiveJdvHostOnControlLoss } from '../../interactive/jdvAddress';
 import { arfRequest, discoverArf, probeArfSession } from '../../interactive/arf';
 import { SessionAgent } from '../../interactive/agentMain';
 import { AgentClient } from '../../interactive/client';
@@ -30,6 +32,7 @@ import {
     listRequest,
     queryJdvTablePage,
 } from '../../interactive/jdvTable';
+import { claimControl } from '../agentClaim';
 
 const run = promisify(execFile);
 const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
@@ -45,6 +48,7 @@ suite('Interactive real R runtime', function () {
     let client: AgentClient;
     let manifest: SessionManifest;
     let events: SessionEvent[];
+    let historyDirectory: string;
 
     suiteSetup(async () => {
         temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'r-interactive-runtime-'));
@@ -100,7 +104,18 @@ suite('Interactive real R runtime', function () {
             maxJournalBytes: 16 * 1024 * 1024,
         };
         agent = new SessionAgent(config);
-        manifest = await agent.start();
+        historyDirectory = path.join(temporary, 'arf-history', id);
+        const previousHistoryDirectory = process.env.ARF_HISTORY_DIR;
+        process.env.ARF_HISTORY_DIR = historyDirectory;
+        try {
+            manifest = await agent.start();
+        } finally {
+            if (previousHistoryDirectory === undefined) {
+                delete process.env.ARF_HISTORY_DIR;
+            } else {
+                process.env.ARF_HISTORY_DIR = previousHistoryDirectory;
+            }
+        }
         client = new AgentClient(manifest);
         await client.connect();
         client.on('event', (event: SessionEvent) => events.push(event));
@@ -220,21 +235,8 @@ suite('Interactive real R runtime', function () {
             viewTracking: () => undefined,
             disconnected: (_peer, reason) => rejectOpen(new Error(reason)),
         });
-        const onEvent = (event: SessionEvent): void => {
-            if (event.type !== 'clientRequest' || event.data.method !== 'jdv/address') {
-                return;
-            }
-            void client
-                .request('clientReply', {
-                    id: event.data.id,
-                    result: { address: host.address },
-                })
-                .catch((error) =>
-                    rejectOpen(error instanceof Error ? error : new Error(String(error))),
-                );
-        };
-        client.on('event', onEvent);
         try {
+            assert.strictEqual(await claimControl(client, { jdvAddress: host.address }), true);
             // Repeated strings keep the R fixture small while its encoded page exceeds the byte budget.
             const id = await submit(
                 'utils::View(data.frame(a = 1:300, b = rep(letters, length.out = 300), c = rep(strrep("x", 12000), 300), d = rep(strrep("y", 12000), 300)), "interactive jdv test")',
@@ -300,7 +302,7 @@ suite('Interactive real R runtime', function () {
                 assert.strictEqual(column.data.values[0], (index === 0 ? 'x' : 'y').repeat(12000));
             }
         } finally {
-            client.off('event', onEvent);
+            await claimControl(client).catch(() => undefined);
             host.dispose();
         }
     });
@@ -869,16 +871,12 @@ sess::display("display-${cell}", "text/plain"); cat("stderr-${cell}\\n", file=st
             viewTracking: () => undefined,
             disconnected: () => undefined,
         });
-        const onEvent = (event: SessionEvent): void => {
-            if (event.type === 'clientRequest' && event.data.method === 'jdv/address') {
-                void client.request('clientReply', {
-                    id: event.data.id,
-                    result: { address: host.address },
-                });
-            }
-        };
-        client.on('event', onEvent);
+        const hints: { method: string; params: Record<string, unknown> }[] = [];
+        client.on('hint', (method: string, params: Record<string, unknown>) =>
+            hints.push({ method, params }),
+        );
         try {
+            assert.strictEqual(await claimControl(client, { jdvAddress: host.address }), true);
             const source = sized
                 ? 'arrow::Table$create(data.frame(a=1:3))'
                 : 'nanoarrow::as_nanoarrow_array_stream(data.frame(a=1:3))';
@@ -888,17 +886,33 @@ sess::display("display-${cell}", "text/plain"); cat("stderr-${cell}\\n", file=st
             const { peer, params } = opened[0];
             assert.strictEqual(params.access, 'sequential');
             assert.strictEqual(params.nrow, null);
-            const hints = events.filter(
-                (event) => event.type === 'notification' && event.data.method === 'jdv/rowCount',
-            );
-            assert.strictEqual(hints.length, sized ? 1 : 0);
             if (sized) {
-                assert.deepStrictEqual(hints[0].data.params, {
-                    view: params.view,
-                    generation: params.generation,
-                    nrow: 3,
-                    address: host.address,
-                });
+                await until(() => hints.length > 0);
+                assert.deepStrictEqual(hints, [
+                    {
+                        method: 'jdv/rowCount',
+                        params: {
+                            view: params.view,
+                            generation: params.generation,
+                            nrow: 3,
+                            address: host.address,
+                        },
+                    },
+                ]);
+            } else {
+                assert.deepStrictEqual(hints, []);
+            }
+            // The hint is live only: neither the delivered events nor the
+            // journal files keep the listener address.
+            assert.ok(!JSON.stringify(events).includes(host.address));
+            const storage = path.join(root, manifest.id, manifest.generation);
+            const journals = fs.readdirSync(storage).filter((file) => file.endsWith('.jsonl'));
+            assert.ok(journals.length > 0);
+            for (const name of journals) {
+                assert.ok(
+                    !fs.readFileSync(path.join(storage, name), 'utf8').includes(host.address),
+                    `${name} contains the jdv listener address`,
+                );
             }
             const page = await peer.requestWithBody('stream/next', {
                 view: params.view,
@@ -909,7 +923,7 @@ sess::display("display-${cell}", "text/plain"); cat("stderr-${cell}\\n", file=st
             assert.strictEqual((page.result as JsonObject).done, false);
             assert.ok(page.body);
         } finally {
-            client.off('event', onEvent);
+            await claimControl(client).catch(() => undefined);
             host.dispose();
         }
     });
@@ -1158,6 +1172,7 @@ huge`);
             disconnected: () => undefined,
         });
         try {
+            assert.strictEqual(await claimControl(client, { jdvAddress: host.address }), true);
             const id = await submit('opened <- list(a=1, df=data.frame(z=1:3)); opened');
             assert.strictEqual((await finished(id)).state, 'success');
             const output = events.find(
@@ -1170,7 +1185,6 @@ huge`);
                     handle_id: output.data.handleId,
                     path: [{ type: 'index', index: 2 }],
                     title: 'Cell: List$df',
-                    address: host.address,
                 },
             });
             assert.strictEqual(viewer as unknown, true);
@@ -1208,25 +1222,22 @@ huge`);
         };
         const first = await createHost('first');
         const second = await createHost('second');
-        // Each client answers `jdv/address` with its own listener; the agent accepts
-        // only the controller's reply.
-        const answer =
-            (agentClient: AgentClient, host: JdvHost) =>
-            (event: SessionEvent): void => {
-                if (event.type === 'clientRequest' && event.data.method === 'jdv/address') {
-                    void agentClient
-                        .request('clientReply', {
-                            id: event.data.id,
-                            result: { address: host.address },
-                        })
-                        .catch(() => undefined);
-                }
-            };
-        client.on('event', answer(client, first));
-        const observer = new AgentClient(manifest);
+        const observer = new AgentClient(manifest, undefined, () =>
+            Promise.resolve({ address: second.address, dispose: () => undefined }),
+        );
+        const gate = path.join(root, `jdv-handoff-${randomUUID()}`);
+        let hadControl = client.control;
+        const disposeOnControlLoss = () => {
+            disposeInteractiveJdvHostOnControlLoss(hadControl, client.control, () =>
+                first.dispose(),
+            );
+            hadControl = client.control;
+        };
+        client.on('activity', disposeOnControlLoss);
         try {
+            assert.strictEqual(await claimControl(client, { jdvAddress: first.address }), true);
             await observer.connect();
-            observer.on('event', answer(observer, second));
+            assert.strictEqual(observer.control, false);
             await observer.subscribe(0);
             const id = await submit(
                 'controlled <- list(df = data.frame(z = 1:3)); utils::View(controlled$df, "before handoff"); controlled',
@@ -1238,32 +1249,102 @@ huge`);
             );
             assert.ok(output);
 
-            // The first view after each handoff goes to the new controller, both
-            // from View() in a cell and from an inline output.
-            assert.strictEqual(await observer.request('claim', { force: true }), true);
-            const viewed = randomUUID();
-            await observer.request('submit', {
-                submission: { id: viewed, code: 'utils::View(controlled$df, "after handoff")' },
-            });
-            assert.strictEqual((await finished(viewed)).state, 'success');
-            assert.strictEqual(await openedAt('after handoff'), 'second');
+            const blocking = await submit(
+                `local({
+                    previous <- sess:::.sess_env$attach_jdv
+                    while (!file.exists(${rString(gate)})) Sys.sleep(0.02)
+                    deadline <- Sys.time() + 2
+                    while (identical(previous, sess:::.sess_env$attach_jdv) && Sys.time() < deadline) {
+                        later::run_now(0.02)
+                    }
+                    utils::View(controlled$df, "in flight")
+                })`,
+            );
+            await until(() =>
+                events.some((event) => event.executionId === blocking && event.type === 'started'),
+            );
+            const viewed = await submit('utils::View(controlled$df, "queued before handoff")');
+            assert.strictEqual(
+                (await client.request<ExecutionRecord>('execution', { id: viewed })).state,
+                'queued',
+            );
 
-            assert.strictEqual(await client.request('claim', { force: true }), true);
-            const reopened = await inspect({
+            assert.strictEqual(await observer.claim(true), true);
+            await until(() => !client.control);
+            fs.writeFileSync(gate, '');
+            assert.strictEqual((await finished(blocking)).state, 'success');
+            assert.strictEqual(await openedAt('in flight'), 'second');
+            assert.strictEqual((await finished(viewed)).state, 'success');
+            assert.strictEqual(await openedAt('queued before handoff'), 'second');
+
+            const reopened = await observer.request('inspect', {
                 method: 'jdv_open_viewer',
                 params: {
                     handle_id: output.data.handleId,
                     path: [{ type: 'index', index: 1 }],
-                    title: 'after handing back',
-                    address: first.address,
+                    title: 'explicit viewer after handoff',
                 },
             });
-            assert.strictEqual(reopened as unknown, true);
-            assert.strictEqual(await openedAt('after handing back'), 'first');
+            assert.strictEqual(reopened, true);
+            assert.strictEqual(await openedAt('explicit viewer after handoff'), 'second');
+            assert.strictEqual(
+                await observer.request('inspect', {
+                    method: 'workspace_view',
+                    params: { name: 'controlled', path: [{ kind: 'index', value: 1, name: 'df' }] },
+                }),
+                true,
+            );
+            assert.strictEqual(await openedAt('controlled$df'), 'second');
+            assert.ok(
+                !events.some(
+                    (event) =>
+                        event.type === 'clientRequest' && event.data.method === 'jdv/address',
+                ),
+            );
         } finally {
+            fs.writeFileSync(gate, '');
+            client.off('activity', disposeOnControlLoss);
             observer.close();
             first.dispose();
             second.dispose();
+        }
+    });
+
+    test('keeps the jdv listener address out of the managed arf history database', async () => {
+        const host = await JdvHost.create({
+            viewOpen: () => undefined,
+            viewClosed: () => undefined,
+            viewUpdateFailed: () => undefined,
+            viewTracking: () => undefined,
+            disconnected: () => undefined,
+        });
+        try {
+            assert.strictEqual(await claimControl(client, { jdvAddress: host.address }), true);
+            const code = 'cat("history route regression")';
+            assert.strictEqual((await finished(await submit(code))).state, 'success');
+            await client.request('stop');
+            const history = new DatabaseSync(path.join(historyDirectory, 'r.db'), {
+                readOnly: true,
+            });
+            try {
+                const commands = history.prepare('SELECT command_line FROM history').all();
+                assert.ok(
+                    commands.some(
+                        ({ command_line }) =>
+                            String(command_line).includes('sess:::interactive_execute') &&
+                            String(command_line).includes('history route regression'),
+                    ),
+                    'arf should have written the dispatched wrapper to history',
+                );
+                for (const { command_line } of commands) {
+                    assert.ok(!String(command_line).includes(host.address));
+                    assert.ok(!String(command_line).includes('vscr-jdv-'));
+                }
+            } finally {
+                history.close();
+            }
+        } finally {
+            host.dispose();
         }
     });
 
@@ -1283,6 +1364,7 @@ huge`);
             disconnected: () => undefined,
         });
         try {
+            assert.strictEqual(await claimControl(client, { jdvAddress: host.address }), true);
             const id = await submit(
                 '`[[.review_list` <- function(x, i, ...) stop("review_list [[ called"); review <- structure(list(table=data.frame(z=1:3)), class="review_list"); outer <- list(review=review); outer',
             );
@@ -1302,7 +1384,6 @@ huge`);
                         { type: 'index', index: 1 },
                     ],
                     title: 'Cell: List$review$table',
-                    address: host.address,
                 },
             });
             assert.strictEqual(nested as unknown, true);
@@ -1320,7 +1401,6 @@ huge`);
                     handle_id: output.data.handleId,
                     path: [],
                     title: 'Interactive root',
-                    address: host.address,
                 },
             });
             assert.strictEqual(root as unknown, true);
@@ -2069,12 +2149,12 @@ dt`);
             const next = await submit('queue_value');
             await finished(next);
             assert.match(text(next), /7/);
-            assert.strictEqual(await observer.request('claim', { force: true }), true);
+            assert.strictEqual(await claimControl(observer, { force: true }), true);
             await assert.rejects(
                 client.request('submit', { submission: { id: randomUUID(), code: '1' } }),
                 /observing/,
             );
-            await client.request('claim', { force: true });
+            await claimControl(client, { force: true });
         } finally {
             observer.close();
         }
@@ -3199,6 +3279,7 @@ ggplot(diamonds, aes(x = carat, y = price, color = cut)) +
         });
         let adopted: SessionAgent | undefined;
         let connection: AgentClient | undefined;
+        let viewerHost: JdvHost | undefined;
         try {
             const endpoint = await new Promise<string>((resolve, reject) => {
                 let buffer = '';
@@ -3302,6 +3383,43 @@ ggplot(diamonds, aes(x = carat, y = price, color = cut)) +
                 );
                 return id;
             };
+
+            const supportsJdv = await completed('cat(sess:::.jdv_supported())');
+            if (
+                observed.some(
+                    (event) =>
+                        event.executionId === supportsJdv &&
+                        event.type === 'stream' &&
+                        String(event.data.text).includes('TRUE'),
+                )
+            ) {
+                const opened: unknown[] = [];
+                viewerHost = await JdvHost.create({
+                    viewOpen: (_peer, params) => opened.push(params.title),
+                    viewClosed: () => undefined,
+                    viewUpdateFailed: () => undefined,
+                    viewTracking: () => undefined,
+                    disconnected: () => undefined,
+                });
+                assert.strictEqual(
+                    await claimControl(connection, { jdvAddress: viewerHost.address }),
+                    true,
+                );
+                await completed('utils::View(data.frame(a = 1:3), "adopted jdv")');
+                await waitFor(() => opened.includes('adopted jdv'));
+                await arfRequest(endpoint, 'evaluate', {
+                    code: 'utils::View(data.frame(a = 1:3), "adopted outside a cell")',
+                    visible: true,
+                });
+                await waitFor(() => opened.includes('adopted outside a cell'));
+                assert.ok(
+                    !observed.some(
+                        (event) =>
+                            event.type === 'clientRequest' && event.data.method === 'jdv/address',
+                    ),
+                );
+                await claimControl(connection);
+            }
             const rich = await completed(
                 'cat("adopted stdout"); cat("adopted stderr", file=stderr()); head(iris); plot(1:3)',
             );
@@ -3449,6 +3567,7 @@ lockBinding(".interactive_plot_context", ns)
             await waitFor(() => child.exitCode !== null || child.signalCode !== null);
             assert.strictEqual((await connection.snapshot()).manifest.status, 'exited');
         } finally {
+            viewerHost?.dispose();
             connection?.close();
             await adopted?.close();
             child.kill();

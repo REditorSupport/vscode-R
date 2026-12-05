@@ -14,6 +14,7 @@ import {
     DispatchNotSentError,
     SessionBackend,
     StopRefusedError,
+    VIEWER_OPENING_METHODS,
     inspectionMethod,
 } from './backend';
 import {
@@ -57,7 +58,13 @@ export class SessionAgent {
     private journal: SessionJournal;
     private assets: AssetStore;
     private clients = new Set<Client>();
-    private lease?: { client: string; until: number };
+    private lease?: {
+        client: string;
+        until: number;
+        jdv?: { socket: net.Socket; address: string };
+    };
+    private leaseRevision = 0;
+    private leaseTimer?: NodeJS.Timeout;
     private manifest: SessionManifest;
     private backend: SessionBackend;
     private unsubscribe: () => void;
@@ -387,11 +394,51 @@ export class SessionAgent {
         socket.on('close', () => {
             clearTimeout(authTimer);
             this.clients.delete(client);
+            if (this.lease?.jdv?.socket === socket) {
+                this.lease.jdv = undefined;
+                this.publishLease();
+            }
             if (this.manifest.status === 'exited' && !this.clients.size && !this.stopped) {
                 this.closeAfterExit(true);
             }
             // Keep the lease briefly for reconnect; accepted executions keep running.
         });
+    }
+
+    private publishLease(lostClient?: string): void {
+        const revision = ++this.leaseRevision;
+        const jdv = this.lease?.jdv;
+        this.backend.setJdvRoute?.(revision, jdv?.address);
+        if (lostClient !== undefined) {
+            for (const client of this.clients) {
+                if (client.authenticated && client.id === lostClient && !client.socket.destroyed) {
+                    this.send(client.socket, { control: false, leaseRevision: revision });
+                }
+            }
+        }
+    }
+
+    /**
+     * A row-count hint names the listener whose view it describes. It is sent
+     * live to the window that owns that listener and never journaled, so the
+     * listener address does not reach the persistent history.
+     */
+    private sendRowCountHint(params: Record<string, unknown>): void {
+        const jdv = this.lease?.jdv;
+        if (jdv && params.address === jdv.address && !jdv.socket.destroyed) {
+            this.send(jdv.socket, { hint: { method: 'jdv/rowCount', params } });
+        }
+    }
+
+    private renewLease(): void {
+        const lease = this.lease!;
+        lease.until = Date.now() + 60000;
+        clearTimeout(this.leaseTimer);
+        this.leaseTimer = setTimeout(() => {
+            this.lease = undefined;
+            this.publishLease(lease.client);
+        }, 60000);
+        this.leaseTimer.unref();
     }
 
     private requireControl(client: Client): void {
@@ -400,7 +447,7 @@ export class SessionAgent {
                 'This window is observing the session. Take control before changing it.',
             );
         }
-        this.lease.until = Date.now() + 60000;
+        this.renewLease();
     }
 
     private async handleClient(client: Client, request: Record<string, unknown>): Promise<void> {
@@ -432,32 +479,61 @@ export class SessionAgent {
             case 'messagePage':
                 result = client.pages.read(String(params.token), Number(params.offset));
                 break;
-            case 'claim':
+            case 'claim': {
+                // An editor that predates lease revisions cannot receive the
+                // controller's jdv route, so it must not take control.
+                if (params.leaseRevision !== true) {
+                    throw new Error(
+                        'This window runs an older version of the R extension. Reload the window before taking control of this session.',
+                    );
+                }
+                const previous = this.lease;
                 if (
                     !this.lease ||
                     this.lease.until < Date.now() ||
-                    this.lease.client === client.id ||
+                    previous?.client === client.id ||
                     params.force === true ||
                     ![...this.clients].some(
                         (other) =>
                             other.authenticated &&
-                            other.id === this.lease?.client &&
+                            other.id === previous?.client &&
                             !other.socket.destroyed,
                     )
                 ) {
-                    this.lease = { client: client.id, until: Date.now() + 60000 };
-                    result = true;
+                    const address = params.jdvAddress;
+                    if (address !== undefined && (typeof address !== 'string' || !address.trim())) {
+                        throw new Error('Invalid jdv listener address');
+                    }
+                    const sameWindow = previous?.client === client.id;
+                    this.lease = {
+                        client: client.id,
+                        until: 0,
+                        // Helper connections can renew control without replacing the listener.
+                        jdv:
+                            address !== undefined
+                                ? { socket: client.socket, address }
+                                : sameWindow
+                                  ? previous.jdv
+                                  : undefined,
+                    };
+                    this.renewLease();
+                    if (!sameWindow || this.lease.jdv !== previous?.jdv) {
+                        this.publishLease(sameWindow ? undefined : previous?.client);
+                    }
                 } else {
                     result = false;
                 }
+                result = { accepted: result, leaseRevision: this.leaseRevision };
                 break;
+            }
             case 'heartbeat':
-                if (this.lease?.client === client.id) {
-                    this.lease.until = Date.now() + 60000;
+                if (this.lease?.client === client.id && this.lease.until >= Date.now()) {
+                    this.renewLease();
                 }
                 result = {
                     status: this.manifest.status,
-                    control: this.lease?.client === client.id,
+                    control: this.lease?.client === client.id && this.lease.until >= Date.now(),
+                    leaseRevision: this.leaseRevision,
                     queued: this.queue.length,
                 };
                 break;
@@ -655,10 +731,21 @@ export class SessionAgent {
                     }
                     throw new Error('R is busy; cached data remains available. Retry when idle.');
                 }
+                const inspectionParams = object(params.params ?? {});
+                if (method === 'jdv_open_viewer') {
+                    delete inspectionParams.address;
+                }
+                // A viewer opened after control moved, even back to this
+                // window, would use a route the request did not wait for.
+                // Reading is not affected by who controls the session.
+                const leaseRevision = this.leaseRevision;
                 result = await this.backend.inspect({
                     method,
-                    params: object(params.params ?? {}),
+                    params: inspectionParams,
                     timeout: 5000,
+                    current: VIEWER_OPENING_METHODS.has(method)
+                        ? () => this.leaseRevision === leaseRevision
+                        : undefined,
                 });
                 break;
             }
@@ -718,6 +805,8 @@ export class SessionAgent {
                 client.subscribed = false;
                 if (this.lease?.client === client.id) {
                     this.lease = undefined;
+                    clearTimeout(this.leaseTimer);
+                    this.publishLease(client.id);
                 }
                 break;
             case 'stop':
@@ -825,6 +914,12 @@ export class SessionAgent {
                 this.display(event.data, executionId);
                 break;
             case 'notification':
+                if (event.method === 'jdv/rowCount') {
+                    this.sendRowCountHint(event.params);
+                    break;
+                }
+                this.event(event.type, { method: event.method, params: event.params }, executionId);
+                break;
             case 'viewer':
                 this.event(event.type, { method: event.method, params: event.params }, executionId);
                 break;
@@ -1091,7 +1186,9 @@ export class SessionAgent {
         this.dispatching = true;
         const abort = new AbortController();
         this.dispatchAbort = abort;
-        const attempt = this.backend.dispatch(record, { signal: abort.signal });
+        const attempt = this.backend.dispatch(record, {
+            signal: abort.signal,
+        });
         let settled!: () => void;
         this.dispatchAttempt = new Promise((resolve) => {
             settled = resolve;
@@ -1268,6 +1365,7 @@ export class SessionAgent {
         this.workspaceRefresh.dispose();
         this.unsubscribe();
         clearTimeout(this.externalTimer);
+        clearTimeout(this.leaseTimer);
         clearTimeout(this.redispatchTimer);
         clearTimeout(this.handleCloseTimer);
         this.assets.close();

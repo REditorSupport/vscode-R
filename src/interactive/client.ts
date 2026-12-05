@@ -5,6 +5,9 @@ import { JsonLines } from './framing';
 import { AGENT_PROTOCOL, AgentSnapshot, SessionEvent, SessionManifest } from './protocol';
 import { MessagePage, pageReference } from './messagePages';
 
+/** A request whose reply did not arrive in time; the agent may still have handled it. */
+export class AgentRequestTimeout extends Error {}
+
 export class AgentClient extends EventEmitter {
     private socket?: net.Socket;
     private counter = 0;
@@ -19,7 +22,17 @@ export class AgentClient extends EventEmitter {
     private incomingPageBytes = 0;
     private closing = false;
     private ready = false;
+    private legacyControlRevision = 0;
+    private leaseRevision = -1;
+    private claimAttempt?: Promise<boolean>;
+    get claimingControl(): boolean {
+        return this.claimAttempt !== undefined;
+    }
     control = false;
+    get usesLeaseRevisions(): boolean {
+        return this.leaseRevision >= 0;
+    }
+
     get connected(): boolean {
         return this.ready && this.socket !== undefined && !this.socket.destroyed;
     }
@@ -27,6 +40,10 @@ export class AgentClient extends EventEmitter {
     constructor(
         public manifest: SessionManifest,
         readonly clientId: string = randomUUID(),
+        private readonly jdvListener?: (manifest: SessionManifest) => Promise<{
+            address: string;
+            dispose(): void | Promise<void>;
+        }>,
     ) {
         super();
     }
@@ -34,6 +51,8 @@ export class AgentClient extends EventEmitter {
     async connect(options: { claim?: boolean; timeout?: number } = {}): Promise<void> {
         this.close();
         this.eventDelivery = Promise.resolve();
+        this.legacyControlRevision = 0;
+        this.leaseRevision = -1;
         this.closing = false;
         const socket = net.createConnection(this.manifest.endpoint);
         this.socket = socket;
@@ -70,6 +89,25 @@ export class AgentClient extends EventEmitter {
                     .finally(() => {
                         this.queuedEventBytes -= queuedBytes;
                     });
+                return;
+            }
+            if (message.hint && this.socket === socket) {
+                const hint = message.hint as { method?: unknown; params?: unknown };
+                if (
+                    typeof hint.method === 'string' &&
+                    hint.params &&
+                    typeof hint.params === 'object'
+                ) {
+                    this.emit('hint', hint.method, hint.params as Record<string, unknown>);
+                }
+                return;
+            }
+            if (message.control === false && this.socket === socket) {
+                if (typeof message.leaseRevision !== 'number') {
+                    this.legacyControlRevision++;
+                }
+                this.applyControl(false, message.leaseRevision);
+                this.emit('activity');
                 return;
             }
             const id = Number(message.id);
@@ -178,20 +216,28 @@ export class AgentClient extends EventEmitter {
             );
         }
         this.manifest = manifest;
-        const control =
-            options.claim === false
-                ? false
-                : await this.request<boolean>('claim', {}, options.timeout);
+        if (options.claim !== false) {
+            await this.claim(false, options.timeout);
+        }
         this.assertConnection(socket);
-        this.control = control;
         this.ready = true;
         this.heartbeat = setInterval(() => {
-            void this.request<{ control: boolean; status: SessionManifest['status'] }>('heartbeat')
+            const legacyRevision = this.legacyControlRevision;
+            void this.request<{
+                control: boolean;
+                status: SessionManifest['status'];
+                leaseRevision?: number;
+            }>('heartbeat')
                 .then((value) => {
                     if (this.socket !== socket || socket.destroyed) {
                         return;
                     }
-                    this.control = value.control;
+                    if (
+                        value.leaseRevision !== undefined ||
+                        legacyRevision === this.legacyControlRevision
+                    ) {
+                        this.applyControl(value.control, value.leaseRevision);
+                    }
                     this.manifest.status = value.status;
                     this.emit('activity');
                 })
@@ -199,6 +245,77 @@ export class AgentClient extends EventEmitter {
         }, 20000);
         this.heartbeat.unref();
         this.emit('activity');
+    }
+
+    private applyControl(control: boolean, revision: unknown): boolean {
+        if (typeof revision === 'number') {
+            if (revision < this.leaseRevision) {
+                return false;
+            }
+            this.leaseRevision = revision;
+        }
+        this.control = control;
+        return true;
+    }
+
+    async claim(force = false, timeout?: number): Promise<boolean> {
+        const socket = this.socket;
+        if (!socket || socket.destroyed) {
+            throw new Error('Session agent is disconnected');
+        }
+        while (this.claimAttempt) {
+            await this.claimAttempt.catch(() => undefined);
+            this.assertConnection(socket);
+        }
+        const attempt = this.claimOnSocket(socket, force, timeout);
+        this.claimAttempt = attempt;
+        try {
+            return await attempt;
+        } finally {
+            this.claimAttempt = undefined;
+            this.emit('activity');
+        }
+    }
+
+    private async claimOnSocket(
+        socket: net.Socket,
+        force: boolean,
+        timeout?: number,
+    ): Promise<boolean> {
+        const listener = await this.jdvListener?.(this.manifest).catch(() => undefined);
+        let claimed = false;
+        try {
+            this.assertConnection(socket);
+            const legacyRevision = this.legacyControlRevision;
+            const result = await this.request<
+                boolean | { accepted: boolean; leaseRevision: number }
+            >(
+                'claim',
+                { force, jdvAddress: listener?.address, leaseRevision: true },
+                timeout,
+            ).catch((error: unknown) => {
+                if (error instanceof AgentRequestTimeout) {
+                    // The agent may have registered the listener disposed
+                    // below. Closing the connection makes it drop that
+                    // listener; reconnecting claims again without force.
+                    socket.destroy();
+                }
+                throw error;
+            });
+            this.assertConnection(socket);
+            if (typeof result === 'boolean') {
+                claimed = result && legacyRevision === this.legacyControlRevision;
+                this.control = claimed;
+            } else {
+                claimed =
+                    this.applyControl(result.accepted, result.leaseRevision) && result.accepted;
+            }
+            return claimed;
+        } finally {
+            if (!claimed) {
+                await listener?.dispose();
+            }
+        }
     }
 
     private emitEvent(event: SessionEvent): void {
@@ -286,7 +403,7 @@ export class AgentClient extends EventEmitter {
             const timer = setTimeout(() => {
                 this.pending.delete(id);
                 reject(
-                    new Error(
+                    new AgentRequestTimeout(
                         `Session request '${method}' timed out; submitted code may still be running`,
                     ),
                 );

@@ -54,8 +54,8 @@ export class Arf {
     private attach?: ArfAttachConnection;
     private attaching?: Promise<Record<string, unknown>>;
     private handlerApi?: ArfHandlerApi;
-    private inspections = new InspectionCalls((selector, args, limits) =>
-        this.callHandler(selector, args, limits),
+    private inspections = new InspectionCalls((selector, args, limits, beforeSend) =>
+        this.callHandler(selector, args, limits, beforeSend),
     );
     private sessionId?: string;
     private execution?: Execution;
@@ -452,11 +452,13 @@ export class Arf {
     private async callHandler(
         selector: string,
         args: string,
-        limits: CallLimits,
+        initialLimits: CallLimits,
+        beforeSend?: () => CallLimits,
     ): Promise<unknown> {
         // A long-lived connection drops a call that has not started when it
         // closes, so disposal does not leave inspections queued in R.
         const connection = await this.attached();
+        const limits = beforeSend?.() ?? initialLimits;
         return connection.request(
             'call',
             {
@@ -700,7 +702,16 @@ export class Arf {
             throw new Error('Managed arf has not exited after forced termination');
         }
     }
-    async dispatch(submission: Submission, signal?: AbortSignal): Promise<void> {
+    async dispatch(
+        submission: Submission,
+        signal?: AbortSignal,
+        jdvRoute?: {
+            /** Waits while R applies the current jdv route; rejects if R is disconnected. */
+            pending(signal?: AbortSignal): Promise<void> | undefined;
+            /** The route revision R must have applied before the code opens a viewer. */
+            revision(): number | undefined;
+        },
+    ): Promise<void> {
         if (this.failure) {
             throw this.failure;
         }
@@ -719,17 +730,27 @@ export class Arf {
                 `arf could not be reached: ${error instanceof Error ? error.message : String(error)}`,
             );
         }
+        try {
+            let pending = jdvRoute?.pending(signal);
+            while (pending) {
+                await pending;
+                pending = jdvRoute?.pending(signal);
+            }
+        } catch (error) {
+            throw new DispatchNotSentError(`jdv route could not be applied: ${String(error)}`);
+        }
         if (this.process.adopted && connection.closed) {
             // The request would be rejected before it is written.
             throw new DispatchNotSentError(
                 `arf could not be reached: ${connection.closed.message}`,
             );
         }
-        const code = `sess:::interactive_execute(${rString(submission.id)}, ${rString(submission.code)}, jsonlite::fromJSON(${rString(JSON.stringify(submission.source ?? null))}, simplifyVector=FALSE))`;
         // Nothing awaits from here until the request is written.
         if (signal?.aborted) {
             throw new DispatchNotSentError('The code was cancelled before it was sent');
         }
+        const revision = jdvRoute?.revision();
+        const code = `sess:::interactive_execute(${rString(submission.id)}, ${rString(submission.code)}, jsonlite::fromJSON(${rString(JSON.stringify(submission.source ?? null))}, simplifyVector=FALSE)${revision === undefined ? '' : `, jdv_revision=${revision}`})`;
         this.started = false;
         this.execution = {
             submission: submission.id,

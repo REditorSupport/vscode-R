@@ -39,6 +39,7 @@ import {
     ErrorCodes,
     ResponseError,
 } from 'vscode-languageclient/node';
+import { claimControl } from '../agentClaim';
 
 function treeTooltip(item: vscode.TreeItem): string {
     return typeof item.tooltip === 'string' ? item.tooltip : (item.tooltip?.value ?? '');
@@ -1569,6 +1570,89 @@ suite('Interactive VS Code integration', function () {
             await vscode.commands.executeCommand('r.interactive.open', manifests[0]);
         }
     });
+    test('a takeover while the notebook is still opening closes this window’s jdv listener', async () => {
+        const id = randomUUID();
+        const config = JSON.parse(
+            fs.readFileSync(path.join(root, manifests[0].id, 'config.json'), 'utf8'),
+        ) as AgentConfig;
+        const agent = new SessionAgent({
+            ...config,
+            id,
+            generation: randomUUID(),
+            label: 'Takeover while opening',
+            storage: path.join(root, id),
+        });
+        const manifest = await agent.start();
+        const leaseAddress = () =>
+            (agent as unknown as { lease?: { jdv?: { address: string } } }).lease?.jdv?.address;
+        // Connecting claims control before the notebook opens; hold it there.
+        let release!: () => void;
+        const released = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+        let opening = false;
+        const execute = sinon.stub(vscode.commands, 'executeCommand').callThrough();
+        execute.withArgs('interactive.open').callsFake(async (...args: unknown[]) => {
+            opening = true;
+            await released;
+            return execute.wrappedMethod.apply(vscode.commands, args as [string, ...unknown[]]);
+        });
+        const other = new AgentClient(manifest);
+        let open: Thenable<unknown> | undefined;
+        try {
+            open = vscode.commands.executeCommand('r.interactive.open', manifest);
+            await until(() => opening);
+            const address = leaseAddress();
+            assert.ok(address, 'The opening window claims control with its jdv listener');
+            const pipePrefix = 'npipe:////./pipe/';
+            const socketPath = address.startsWith(pipePrefix)
+                ? `\\\\.\\pipe\\${address.slice(pipePrefix.length)}`
+                : address;
+            const listening = () =>
+                new Promise<boolean>((resolve) => {
+                    const socket = net.createConnection(socketPath);
+                    socket.once('connect', () => {
+                        socket.destroy();
+                        resolve(true);
+                    });
+                    socket.once('error', () => resolve(false));
+                });
+            assert.strictEqual(await listening(), true, 'The jdv listener accepts connections');
+            await other.connect({ claim: false });
+            assert.strictEqual(await claimControl(other, { force: true }), true);
+            const deadline = Date.now() + 5000;
+            while ((await listening()) && Date.now() < deadline) {
+                await new Promise((resolve) => setTimeout(resolve, 50));
+            }
+            assert.strictEqual(
+                await listening(),
+                false,
+                'A window that lost control keeps no jdv listener for the session',
+            );
+        } finally {
+            release();
+            await Promise.resolve(open).catch(() => undefined);
+            execute.restore();
+            other.close();
+            const notebook = vscode.workspace.notebookDocuments.find(
+                (doc) => doc.metadata.rSessionId === id,
+            );
+            if (notebook) {
+                await vscode.commands.executeCommand('r.interactive.detach', notebook.uri);
+                const edit = new vscode.WorkspaceEdit();
+                edit.set(notebook.uri, [
+                    vscode.NotebookEdit.updateNotebookMetadata({
+                        rSessionId: null,
+                        rGeneration: null,
+                    }),
+                ]);
+                await vscode.workspace.applyEdit(edit);
+                await until(() => !notebook.metadata.rSessionId);
+            }
+            await agent.close();
+            await vscode.commands.executeCommand('r.interactive.open', manifests[0]);
+        }
+    });
     test('restores native tabs with execution identities, outputs and draft positions intact', async () => {
         // Load the activated bundle's context/constructor, so execution routing and
         // command registration use the same module instances as the real extension.
@@ -1855,7 +1939,7 @@ suite('Interactive VS Code integration', function () {
         const other = new AgentClient(manifests[0]);
         try {
             await other.connect();
-            await other.request('claim', { force: true });
+            await claimControl(other, { force: true });
             await view.client.connect();
             assert.ok(
                 refreshes > 0,
@@ -1884,6 +1968,29 @@ suite('Interactive VS Code integration', function () {
             listener.dispose();
         }
     });
+    test('answers jdv/address from an existing protocol 1 Interactive session', async () => {
+        const manifest = manifests[0];
+        await vscode.commands.executeCommand('r.interactive.open', manifest);
+        const manager = interactiveManager() as unknown as {
+            views: Map<string, { client: AgentClient }>;
+            clientRequest(
+                view: { client: AgentClient },
+                data: Record<string, unknown>,
+            ): Promise<void>;
+        };
+        const view = manager.views.get(`${manifest.id}:${manifest.generation}`);
+        assert.ok(view?.client.control);
+        const request = sinon.stub(view.client, 'request');
+        const reply = request.withArgs('clientReply').resolves();
+        try {
+            await manager.clientRequest(view, { id: 1, method: 'jdv/address' });
+            sinon.assert.calledOnce(reply);
+            const [, response] = reply.firstCall.args;
+            assert.ok((response?.result as { address?: string } | undefined)?.address);
+        } finally {
+            request.restore();
+        }
+    });
     test('observer execution consistently reports errors from native input, cells and source commands', async () => {
         await vscode.commands.executeCommand('r.interactive.open', manifests[0]);
         const manager = interactiveManager() as InteractiveManager;
@@ -1904,7 +2011,7 @@ suite('Interactive VS Code integration', function () {
         const errors = sinon.stub(vscode.window, 'showErrorMessage').resolves(undefined);
         try {
             await other.connect();
-            await other.request('claim', { force: true });
+            await claimControl(other, { force: true });
             const before = (await other.snapshot()).executions.length;
             // Test both a stale local lease and an already-known observer.
             for (const stale of [true, false]) {
@@ -2594,7 +2701,7 @@ suite('Interactive VS Code integration', function () {
         const client = new AgentClient(manifests[0]);
         await client.connect();
         try {
-            await client.request('claim', { force: true });
+            await claimControl(client, { force: true });
             await client.request('resize', {
                 device: initial.device,
                 plot: initial.plot,
@@ -2998,7 +3105,7 @@ cat("\n")`;
                 await vscode.commands.executeCommand('r.interactive.detach', notebook.uri);
             }
             if (client) {
-                await client.request('claim', { force: true });
+                await claimControl(client, { force: true });
                 await client.request('stop');
                 for (
                     let i = 0;
@@ -3184,7 +3291,7 @@ cat("\n")`;
                 await vscode.commands.executeCommand('r.interactive.detach', notebook.uri);
             }
             if (client) {
-                await client.request('claim', { force: true });
+                await claimControl(client, { force: true });
                 await client.request('stop');
                 for (
                     let i = 0;
@@ -5204,8 +5311,20 @@ par(mfrow=c(1,1))`,
                     path.join(root, 'missing-restart-node'),
                     vscode.ConfigurationTarget.Global,
                 );
+            const manager = interactiveManager() as unknown as {
+                views: Map<string, { client: AgentClient }>;
+                jdvAddress(view: { client: AgentClient }): Promise<string>;
+            };
+            const view = manager.views.get(`${original.id}:${original.generation}`);
+            assert.ok(view);
+            const listenerBeforePreflight = await manager.jdvAddress(view);
             await restartPhase('missing Node override', () =>
                 vscode.commands.executeCommand('r.interactive.restart', notebook.uri),
+            );
+            assert.strictEqual(
+                await manager.jdvAddress(view),
+                listenerBeforePreflight,
+                'Restart preflight must preserve the registered jdv listener',
             );
             sinon.assert.calledOnce(interactiveErrors);
             assert.match(interactiveErrors.firstCall.args[0], /r\.interactive\.nodePath/);
@@ -5502,7 +5621,7 @@ par(mfrow=c(1,1))`,
                 }
             }
             if (client) {
-                await client.request('claim', { force: true });
+                await claimControl(client, { force: true });
                 await client.request('stop');
                 let exited = false;
                 const deadline = Date.now() + 10000;

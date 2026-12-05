@@ -30,6 +30,13 @@ export const SOCKET_INSPECTION_METHODS = [
 export type InspectionMethod =
     | (typeof INSPECTION_METHODS)[number]
     | (typeof SOCKET_INSPECTION_METHODS)[number];
+/** Inspections that can open a jdv viewer at R's current route. */
+export const VIEWER_OPENING_METHODS: ReadonlySet<InspectionMethod> = new Set([
+    'workspace_view',
+    'listview_view',
+    'listview_navigate',
+    'jdv_open_viewer',
+]);
 export interface InspectionRequest {
     method: InspectionMethod;
     params: Record<string, unknown>;
@@ -38,6 +45,13 @@ export interface InspectionRequest {
      * request when it passes. A request waits at most as long again to start.
      */
     timeout?: number;
+    /**
+     * Epoch milliseconds by which the request must have started. Set by the
+     * first layer that makes the request wait, so later waits count towards it.
+     */
+    startBy?: number;
+    /** Whether a viewer open that waited may still run, checked before it is sent. */
+    current?: () => boolean;
 }
 export interface InputReply {
     value: string;
@@ -72,6 +86,10 @@ export type BackendEvent = (
     | { type: 'exit'; code?: number | null; signal?: string | null }
 ) & { executionId?: string };
 
+export interface DispatchOptions {
+    signal?: AbortSignal;
+}
+
 export interface SessionBackend {
     readonly ownership: BackendOwnership;
     readonly capabilities: BackendCapabilities;
@@ -82,7 +100,8 @@ export interface SessionBackend {
      * outcome. `signal` cancels the dispatch until the code is written, which
      * then rejects with {@link DispatchNotSentError}; it has no effect after.
      */
-    dispatch(submission: Submission, options?: { signal?: AbortSignal }): Promise<void>;
+    dispatch(submission: Submission, options?: DispatchOptions): Promise<void>;
+    setJdvRoute?(revision: number, address?: string): void;
     inspect(request: InspectionRequest): Promise<unknown>;
     replyInput(reply: InputReply): Promise<void>;
     replyClientRequest(id: string, reply: ClientReply): Promise<void>;

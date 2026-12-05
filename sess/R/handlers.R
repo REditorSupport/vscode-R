@@ -1502,9 +1502,7 @@ handle_dataview_dispose <- function(params) {
 # viewer should be used instead: jdv is missing, too old or opted out, VS Code
 # offers no transport, or jdv is already connected elsewhere or owned by an
 # embedding host.
-# Every failure, whether a jdv_error (jdv_error_in_use, jdv_error_connect_failed)
-# or the transport request itself failing, means the same fallback, so errors
-# are not told apart.
+# A connection failure falls back to the sess data viewer.
 .jdv_connect <- function(address = NULL) {
   if (identical(getOption("sess.dataviewer", "auto"), "sess") || !.jdv_supported()) {
     return(FALSE)
@@ -1515,20 +1513,12 @@ handle_dataview_dispose <- function(params) {
       owned <- identical(connection$state, "connected") &&
         is.character(.sess_env$jdv_address) &&
         identical(connection$address, .sess_env$jdv_address)
-      if (!owned && !identical(connection$state, "disconnected")) {
+      # jdv_connect() can finish cleaning up a closing transport after its peer
+      # disconnected. It still refuses a transport that is in use.
+      if (!owned && !connection$state %in% c("disconnected", "closing")) {
         return(FALSE)
       }
-      if (is.null(address)) {
-        if (isTRUE(.sess_env$interactive_connected)) {
-          # Interactive resolves the current controller's viewer host.
-          if (isTRUE(.sess_env$answering_request)) {
-            return(FALSE)
-          }
-          address <- request_client("jdv/address")$address
-        } else {
-          address <- .sess_env$attach_jdv[["address"]]
-        }
-      }
+      address <- address %||% .jdv_route_address()
       if (!is.character(address) || length(address) != 1L || is.na(address) || !nzchar(address)) {
         return(FALSE)
       }
@@ -1546,6 +1536,21 @@ handle_dataview_dispose <- function(params) {
     },
     error = function(e) FALSE
   )
+}
+
+# The listener address of the current route, or NULL when there is none to use.
+# Interactive code is dispatched with the route revision the agent expected; if
+# R has not applied that revision, for example because the update failed, the
+# applied route may belong to a window that lost control and is not used.
+# Known limitation: View() outside dispatched code, such as at the console of an
+# adopted arf, has no expected revision and uses whatever route R has applied.
+.jdv_route_address <- function() {
+  route <- .sess_env$attach_jdv
+  expected <- .sess_env$interactive_jdv_revision
+  if (!is.null(expected) && !isTRUE(route[["revision"]] >= expected)) {
+    return(NULL)
+  }
+  route[["address"]]
 }
 
 # Close the connection that .jdv_connect() opened, with all of its views.

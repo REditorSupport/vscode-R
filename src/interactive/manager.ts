@@ -73,7 +73,7 @@ import {
 import { InteractiveInputFeatures } from './inputFeatures';
 import { createListAdapter, isJdvOutput, listRequest, queryJdvTablePage } from './jdvTable';
 import type { TreeAdapter } from '../jdvAdapter';
-import { acquireInteractiveJdvAddress, disposeInteractiveJdvHostOnControlLoss } from './jdvAddress';
+import { acquireInteractiveJdvAddress, watchInteractiveJdvHost } from './jdvAddress';
 
 interface InteractiveView {
     client: AgentClient;
@@ -260,7 +260,7 @@ export class InteractiveManager
         );
         command('r.interactive.takeControl', (value) =>
             this.forView(value, async (view) => {
-                view.client.control = await view.client.request<boolean>('claim', { force: true });
+                await view.client.claim(true);
                 this.updateStatus();
                 this.changes.fire(undefined);
             }),
@@ -1557,8 +1557,15 @@ export class InteractiveManager
         if (previous) {
             this.disposeView(previous, false);
         }
-        const client = new AgentClient(manifest, this.clientId);
-        const created: vscode.Disposable[] = [{ dispose: () => client.close() }];
+        const client = this.createClient(manifest);
+        const created: vscode.Disposable[] = [
+            {
+                dispose: () => {
+                    client.close();
+                    disposeJdvHost(interactiveJdvHostKey(manifest.id, manifest.generation));
+                },
+            },
+        ];
         try {
             try {
                 await client.connect();
@@ -1779,6 +1786,24 @@ export class InteractiveManager
         }
     }
 
+    private createClient(manifest: SessionManifest): AgentClient {
+        const client = new AgentClient(manifest, this.clientId, async (current) => {
+            if (current.status === 'exited' || current.status === 'stopping') {
+                throw new Error('The R session is unavailable.');
+            }
+            const hostKey = interactiveJdvHostKey(current.id, current.generation);
+            const address = await getJdvAddress(`${current.id}:${current.generation}`, hostKey);
+            return { address, dispose: () => disposeJdvHost(hostKey, address) };
+        });
+        const sessionId = `${manifest.id}:${manifest.generation}`;
+        const hostKey = interactiveJdvHostKey(manifest.id, manifest.generation);
+        watchInteractiveJdvHost(client, {
+            rowCount: (params) => applyJdvRowCount(sessionId, params),
+            disposeHost: () => disposeJdvHost(hostKey),
+        });
+        return client;
+    }
+
     private registerTarget(client: AgentClient): session.Session {
         const manifest = client.manifest;
         const target = session.registerSessionTransport(
@@ -1809,8 +1834,6 @@ export class InteractiveManager
     }
 
     private listen(view: InteractiveView, client: AgentClient): void {
-        const hostKey = interactiveJdvHostKey(client.manifest.id, client.manifest.generation);
-        let hadControl = client.control;
         client.on('event', (event: SessionEvent) => {
             if (view.client !== client) {
                 return;
@@ -1823,17 +1846,10 @@ export class InteractiveManager
             if (view.client !== client) {
                 return;
             }
-            const hasControl = client.control;
-            disposeInteractiveJdvHostOnControlLoss(hadControl, hasControl, () =>
-                disposeJdvHost(hostKey),
-            );
-            hadControl = hasControl;
             this.updateStatus();
             this.changes.fire(undefined);
         });
         client.on('disconnect', () => {
-            disposeJdvHost(hostKey);
-            hadControl = false;
             if (view.client !== client || view.restarting) {
                 return;
             }
@@ -2241,6 +2257,7 @@ export class InteractiveManager
             }
         } else if (event.type === 'notification') {
             const params = object(event.data.params ?? {});
+            // An agent from before live hints still journals the row count.
             if (event.data.method === 'jdv/rowCount') {
                 applyJdvRowCount(view.target.sessionId, params);
             }
@@ -2702,12 +2719,11 @@ export class InteractiveManager
         const client = view.client;
         const params = object(data.params ?? {});
         try {
-            let result: unknown;
-            if (data.method === 'jdv/address') {
-                result = { address: await this.jdvAddress(view) };
-            } else {
-                result = await session.handleEditorRequest(String(data.method), params);
-            }
+            // Protocol 1 agents already running before the extension update still ask R's client.
+            const result =
+                data.method === 'jdv/address'
+                    ? { address: await this.jdvAddress(view) }
+                    : await session.handleEditorRequest(String(data.method), params);
             await client.request('clientReply', { id: data.id, result });
         } catch (error) {
             await client
@@ -2769,10 +2785,10 @@ export class InteractiveManager
         path: unknown[],
         title: string,
     ): Promise<void> {
-        // R cannot wait for a reply to its own request while answering this inspection,
-        // so the listener address is handed over instead of being requested.
-        const address = await this.jdvAddress(view);
-        const opened = await view.client.request<boolean>('inspect', {
+        const client = view.client;
+        // Existing protocol 1 agents still need an address on explicit opens.
+        const address = client.usesLeaseRevisions ? undefined : await this.jdvAddress(view);
+        const opened = await client.request<boolean>('inspect', {
             method: 'jdv_open_viewer',
             params: { handle_id: data.handleId, path, title, address },
         });
@@ -3423,9 +3439,6 @@ export class InteractiveManager
             if (answer !== 'Restart Session' || view.disposed) {
                 return;
             }
-            disposeJdvHost(
-                interactiveJdvHostKey(view.client.manifest.id, view.client.manifest.generation),
-            );
             const storage = path.join(this.root, view.client.manifest.id);
             let config = JSON.parse(
                 fs.readFileSync(path.join(storage, 'config.json'), 'utf8'),
@@ -3509,6 +3522,9 @@ export class InteractiveManager
             } else if (view.client.manifest.status !== 'exited') {
                 throw new Error('Reconnect to the R session before restarting it.');
             }
+            disposeJdvHost(
+                interactiveJdvHostKey(view.client.manifest.id, view.client.manifest.generation),
+            );
             await view.chain;
             await view.outputQueue.flush();
             for (const { task } of view.executions.values()) {
@@ -3525,7 +3541,7 @@ export class InteractiveManager
             this.views.delete(`${manifest.id}:${generation}`);
             view.history.push(view.model);
             view.model = new Transcript(manifest.generation);
-            view.client = new AgentClient(manifest, this.clientId);
+            view.client = this.createClient(manifest);
             this.views.set(`${manifest.id}:${manifest.generation}`, view);
             const target = this.registerTarget(view.client);
             session.replaceSessionTransport(view.target, target);
