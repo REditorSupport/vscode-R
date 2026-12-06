@@ -5,6 +5,14 @@ import { RHelp } from '.';
 import { getConfirmation, executeAsTask, doWithProgress, getCranUrl } from '../util';
 import { getPackagesFromCran } from './cran';
 
+export function packageInstallWorkspaceError(hasWorkspaceFolder: boolean): string | undefined {
+    if (hasWorkspaceFolder) {
+        return undefined;
+    }
+
+    return 'Installing packages requires a folder to be opened. Please open a folder and try again.';
+}
+
 // This file implements a rudimentary 'package manager'
 // The exported class PackageManager contains methods to
 //  * list installed packages
@@ -235,6 +243,14 @@ export class PackageManager {
         pkgNames: string[],
         skipConfirmation: boolean = false,
     ): Promise<boolean> {
+        const workspaceError = packageInstallWorkspaceError(
+            Boolean(vscode.workspace.workspaceFolders?.length),
+        );
+        if (workspaceError) {
+            void vscode.window.showErrorMessage(workspaceError);
+            return false;
+        }
+
         const rPath = this.rHelp.rPath;
         const cranUrl = await getCranUrl('', this.cwd);
         const args = [

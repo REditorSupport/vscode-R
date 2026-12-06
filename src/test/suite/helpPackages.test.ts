@@ -1,7 +1,7 @@
 import * as assert from 'assert';
 import type { Memento } from 'vscode';
 import '../../extension';
-import { PackageManager } from '../../helpViewer/packages';
+import { PackageManager, packageInstallWorkspaceError } from '../../helpViewer/packages';
 import type { HelpFile, RHelp } from '../../helpViewer';
 
 function jsonState(initial: Record<string, unknown> = {}): Memento {
@@ -115,5 +115,15 @@ suite('Help package state and index requests', () => {
         assert.strictEqual(requests, 2);
         assert.ok(latest?.some((topic) => topic.name === 'latest'));
         assert.ok(!latest?.some((topic) => topic.name === 'stale'));
+    });
+});
+
+suite('CRAN package installation workspace requirements', () => {
+    test('explains that a folder is required only when none is open', () => {
+        assert.strictEqual(packageInstallWorkspaceError(true), undefined);
+        assert.strictEqual(
+            packageInstallWorkspaceError(false),
+            'Installing packages requires a folder to be opened. Please open a folder and try again.',
+        );
     });
 });
