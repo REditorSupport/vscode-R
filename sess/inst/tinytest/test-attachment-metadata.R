@@ -12,9 +12,7 @@ local({
     "tempdir",
     "latest_plot_path",
     "pending_responses",
-    "read_buffer",
-    "dataviews",
-    "dataview_registry"
+    "read_buffer"
   )
   saved <- lapply(fields, function(name) {
     list(
@@ -95,6 +93,7 @@ local({
   expect_false(result)
   metadata <- sess:::.session_attach_metadata()
   expect_equal(metadata$attachment_id, "console_7")
+  expect_identical(metadata$jdv, sess:::.jdv_supported())
   expect_false(metadata$auto_activate)
 
   expect_warning(result <- env$connect(endpoint = ""), "Connection info not available")

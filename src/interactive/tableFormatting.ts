@@ -1,9 +1,9 @@
 /** Saved previews must distinguish their retained rows from the full dataset. */
 export function tableSnapshotSummary(data: Record<string, unknown>): string {
-    const rows = Number(data.totalRows);
-    const source = Number(data.sourceRows);
+    const rows = Array.isArray(data.rows) ? data.rows.length : NaN;
+    const source = Number(data.sourceRows ?? data.totalRows);
     return Number.isSafeInteger(rows) && Number.isSafeInteger(source) && source > rows
-        ? `Snapshot: first ${rows.toLocaleString('en-US')} of ${source.toLocaleString('en-US')} rows`
+        ? `Saved preview: first ${rows.toLocaleString('en-US')} of ${source.toLocaleString('en-US')} rows`
         : '';
 }
 

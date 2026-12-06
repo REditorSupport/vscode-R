@@ -82,6 +82,9 @@ export class SessBackend implements SessionBackend {
             inspectionDeadline: options.ownership === 'managed',
             interrupt: true,
             jgd: false,
+            // Settled when R is ready. Always reported, so that clients can
+            // tell an agent from an earlier release, which omits it.
+            jdv: false,
             plotResize: false,
             restart: options.ownership === 'managed',
         };
@@ -168,9 +171,7 @@ export class SessBackend implements SessionBackend {
             await this.offerJdv(setup.offer, loadEnvironment, toolArgs);
         }
         return `${loadEnvironment}
-            if (!base::identical(base::getOption("sess.dataviewer"), "sess")) {
-                tools$tool_library_load(${toolArgs})
-            }});
+            tools$tool_library_load(${toolArgs})});
         `;
     }
 
@@ -184,7 +185,7 @@ export class SessBackend implements SessionBackend {
             const { install, detached } = await this.frontend.startupCheck(
                 `${loadEnvironment}
                 selected <- tools$tool_library_check(${toolArgs});
-                install <- !base::identical(base::getOption("sess.dataviewer"), "sess") && base::isTRUE(selected$install_required);
+                install <- base::isTRUE(selected$install_required);
                 if (install) {
                     encode <- function(value) base::vapply(base::enc2utf8(base::as.character(value)), utils::URLencode, "", reserved=TRUE, repeated=TRUE, USE.NAMES=FALSE);
                     line <- function(key, value) if (base::length(value)) base::paste0(key, "=", encode(value)) else base::character();
@@ -458,6 +459,7 @@ export class SessBackend implements SessionBackend {
                 }
                 break;
             case 'ready':
+                this.capabilities.jdv = message.jdv === true;
                 this.frontend.ready = true;
                 this.capabilities.inspectionDeadline = this.frontend.callsInspection();
                 this.emit({
@@ -627,7 +629,7 @@ export class SessBackend implements SessionBackend {
             this.emit({ type: 'workspaceChanged' });
         } else {
             this.emit({
-                type: method === 'dataview' ? 'viewer' : 'notification',
+                type: 'notification',
                 method,
                 params,
                 executionId,

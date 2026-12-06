@@ -2160,12 +2160,7 @@ suite('Interactive backend contract', function () {
             return route;
         };
         try {
-            for (const method of [
-                'workspace_view',
-                'listview_view',
-                'listview_navigate',
-                'jdv_open_viewer',
-            ] as const) {
+            for (const method of ['workspace_view', 'jdv_open_viewer'] as const) {
                 const applied = pendingRoute();
                 const opened = backend.inspect({ method, params: {}, timeout: 1000 });
                 await new Promise((resolve) => setTimeout(resolve, 50));
@@ -2199,7 +2194,7 @@ suite('Interactive backend contract', function () {
             let current = true;
             const applied = pendingRoute();
             const moved = backend.inspect({
-                method: 'listview_view',
+                method: 'workspace_view',
                 params: {},
                 timeout: 1000,
                 current: () => current,

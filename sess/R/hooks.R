@@ -60,8 +60,6 @@
 }
 
 .workspace_update_task_callback <- function(..., schedule = later::later) {
-  # An attached arf terminal can edit the same object outside Interactive cells.
-  .sess_env$dataview_revision <- (.sess_env$dataview_revision %||% 0) + 1
   .defer_runtime_notification("workspace_updated", schedule)
 }
 
@@ -104,119 +102,16 @@ runtime_start <- function(
     add = TRUE
   )
 
-  # 1. Override View() to serve table data via paged RPC.
   .sess_env$runtime_start_phase <- "view"
-  if (is.null(.sess_env$dataview_registry)) {
-    .runtime_set_field("dataview_registry", new.env(parent = emptyenv()))
+  if (.jdv_supported()) {
+    show_jdv <- function(x, title = deparse(substitute(x))) {
+      binding <- .jdv_track_binding(substitute(x), parent.frame())
+      title <- paste(as.character(title), collapse = "\n")
+      .jdv_show(x, title, binding)
+      invisible(NULL)
+    }
+    .runtime_rebind("View", show_jdv, ns = "utils")
   }
-
-  show_dataview <- function(x, title = deparse(substitute(x))) {
-    # Capture the root before forcing x so View(x$a) shares the viewer for x.
-    original_expression <- substitute(x)
-    expression <- original_expression
-    while (
-      is.call(expression) &&
-        is.symbol(expression[[1L]]) &&
-        as.character(expression[[1L]]) %in% c("$", "[[", "@")
-    ) {
-      expression <- expression[[2L]]
-    }
-    owner <- .sess_env$view_owner
-    if (is.null(owner) && missing(title) && is.symbol(expression)) {
-      owner <- as.character(expression)
-    }
-    force(title)
-    # Resolve the variable behind View(<symbol>) before x is forced, so jdv can
-    # follow it. The lookup starts at the caller, never at this function's frame.
-    tracked_binding <- .jdv_track_binding(original_expression, parent.frame())
-
-    view_type <- if (dataview_is_table(x)) {
-      "table"
-    } else if (listview_supported(x)) {
-      "list"
-    } else {
-      "object"
-    }
-    title_key <- paste(as.character(title), collapse = "\n")
-    if (
-      (view_type %in% c("table", "list") || .jdv_is_arrow(x)) &&
-        .jdv_show(x, title_key, tracked_binding)
-    ) {
-      return(invisible(NULL))
-    }
-    # Explicit View() in Interactive should open the normal data viewer when
-    # jdv is available. Inline rich output remains the fallback when it is not.
-    if (
-      is.null(.sess_env$view_owner) &&
-        isTRUE(.sess_env$interactive_connected) &&
-        .interactive_rich_value(x)
-    ) {
-      return(invisible(NULL))
-    }
-    owner <- owner %||% title_key
-    registry_key <- paste0(view_type, ":", owner)
-    dataview_registry <- .sess_env$dataview_registry
-    view_id <- if (
-      nzchar(title_key) && exists(registry_key, envir = dataview_registry, inherits = FALSE)
-    ) {
-      get(registry_key, envir = dataview_registry, inherits = FALSE)
-    } else {
-      id <- dataview_new_id()
-      if (nzchar(title_key)) {
-        assign(registry_key, id, envir = dataview_registry)
-      }
-      id
-    }
-
-    if (view_type == "table") {
-      registration <- dataview_register(x, view_id = view_id)
-
-      notify_client(
-        "dataview",
-        list(
-          title = title,
-          source = "table",
-          type = "json",
-          view_id = registration$view_id,
-          state_generation = registration$state_generation
-        )
-      )
-    } else if (view_type == "list") {
-      context <- .sess_env$listview_context
-      if (is.null(context) && missing(title)) {
-        context <- listview_expression_context(original_expression, parent.frame(), owner, x)
-      }
-      root <- if (is.null(context)) listview_state(x, title_key, owner) else context$root
-      navigation <- if (is.null(context)) {
-        listview_navigation(listview_location(root))
-      } else {
-        context$navigation
-      }
-      root <- dataview_set_state(view_id, root)
-      notify_client(
-        "dataview",
-        list(
-          title = title,
-          source = view_type,
-          type = "json",
-          view_id = view_id,
-          state_generation = root$state_generation,
-          navigation = navigation
-        )
-      )
-    } else {
-      code <- if (is.primitive(x)) utils::capture.output(print(x)) else deparse(x)
-      file_path <- .sess_env$dataviews[[view_id]]$file %||%
-        tempfile(tmpdir = .sess_env$tempdir, fileext = ".R")
-      writeLines(code, file_path)
-      .sess_env$dataviews[[view_id]] <- list(type = "object", file = file_path)
-      notify_client(
-        "dataview",
-        list(title = title, file = file_path, source = "object", type = "R")
-      )
-    }
-  }
-  .runtime_rebind("View", show_dataview, ns = "utils")
 
   # 2. Browser & Webview Options
   .sess_env$runtime_start_phase <- "viewer-options"

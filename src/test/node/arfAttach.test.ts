@@ -361,8 +361,8 @@ suite('arf inspection calls', () => {
             async (inspection) => {
                 for (const expected of results) {
                     const actual = await inspection.request({
-                        method: 'dataview_dispose',
-                        params: { view_id: String(index) },
+                        method: 'workspace_view',
+                        params: { name: String(index) },
                     });
                     assert.deepStrictEqual(actual, expected);
                 }
@@ -389,9 +389,12 @@ suite('arf inspection calls', () => {
             [
                 -32014,
                 'R error',
-                { message: 'Unknown dataview id: v', class: ['simpleError', 'error', 'condition'] },
+                {
+                    message: 'Unknown workspace object: v',
+                    class: ['simpleError', 'error', 'condition'],
+                },
                 'r_error',
-                /failed: Unknown dataview id: v/,
+                /failed: Unknown workspace object: v/,
             ],
             [-32016, 'Interrupted', { class: ['interrupt'] }, 'interrupted', /was interrupted/],
             [-32010, 'No such handler', undefined, 'unpublished', /not published/],
@@ -408,8 +411,8 @@ suite('arf inspection calls', () => {
                 for (const [, , data, kind, pattern] of cases) {
                     const error = await failure(
                         inspection.request({
-                            method: 'dataview_init',
-                            params: { view_id: String(index) },
+                            method: 'workspace_view',
+                            params: { name: String(index) },
                             timeout: 7,
                         }),
                     );
@@ -581,13 +584,13 @@ suite('arf inspection calls', () => {
                 const same = inspection.request({ method: 'workspace', params: { revision: 1 } });
                 const other = inspection.request({ method: 'workspace', params: { revision: 2 } });
                 // Not read-only requests: each one runs.
-                const dispose = inspection.request({
-                    method: 'dataview_dispose',
-                    params: { view_id: 'v' },
+                const open = inspection.request({
+                    method: 'workspace_view',
+                    params: { name: 'v' },
                 });
-                const disposeAgain = inspection.request({
-                    method: 'dataview_dispose',
-                    params: { view_id: 'v' },
+                const openAgain = inspection.request({
+                    method: 'workspace_view',
+                    params: { name: 'v' },
                 });
                 await until(() => requests.length === 1);
                 await new Promise((resolve) => setTimeout(resolve, 50));
@@ -598,13 +601,13 @@ suite('arf inspection calls', () => {
                 await answer(1, 'second');
                 assert.strictEqual(await other, 'second');
                 await answer(2, true);
-                assert.strictEqual(await dispose, true);
+                assert.strictEqual(await open, true);
                 await answer(3, true);
-                assert.strictEqual(await disposeAgain, true);
+                assert.strictEqual(await openAgain, true);
                 assert.strictEqual(requests.length, 4);
                 assert.deepStrictEqual(
                     requests.map((request) => params(request).args),
-                    ['{"revision":1}', '{"revision":2}', '{"view_id":"v"}', '{"view_id":"v"}'],
+                    ['{"revision":1}', '{"revision":2}', '{"name":"v"}', '{"name":"v"}'],
                 );
             },
         );
@@ -708,18 +711,18 @@ suite('arf inspection calls', () => {
             () => undefined,
             async (inspection, requests) => {
                 const first = inspection.request({
-                    method: 'dataview_init',
-                    params: { view_id: '0' },
+                    method: 'workspace_view',
+                    params: { name: '0' },
                 });
                 await until(() => requests.length === 1);
                 const waiting = Array.from({ length: 32 }, (_, index) =>
                     inspection.request({
-                        method: 'dataview_init',
-                        params: { view_id: String(index + 1) },
+                        method: 'workspace_view',
+                        params: { name: String(index + 1) },
                     }),
                 );
                 const overflow = await failure(
-                    inspection.request({ method: 'dataview_init', params: { view_id: 'more' } }),
+                    inspection.request({ method: 'workspace_view', params: { name: 'more' } }),
                 );
                 assert.strictEqual(overflow.kind, 'overloaded');
                 inspection.close(new Error('closed for the test'));
@@ -739,9 +742,9 @@ suite('arf inspection calls', () => {
 suite('arf inspection handlers', () => {
     const handlers = (names: string[], state = 'locked') => ({ state, handlers: names });
 
-    test('publishes ten selectors in one namespace, and none for socket-only methods', () => {
-        assert.strictEqual(INSPECTION_SELECTORS.length, 10);
-        assert.strictEqual(new Set(INSPECTION_SELECTORS).size, 10);
+    test('publishes five selectors in one namespace, and none for socket-only methods', () => {
+        assert.strictEqual(INSPECTION_SELECTORS.length, 5);
+        assert.strictEqual(new Set(INSPECTION_SELECTORS).size, 5);
         assert.ok(INSPECTION_SELECTORS.every((name) => name.startsWith('vscode-r.inspect.json/')));
         assert.deepStrictEqual(
             INSPECTION_SELECTORS,

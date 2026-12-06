@@ -144,6 +144,8 @@ writeLines(
     "  connection_test$.session_id <- function() 'fixture-session'",
     "  connection_test$`%||%` <- function(x, y) if (is.null(x)) y else x",
     "  connection_test$.resolve_plot_backend <- function(x) 'standard'",
+    "  connection_test$.jdv_load_available <- function() invisible(FALSE)",
+    "  connection_test$.jdv_supported <- function() FALSE",
     "  connection_test$.resolve_endpoint <- function(endpoint=NULL, ...) {",
     "    if (is.null(endpoint)) '' else endpoint",
     "  }",

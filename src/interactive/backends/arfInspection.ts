@@ -207,7 +207,6 @@ const COALESCED: ReadonlySet<InspectionMethod> = new Set([
     'workspace_children',
     'hover',
     'completion',
-    'dataview_page',
 ]);
 
 interface Job {

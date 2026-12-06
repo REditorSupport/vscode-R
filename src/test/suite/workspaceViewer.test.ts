@@ -234,6 +234,7 @@ suite('Workspace Viewer', () => {
     });
 
     test('View and Remove use the node owner and quote non-syntactic names', async () => {
+        first.jdv = true;
         session.updateSessionWorkspace(first, data('odd " name'));
         const node = (await envNodes())[0];
         await session.activateSession(second);
@@ -241,7 +242,9 @@ suite('Workspace Viewer', () => {
         await workspace.removeItem(node);
         sinon.assert.calledWithExactly(
             first.execute as sinon.SinonStub,
-            String.raw`View(get("odd \" name", envir = .GlobalEnv, inherits = FALSE), title = "odd \" name")`,
+            sinon.match(
+                String.raw`View(get("odd \" name", envir = .GlobalEnv, inherits = FALSE), title = "odd \" name")`,
+            ),
         );
         sinon.assert.calledWithExactly(
             first.execute as sinon.SinonStub,
@@ -251,6 +254,7 @@ suite('Workspace Viewer', () => {
     });
 
     test('View and Remove send to a public API bound pseudoterminal after terminal focus changes', async () => {
+        first.jdv = true;
         first.execute = undefined;
         second.execute = undefined;
         const sendText = sandbox.stub();
@@ -294,7 +298,9 @@ suite('Workspace Viewer', () => {
         await workspace.removeItem(node);
         sinon.assert.calledWithExactly(
             sendText,
-            'View(get("table", envir = .GlobalEnv, inherits = FALSE), title = "table")',
+            sinon.match(
+                'View(get("table", envir = .GlobalEnv, inherits = FALSE), title = "table")',
+            ),
         );
         sinon.assert.calledWithExactly(sendText, 'rm(list = "table", envir = .GlobalEnv)');
         sinon.assert.notCalled(otherSendText);
@@ -307,7 +313,44 @@ suite('Workspace Viewer', () => {
         sinon.assert.notCalled(otherSendText);
     });
 
+    test('Workspace explains why neither root nor nested items can open without jdv', async () => {
+        session.updateSessionWorkspace(first, data('nested'));
+        const request = sandbox.stub().resolves({
+            children: [
+                {
+                    str: '$ table',
+                    type: 'list',
+                    has_children: false,
+                    viewable: true,
+                    selector: { kind: 'index', value: 1 },
+                },
+            ],
+        });
+        first.requester = request;
+        const node = (await envNodes())[0];
+        const [child] = await provider.getChildren(node);
+        assert.ok(child);
+        request.resetHistory();
+        const warning = sandbox.stub(vscode.window, 'showWarningMessage').resolves(undefined);
+        await workspace.viewItem(node);
+        await workspace.viewItem(child as workspace.GlobalEnvItem);
+        sinon.assert.notCalled(request);
+        sinon.assert.notCalled(first.execute as sinon.SinonStub);
+        sinon.assert.calledTwice(warning);
+        sinon.assert.alwaysCalledWithMatch(warning, sinon.match(/compatible jdv is unavailable/));
+    });
+
+    test('Workspace asks to restart an Interactive session whose agent predates jdv', async () => {
+        first.jdv = undefined;
+        session.updateSessionWorkspace(first, data('table'));
+        const warning = sandbox.stub(vscode.window, 'showWarningMessage').resolves(undefined);
+        await workspace.viewItem((await envNodes())[0]);
+        sinon.assert.notCalled(first.execute as sinon.SinonStub);
+        sinon.assert.calledOnceWithMatch(warning, sinon.match(/earlier version of vscode-R/));
+    });
+
     test('nested View keeps the originating session after focus changes', async () => {
+        first.jdv = true;
         session.updateSessionWorkspace(first, data('nested'));
         const request = sandbox.stub().resolves({
             children: [

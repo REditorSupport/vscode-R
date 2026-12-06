@@ -926,9 +926,6 @@ export class SessionAgent {
                 }
                 this.event(event.type, { method: event.method, params: event.params }, executionId);
                 break;
-            case 'viewer':
-                this.event(event.type, { method: event.method, params: event.params }, executionId);
-                break;
             case 'workspaceChanged':
                 this.workspaceRefresh.invalidate(25);
                 break;

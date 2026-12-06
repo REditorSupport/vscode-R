@@ -126,13 +126,19 @@ export function getJdvAddress(sessionId: string, hostKey = sessionId): Promise<s
                 }
                 const viewer = viewerColumn();
                 if (viewer) {
-                    void openJdvView(
-                        descriptor,
-                        sessionId,
-                        viewer,
-                        peer,
-                        rowCountScope(sessionId, address),
-                    );
+                    try {
+                        openJdvView(
+                            descriptor,
+                            sessionId,
+                            viewer,
+                            peer,
+                            rowCountScope(sessionId, address),
+                        );
+                    } catch (error) {
+                        void window.showErrorMessage(
+                            `Unable to open the data viewer: ${errorMessage(error)}`,
+                        );
+                    }
                 } else {
                     void peer
                         .request('view/close', {
@@ -268,13 +274,13 @@ function errorMessage(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
 }
 
-async function openJdvView(
+function openJdvView(
     descriptor: JdvDescriptor,
     sessionId: string | null,
     viewer: string,
     peer: JdvPeer,
     hintScope: string,
-): Promise<void> {
+): void {
     const key = panelKey(sessionId, descriptor.view);
     const existing = panels.get(key);
     // jdv titles a child view when its parent has a title; an untitled parent leaves it
@@ -326,11 +332,11 @@ async function openJdvView(
         if (revealsPanel(descriptor)) {
             existing.panel.reveal(existing.panel.viewColumn, true);
         }
-        existing.panel.webview.html = await renderPanel(existing);
+        existing.panel.webview.html = renderPanel(existing);
         return;
     }
 
-    const resDir = path.join(extensionContext.extensionPath, 'dist', 'resources');
+    const resDir = resourceDirectory();
     const panel = window.createWebviewPanel(
         'dataview',
         title,
@@ -375,21 +381,26 @@ async function openJdvView(
     webview.onDidReceiveMessage((message: unknown) => {
         void handleMessage(state, webview, message as JsonObject);
     });
-    webview.html = await renderPanel(state);
+    webview.html = renderPanel(state);
 }
 
-async function renderPanel(state: JdvPanel): Promise<string> {
+// The session watcher's resource directory is unset when R Interactive runs without it.
+function resourceDirectory(): string {
+    return path.join(extensionContext.extensionPath, 'dist', 'resources');
+}
+
+function renderPanel(state: JdvPanel): string {
     const webview = state.panel.webview;
     const refreshable = canRefresh(state.descriptor);
     const tracking = state.descriptor.tracking;
     if (state.descriptor.kind === 'grid') {
         return session.getTableHtml(
             webview,
-            undefined,
             state.title,
             state.sessionId,
             refreshable,
             tracking,
+            resourceDirectory(),
         );
     }
     return session.getListHtml(
@@ -399,6 +410,7 @@ async function renderPanel(state: JdvPanel): Promise<string> {
         state.sessionId,
         refreshable,
         tracking,
+        resourceDirectory(),
     );
 }
 

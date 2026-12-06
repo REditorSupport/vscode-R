@@ -1,6 +1,3 @@
-# These tests cover the sess data viewer; keep it when jdv is installed.
-options(sess.dataviewer = "sess")
-
 # dispatch_message routes responses to pending_responses
 local({
   .sess_env <- sess:::.sess_env
@@ -45,54 +42,6 @@ local({
   expect_equal(resp$code, -32601L)
 })
 
-# Handler and serialization failures return RPC errors without breaking later requests.
-local({
-  .sess_env <- sess:::.sess_env
-  orig_con <- .sess_env$con
-  orig_dataviews <- .sess_env$dataviews
-  pipe <- processx::conn_create_pipepair()
-  on.exit(
-    {
-      .sess_env$con <- orig_con
-      .sess_env$dataviews <- orig_dataviews
-      lapply(pipe, close)
-    },
-    add = TRUE
-  )
-  .sess_env$con <- pipe[[2L]]
-  request <- function(method, view_id) {
-    sess:::dispatch_message(as.character(jsonlite::toJSON(
-      list(jsonrpc = "2.0", id = "failure", method = method, params = list(view_id = view_id)),
-      auto_unbox = TRUE
-    )))
-  }
-  response <- function() {
-    jsonlite::fromJSON(processx::conn_read_chars(pipe[[1L]]))
-  }
-
-  expect_warning(request("dataview_page", "missing"), "Unknown dataview id")
-  failed <- response()
-  expect_equal(failed$id, "failure")
-  expect_equal(failed$error$code, -32603L)
-  expect_true(grepl("Unknown dataview id", failed$error$message, fixed = TRUE))
-  expect_null(failed$result)
-
-  view_id <- sess:::dataview_register(data.frame(value = 1:2))$view_id
-  # Force a serialization failure after the handler returns.
-  .sess_env$dataviews[[view_id]]$columns[[2L]]$headerTooltip <- 1 + 2i
-  expect_warning(request("dataview_init", view_id), "digits")
-  failed <- response()
-  expect_equal(failed$id, "failure")
-  expect_equal(failed$error$code, -32603L)
-  expect_true(grepl("digits", failed$error$message, fixed = TRUE))
-  expect_null(failed$result)
-
-  request("dataview_page", view_id)
-  page <- response()
-  expect_null(page$error)
-  expect_equal(page$result$rows[["1"]], 1:2)
-})
-
 # ipc_write returns FALSE when no connection is open
 local({
   .sess_env <- sess:::.sess_env
@@ -120,133 +69,78 @@ local({
   )
 })
 
-# dataview init/page/dispose lifecycle works
+# Opening a nested Workspace item checks the viewer route first, never evaluates
+# an active binding, and rejects a cached path whose names no longer match.
 local({
+  ns <- asNamespace("sess")
   .sess_env <- sess:::.sess_env
-  orig_dataviews <- .sess_env$dataviews
-  orig_con <- .sess_env$con
-  pipe <- processx::conn_create_pipepair()
+  shown <- list()
+  show <- get(".jdv_show", envir = ns)
+  unlockBinding(".jdv_show", ns)
+  assign(
+    ".jdv_show",
+    function(x, title_key, binding = NULL, address = NULL) {
+      # The destination comes from the session's route, never from the request.
+      shown[[length(shown) + 1L]] <<- list(x, title_key, address)
+      TRUE
+    },
+    envir = ns
+  )
+  old_route <- .sess_env$attach_jdv
+  .sess_env$attach_jdv <- list(revision = 2, address = "current")
+  name <- basename(tempfile("workspace_view_"))
   on.exit(
     {
-      .sess_env$dataviews <- orig_dataviews
-      .sess_env$con <- orig_con
-      lapply(pipe, close)
+      assign(".jdv_show", show, envir = ns)
+      lockBinding(".jdv_show", ns)
+      .sess_env$attach_jdv <- old_route
+      rm(list = name, envir = .GlobalEnv)
     },
     add = TRUE
   )
-  .sess_env$con <- pipe[[2L]]
-
-  .sess_env$dataviews <- list()
-
-  df <- data.frame(
-    a = c(
-      1.54e-03,
-      1.54e-04,
-      1.54e-05,
-      1.54e-06,
-      6.65e-13,
-      1.54e-100,
-      -1.54e-05,
-      0,
-      1.23456789,
-      42
-    ),
-    b = letters[1:10]
+  calls <- 0L
+  object <- new.env(parent = emptyenv())
+  makeActiveBinding(
+    "counter",
+    function() {
+      calls <<- calls + 1L
+      "value"
+    },
+    object
   )
-  registration <- sess:::dataview_register(df)
-
-  expect_true(is.character(registration$view_id))
-  expect_equal(registration$total_rows, nrow(df))
-  expect_length(registration$columns, 3)
-
-  init_res <- sess:::handle_dataview_init(list(view_id = registration$view_id))
-  expect_equal(init_res$totalRows, nrow(df))
-  expect_length(init_res$columns, 3)
-
-  page_res <- sess:::handle_dataview_page(list(
-    view_id = registration$view_id,
-    startRow = 0L,
-    endRow = nrow(df) - 1L,
-    sortModel = list(),
-    filterModel = list()
-  ))
-
-  expected <- head(df$a, -1L)
-  expect_equal(nrow(page_res$rows), nrow(df) - 1L)
-  expect_equal(page_res$rows[["1"]], expected)
-
-  sess:::rpc_reply("page", page_res)
-  response <- jsonlite::fromJSON(processx::conn_read_chars(pipe[[1L]]))
-  expect_true(all(abs(response$result$rows[["1"]] - expected) <= abs(expected) * 1e-14))
-
-  disposed <- sess:::handle_dataview_dispose(list(
-    view_id = registration$view_id,
-    state_generation = registration$state_generation
-  ))
-  expect_true(isTRUE(disposed))
-  expect_error(
-    sess:::handle_dataview_init(list(view_id = registration$view_id)),
-    "Unknown dataview id"
-  )
-})
-
-# dataview paging applies global filter and sort
-local({
-  .sess_env <- sess:::.sess_env
-  orig_dataviews <- .sess_env$dataviews
-  on.exit(.sess_env$dataviews <- orig_dataviews, add = TRUE)
-
-  .sess_env$dataviews <- list()
-
-  df <- data.frame(a = c(1.54e-05, 3.54e-05, 2.54e-05), b = c("apple", "banana", "berry"))
-  registration <- sess:::dataview_register(df)
-
-  filtered <- sess:::handle_dataview_page(list(
-    view_id = registration$view_id,
-    startRow = 0L,
-    endRow = 10L,
-    sortModel = list(),
-    filterModel = list("2" = list(filterType = "text", type = "contains", filter = "b"))
-  ))
-
-  expect_equal(filtered$totalRows, 2)
-  expect_equal(nrow(filtered$rows), 2)
-  expect_equal(filtered$rows[["2"]], c("banana", "berry"))
-
-  sorted <- sess:::handle_dataview_page(list(
-    view_id = registration$view_id,
-    startRow = 0L,
-    endRow = 10L,
-    sortModel = list(list(colId = "1", sort = "desc")),
-    filterModel = list()
-  ))
-
-  expect_equal(sorted$totalRows, 3)
-  expect_equal(sorted$rows[["1"]], sort(df$a, decreasing = TRUE))
-
-  for (value in df$a[1:2]) {
-    filtered <- sess:::handle_dataview_page(list(
-      view_id = registration$view_id,
-      filterModel = list("1" = list(filterType = "number", type = "equals", filter = value))
-    ))
-    expect_equal(filtered$rows[["1"]], value, tolerance = 1e-14)
+  object$values <- list(first = "A", second = "B")
+  assign(name, object, envir = .GlobalEnv)
+  view <- function(path, ...) {
+    tryCatch(sess:::handle_workspace_view(name, path, ...), error = conditionMessage)
   }
+  counter <- list(list(kind = "name", value = "counter"))
+  first <- list(
+    list(kind = "name", value = "values"),
+    list(kind = "index", value = 1L, name = "first")
+  )
+
+  expect_match(view(counter, 1, "old"), "route changed")
+  expect_match(view(first, NULL, "current"), "route changed")
+  expect_match(view(counter, 2, "current"), "Active bindings")
+  expect_identical(calls, 0L)
+
+  expect_true(view(first, 2, "current"))
+  expect_identical(shown[[1L]], list("A", paste0(name, "$values$first"), NULL))
+  object$values <- object$values[2:1]
+  expect_match(view(first), "Refresh the Workspace view")
+  expect_identical(length(shown), 1L)
 })
 
 # Runtime startup and shutdown are reversible and idempotent.
 local({
   .sess_env <- sess:::.sess_env
   old_plot_path <- .sess_env$latest_plot_path
-  old_dataviews <- .sess_env$dataviews
-  old_dataview_registry <- .sess_env$dataview_registry
   .sess_env$latest_plot_path <- tempfile(fileext = ".png")
   on.exit(
     {
       sess:::runtime_stop()
       unlink(.sess_env$latest_plot_path)
       .sess_env$latest_plot_path <- old_plot_path
-      .sess_env$dataviews <- old_dataviews
-      .sess_env$dataview_registry <- old_dataview_registry
     },
     add = TRUE
   )
@@ -260,19 +154,8 @@ local({
   old_help_method <- utils::getS3method("print", "help_files_with_topic", envir = baseenv())
   old_s3_registry <- getNamespaceInfo(utils_ns, "S3methods")
 
-  stale_registry <- new.env(parent = emptyenv())
-  assign("stale view", "stale_view_id", envir = stale_registry)
-  .sess_env$dataviews <- list(stale_view_id = list())
-  .sess_env$dataview_registry <- stale_registry
-  sess:::runtime_stop()
-  expect_equal(.sess_env$dataviews, list())
-  expect_length(ls(.sess_env$dataview_registry, all.names = TRUE), 0L)
-
   sess:::runtime_start(use_rstudioapi = FALSE, plot_backend = "standard")
-  expect_equal(.sess_env$dataviews, list())
-  expect_length(ls(.sess_env$dataview_registry, all.names = TRUE), 0L)
   expect_true(isTRUE(sess:::.runtime_state()$active))
-  expect_false(identical(get("View", utils_ns, inherits = FALSE), old_view))
   expect_true(is.function(getOption("viewer")))
   expect_false(identical(
     utils::getS3method("print", "help_files_with_topic", envir = baseenv()),
@@ -283,40 +166,19 @@ local({
   expect_false(identical(getHook("plot.new"), old_plot_hook))
   expect_false(identical(getHook("grid.newpage"), old_grid_hook))
 
-  dataview_data <- data.frame(value = 1:2)
-  assign(
-    "table:lifecycle dataview",
-    "runtime_view_before_restart",
-    envir = .sess_env$dataview_registry
-  )
-  utils::View(dataview_data, title = "lifecycle dataview")
-  first_view_id <- get("table:lifecycle dataview", envir = .sess_env$dataview_registry)
-  expect_identical(first_view_id, "runtime_view_before_restart")
-  expect_true(first_view_id %in% names(.sess_env$dataviews))
-
   grDevices::pdf(NULL)
   sess:::.runtime_track_device()
   runtime_device <- grDevices::dev.cur()
 
   callbacks_after_first_start <- getTaskCallbackNames()
   sess:::runtime_start(use_rstudioapi = FALSE, plot_backend = "standard")
-  expect_equal(.sess_env$dataviews, list())
-  expect_length(ls(.sess_env$dataview_registry, all.names = TRUE), 0L)
   expect_equal(length(grep("^sess.workspace$", getTaskCallbackNames())), 1L)
   expect_equal(
     length(grep("^sess.plot$", getTaskCallbackNames())),
     length(grep("^sess.plot$", callbacks_after_first_start))
   )
 
-  utils::View(dataview_data, title = "lifecycle dataview")
-  second_view_id <- get("table:lifecycle dataview", envir = .sess_env$dataview_registry)
-  expect_false(identical(first_view_id, second_view_id))
-  expect_true(second_view_id %in% names(.sess_env$dataviews))
-
   sess:::runtime_stop()
-  expect_equal(.sess_env$dataviews, list())
-  expect_length(ls(.sess_env$dataview_registry, all.names = TRUE), 0L)
-  expect_error(sess:::handle_dataview_init(list(view_id = second_view_id)), "Unknown dataview id")
   expect_false(isTRUE(sess:::.runtime_state()$active))
   expect_identical(get("View", utils_ns, inherits = FALSE), old_view)
   expect_identical(getOption("browser"), old_options$browser)
@@ -334,6 +196,28 @@ local({
   expect_identical(getNamespaceInfo(utils_ns, "S3methods"), old_s3_registry)
   expect_equal(length(grep("^sess.workspace$", getTaskCallbackNames())), 0L)
   expect_equal(length(grep("^sess.plot$", getTaskCallbackNames())), 0L)
+})
+
+# A session without compatible jdv keeps the ordinary R View binding.
+local({
+  ns <- asNamespace("sess")
+  min_version <- ns$.jdv_min_version
+  set_minimum <- function(version) {
+    unlockBinding(".jdv_min_version", ns)
+    assign(".jdv_min_version", version, envir = ns)
+    lockBinding(".jdv_min_version", ns)
+  }
+  on.exit(
+    {
+      sess:::runtime_stop()
+      set_minimum(min_version)
+    },
+    add = TRUE
+  )
+  set_minimum("999.0.0")
+  standard <- utils::View
+  sess:::runtime_start(use_rstudioapi = FALSE, plot_backend = "standard")
+  expect_identical(utils::View, standard)
 })
 
 # Cleanup preserves options and bindings changed by user code after startup.

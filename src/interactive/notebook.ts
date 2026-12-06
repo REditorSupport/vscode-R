@@ -1,3 +1,4 @@
+import { migrateSavedViewerOutput } from './savedViewerOutput';
 import * as vscode from 'vscode';
 
 interface SavedCell {
@@ -10,6 +11,71 @@ interface SavedCell {
 }
 
 export const DISPLAY_MIME = 'application/vnd.vscode-r.display+json';
+
+export function savedViewerItems(
+    display: Record<string, unknown>,
+): vscode.NotebookCellOutputItem[] | undefined {
+    const migrated = migrateSavedViewerOutput(display);
+    return migrated && migratedItems(migrated);
+}
+
+function migratedItems(migrated: { text: string; html?: string }): vscode.NotebookCellOutputItem[] {
+    const text = vscode.NotebookCellOutputItem.text(migrated.text);
+    return migrated.html
+        ? [vscode.NotebookCellOutputItem.text(migrated.html, 'text/html'), text]
+        : [text];
+}
+
+/**
+ * Each legacy viewer item becomes an output of its own, so that its HTML and
+ * text never collide with another item of the same MIME type, which VS Code
+ * would drop. The rest of the output is kept, except a plain-text fallback
+ * identical to a converted printout.
+ */
+function deserializeOutput(output: SavedCell['outputs'][number]): vscode.NotebookCellOutput[] {
+    const converted: vscode.NotebookCellOutput[] = [];
+    const printed = new Set<string>();
+    const rest = output.items.flatMap((item) => {
+        const bytes = Buffer.from(item.data, 'base64');
+        if (item.mime === DISPLAY_MIME) {
+            try {
+                const display = JSON.parse(bytes.toString()) as Record<string, unknown>;
+                const migrated = migrateSavedViewerOutput(display);
+                if (migrated) {
+                    if (migrated.printed) {
+                        printed.add(display.printedText as string);
+                    }
+                    converted.push(
+                        new vscode.NotebookCellOutput(migratedItems(migrated), output.metadata),
+                    );
+                    return [];
+                }
+            } catch {
+                converted.push(
+                    new vscode.NotebookCellOutput(
+                        [
+                            vscode.NotebookCellOutputItem.text(
+                                'This saved output could not be read. Run this cell again to recreate it.',
+                            ),
+                        ],
+                        output.metadata,
+                    ),
+                );
+                return [];
+            }
+        }
+        return [new vscode.NotebookCellOutputItem(bytes, item.mime)];
+    });
+    const kept = converted.length
+        ? rest.filter(
+              (item) =>
+                  item.mime !== 'text/plain' || !printed.has(Buffer.from(item.data).toString()),
+          )
+        : rest;
+    return kept.length || !converted.length
+        ? [...converted, new vscode.NotebookCellOutput(kept, output.metadata)]
+        : converted;
+}
 
 /** Native Interactive uses the IPython serializer, which retains only metadata.metadata. */
 export function persistentCellMetadata(
@@ -174,19 +240,7 @@ export class InteractiveSerializer implements vscode.NotebookSerializer {
             const data = new vscode.NotebookCellData(cell.kind, cell.value, cell.language);
             data.metadata = cell.metadata;
             data.executionSummary = cell.summary;
-            data.outputs = cell.outputs.map(
-                (output) =>
-                    new vscode.NotebookCellOutput(
-                        output.items.map(
-                            (item) =>
-                                new vscode.NotebookCellOutputItem(
-                                    Buffer.from(item.data, 'base64'),
-                                    item.mime,
-                                ),
-                        ),
-                        output.metadata,
-                    ),
-            );
+            data.outputs = cell.outputs.flatMap(deserializeOutput);
             return data;
         });
         const notebook = new vscode.NotebookData(cells);

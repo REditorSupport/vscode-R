@@ -265,11 +265,7 @@ The attached socket's lifetime controls cleanup. A replacement socket with the
 same identity supersedes the old one; a late close cannot remove its replacement.
 A fork child receives its own identity. Terminal PID association is local-only.
 
-Protocol version 3 retains the viewer-state generation contract: dynamic table
-and list `dataview` notifications provide `state_generation`, and
-`dataview_dispose` requires it. Both the extension and `sess` must support version
-3. The extension/webview `documentGeneration` field is internal to the client
-and is not part of the `sess` IPC contract.
+Protocol version 3 attach metadata includes whether jdv is available in the session.
 
 ### Notifications from R to client
 
@@ -278,7 +274,6 @@ Sent with `notify_client()`.
 | Method | Params | Sent when |
 |---|---|---|
 | `workspace_updated` | none | A top-level command completes. |
-| `dataview` | `title`, `source`, `type`; `view_id` and `state_generation` for tables/lists, plus `navigation` for lists; `file` for other objects | `View()` is called. |
 | `plot_updated` | none | The standard device records a new or changed plot. |
 | `httpgd` | `url` | An httpgd device is opened. |
 | `help` | `requestPath` | A help page or help search is printed. |
@@ -309,16 +304,6 @@ arrives. All are used by `rstudioapi` emulation:
 | `hover` | `expr` | `str`: the `str()` output of the evaluated expression |
 | `completion` | `expr`, `trigger` (`$` or `@`) | Array of `{name, type, str}`, where `str` is the element's class |
 | `plot_latest` | `width`, `height`, `format` (`svglite` or `png`), `devArgs` | `format`, `data` (base64) |
-| `dataview_init` | `view_id` | `columns`, `totalRows` |
-| `dataview_page` | `view_id`, `startRow`, `endRow`, `sortModel`, `filterModel` | `rows`, `totalRows`, `totalUnfiltered`, `lastRow` |
-| `dataview_dispose` | `view_id`, `state_generation` | `true` |
-
-`state_generation` is an integer issued by `sess` when viewer data is registered.
-It changes when data for an existing `view_id` is replaced. When closing a viewer,
-the client sends the `state_generation` from its latest `dataview` notification.
-Disposal deletes data only if the generation matches the current registration;
-a missing or mismatched generation leaves the data intact and still returns
-`true`. This prevents a delayed close request from deleting replacement data.
 
 Example exchange:
 

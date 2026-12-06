@@ -280,7 +280,7 @@ suite('Data viewer filters in a webview', () => {
             }
         });
 
-        const html = await session.getTableHtml(webview, undefined, 'Filter regression');
+        const html = session.getTableHtml(webview, 'Filter regression');
         const end = html.lastIndexOf('</body>');
         assert.ok(end >= 0, 'the viewer page ends with a body element');
         // Concatenation, not String.replace(), so "$" sequences in the script stay literal.

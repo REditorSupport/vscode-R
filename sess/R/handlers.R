@@ -176,18 +176,49 @@ get_workspace_data <- function(revision = NULL) {
   c(snapshot, list(revision = current_revision))
 }
 
+# Resolve a Workspace path without evaluating active bindings. A path cached by
+# the Workspace view can be stale: ask for a refresh instead of opening another value.
 workspace_object <- function(name, path = list()) {
-  object <- get(name, envir = .GlobalEnv, inherits = FALSE)
+  object <- workspace_binding(name, .GlobalEnv)
   for (selector in path) {
     object <- switch(
       selector$kind,
-      index = object[[as.integer(selector$value)]],
-      name = get(selector$value, envir = object, inherits = FALSE),
+      index = {
+        index <- as.integer(selector$value)
+        if (
+          index > length(object) ||
+            !identical(workspace_name_at(object, index), workspace_name_at(selector, "name"))
+        ) {
+          workspace_stale()
+        }
+        object[[index]]
+      },
+      name = workspace_binding(selector$value, object),
       slot = methods::slot(object, selector$value),
       stop("Unknown workspace selector")
     )
   }
   object
+}
+
+workspace_binding <- function(name, envir) {
+  if (!exists(name, envir = envir, inherits = FALSE)) {
+    workspace_stale()
+  }
+  if (bindingIsActive(name, envir)) {
+    stop("Active bindings are not evaluated from the Workspace view.", call. = FALSE)
+  }
+  get(name, envir = envir, inherits = FALSE)
+}
+
+# An element name as the Workspace view records it: "" when unnamed.
+workspace_name_at <- function(x, at) {
+  name <- if (is.character(at)) x[[at]] else names(x)[at]
+  if (length(name) != 1L || is.na(name)) "" else name
+}
+
+workspace_stale <- function() {
+  stop("This Workspace item has changed. Refresh the Workspace view and try again.", call. = FALSE)
 }
 
 workspace_child_page_size <- 500L
@@ -211,290 +242,76 @@ workspace_child_label <- function(name, index) {
   }
 }
 
-# Keep one viewer of each type for a workspace root, including its descendants.
-workspace_show_view <- function(object, title, owner, context = NULL) {
-  previous <- .sess_env$view_owner
-  previous_context <- .sess_env$listview_context
-  on.exit(
-    {
-      .sess_env$view_owner <- previous
-      .sess_env$listview_context <- previous_context
-    },
-    add = TRUE
-  )
-  .sess_env$view_owner <- owner
-  .sess_env$listview_context <- context
-  utils::View(object, title = title)
-  TRUE
-}
-
 handle_workspace_view <- function(name, path = list(), jdv_revision = NULL, jdv_address = NULL) {
-  if (!is.null(jdv_revision)) {
+  # The request can only name the route it expects; the viewer is always the
+  # session's own route. Check it before reading the object.
+  if (!is.null(jdv_revision) || !is.null(jdv_address)) {
     route <- .sess_env$attach_jdv
     if (
-      !isTRUE(route[["revision"]] == jdv_revision) || !identical(route[["address"]], jdv_address)
+      is.null(jdv_revision) ||
+        !isTRUE(route[["revision"]] == jdv_revision) ||
+        !identical(route[["address"]], jdv_address)
     ) {
       stop("The jdv viewer route changed before this item could open. Try again.", call. = FALSE)
     }
   }
-  root <- listview_state(workspace_object(name), name, name)
-  context <- listview_context(root, path)
-  workspace_show_view(context$data, context$navigation$title, name, context)
-}
-
-# Lists and vectors share one viewer; only their row presentation differs.
-listview_supported <- function(object) {
-  !dataview_is_table(object) &&
-    (is.list(object) ||
-      is.pairlist(object) ||
-      is.environment(object) ||
-      isS4(object) ||
-      listview_is_vector(object))
-}
-
-listview_is_vector <- function(object) {
-  !dataview_is_table(object) && (is.atomic(object) || inherits(object, "POSIXlt"))
-}
-
-listview_state <- function(object, title, owner) {
-  kind <- if (is.environment(object)) {
-    "name"
-  } else if (isS4(object)) {
-    "slot"
-  } else {
-    "index"
-  }
-  list(
-    type = "list",
-    data = object,
-    title = title,
-    owner = owner,
-    kind = kind,
-    names = switch(
-      kind,
-      name = workspace_env_names(object),
-      slot = methods::slotNames(object),
-      index = names(object)
-    ),
-    child_names = new.env(parent = emptyenv())
-  )
-}
-
-# Resolve workspace selectors once; navigation paths are relative to the retained root.
-listview_context <- function(root, selectors, expression_env = NULL) {
-  location <- listview_location(
-    root,
-    selectors,
-    resolve_selectors = TRUE,
-    expression_env = expression_env
-  )
-  list(root = root, data = location$data, navigation = listview_navigation(location))
-}
-
-# Read a binding without invoking an active binding for a second time.
-listview_binding <- function(name, envir) {
-  while (!identical(envir, emptyenv()) && !exists(name, envir = envir, inherits = FALSE)) {
-    envir <- parent.env(envir)
-  }
-  if (identical(envir, emptyenv()) || bindingIsActive(name, envir)) {
-    return(NULL)
-  }
-  get(name, envir = envir, inherits = FALSE)
-}
-
-# Only known structural extraction can be represented by an index breadcrumb.
-listview_structural_extraction <- function(object, operator, envir) {
-  if (operator == "@") {
-    return(isS4(object))
-  }
-  if (!is.object(object)) {
-    return(TRUE)
-  }
-  if (isS4(object) || !identical(class(object), "data.frame")) {
-    return(FALSE)
-  }
-  if (
-    operator == "$" &&
-      !is.null(utils::getS3method("$", "data.frame", optional = TRUE, envir = envir))
-  ) {
-    return(FALSE)
-  }
-  # Check both the caller's extraction and the viewer's later indexed traversal.
-  all(vapply(
-    list(envir, environment(listview_location)),
-    function(method_env) {
-      identical(
-        utils::getS3method("[[", "data.frame", optional = TRUE, envir = method_env),
-        base::`[[.data.frame`
+  object <- workspace_object(name, path)
+  title <- name
+  for (selector in path) {
+    title <- paste0(
+      title,
+      switch(
+        selector$kind,
+        index = if (is.null(selector$name) || !nzchar(selector$name)) {
+          paste0("[[", selector$value, "]]")
+        } else {
+          paste0("$", selector$name)
+        },
+        name = paste0("$", selector$value),
+        slot = paste0("@", selector$value)
       )
-    },
-    logical(1)
-  ))
+    )
+  }
+  .jdv_show(object, title)
 }
 
-# Direct View(x$a) calls can also start with a complete breadcrumb path.
-listview_expression_context <- function(expression, envir, owner, value) {
+workspace_format_column <- function(values, truncate = TRUE) {
+  if (is.character(values)) {
+    return(if (truncate) interactive_preview_text(values) else values)
+  }
+  # jsonlite's complex formatter rejects the IPC precision setting, digits = NA.
+  if (is.complex(values)) {
+    formatted <- format(values, trim = TRUE, justify = "none")
+    formatted[is.na(values)] <- NA_character_
+    return(formatted)
+  }
+  if (is.list(values) && is.null(dim(values)) && !inherits(values, "POSIXlt")) {
+    return(lapply(values, interactive_cell_preview))
+  }
+  if (!is.object(values) || !is.null(dim(values))) {
+    return(values)
+  }
+
+  # Let the class supply its display, without changing the stored values used for sorting.
+  formatted <- tryCatch(format(values, trim = TRUE, justify = "none"), error = function(e) NULL)
+  if (!is.character(formatted) || !is.null(dim(formatted)) || length(formatted) != length(values)) {
+    formatted <- tryCatch(as.character(values), error = function(e) NULL)
+  }
+  if (!is.character(formatted) || !is.null(dim(formatted)) || length(formatted) != length(values)) {
+    return(values)
+  }
   tryCatch(
     {
-      selectors <- list()
-      while (is.call(expression) && length(expression) == 3L && is.symbol(expression[[1L]])) {
-        operator <- as.character(expression[[1L]])
-        if (!operator %in% c("$", "[[", "@")) {
-          return(NULL)
-        }
-        if (!identical(listview_binding(operator, envir), get(operator, envir = baseenv()))) {
-          return(NULL)
-        }
-        selector <- expression[[3L]]
-        if (operator %in% c("$", "@") && is.symbol(selector)) {
-          selector <- as.character(selector)
-        }
-        if (length(selector) != 1L || !(is.character(selector) || is.numeric(selector))) {
-          return(NULL)
-        }
-        selectors <- c(list(list(kind = operator, value = selector)), selectors)
-        expression <- expression[[2L]]
-      }
-      if (!length(selectors) || !is.symbol(expression)) {
-        return(NULL)
-      }
-      name <- as.character(expression)
-      object <- listview_binding(name, envir)
-      if (is.null(object) || !listview_structural_extraction(object, selectors[[1L]]$kind, envir)) {
-        return(NULL)
-      }
-      root <- listview_state(object, name, owner)
-      context <- listview_context(root, selectors, expression_env = envir)
-      # Even a safe path is optional: the already-evaluated argument is authoritative.
-      if (!identical(context$data, value)) return(NULL)
-      context
+      formatted[is.na(values)] <- NA_character_
+      formatted
     },
-    error = function(e) NULL
+    error = function(e) values
   )
 }
 
-listview_navigation <- function(location) {
-  list(
-    title = location$title,
-    path = I(location$path),
-    breadcrumbs = I(location$breadcrumbs),
-    vector = listview_is_vector(location$data)
-  )
-}
-
-handle_listview_navigate <- function(view_id, path = list()) {
-  state <- dataview_get_state(view_id)
-  if (!identical(state$type, "list")) {
-    stop("Not a list view")
-  }
-  location <- listview_location(state, path)
-  if (dataview_is_table(location$data)) {
-    return(workspace_show_view(location$data, location$title, state$owner %||% state$title))
-  }
-  if (!listview_supported(location$data)) {
-    stop("Not a list view")
-  }
-  listview_navigation(location)
-}
-
-listview_location <- function(
-  state,
-  path = list(),
-  resolve_selectors = FALSE,
-  expression_env = NULL
-) {
-  visited <- integer()
-  state$breadcrumbs <- list(list(label = state$title, path = I(list())))
-  for (index in path) {
-    if (resolve_selectors) {
-      if (
-        !is.null(expression_env) &&
-          !listview_structural_extraction(state$data, index$kind, expression_env)
-      ) {
-        stop("Cannot reconstruct custom extraction as an index path")
-      }
-      index <- if (index$kind %in% c("index", "[[") && is.numeric(index$value)) {
-        index$value
-      } else if (index$kind == "$" && state$kind == "index") {
-        pmatch(index$value, state$names, duplicates.ok = TRUE)
-      } else {
-        match(index$value, state$names)
-      }
-    }
-    child_count <- if (state$kind == "index") length(state$data) else length(state$names)
-    if (
-      length(index) != 1L ||
-        !is.numeric(index) ||
-        is.na(index) ||
-        index != as.integer(index) ||
-        index < 1L ||
-        index > child_count
-    ) {
-      stop("Invalid list item index")
-    }
-    child_name <- if (is.null(state$names)) NULL else state$names[[index]]
-    if (
-      state$kind == "name" &&
-        (!exists(child_name, envir = state$data, inherits = FALSE) ||
-          bindingIsActive(child_name, state$data))
-    ) {
-      stop("List item is unavailable")
-    }
-    child <- switch(
-      state$kind,
-      name = get(child_name, envir = state$data, inherits = FALSE),
-      slot = methods::slot(state$data, child_name),
-      index = state$data[[index]]
-    )
-    state$title <- if (state$kind == "slot") {
-      paste0(state$title, "@", child_name)
-    } else if (!is.null(child_name) && !is.na(child_name) && nzchar(child_name)) {
-      paste0(state$title, "$", child_name)
-    } else {
-      paste0(state$title, "[[", index, "]]")
-    }
-    state$data <- child
-    state$kind <- if (is.environment(child)) {
-      "name"
-    } else if (isS4(child)) {
-      "slot"
-    } else {
-      "index"
-    }
-    visited <- c(visited, index)
-    state$names <- switch(
-      state$kind,
-      name = {
-        # Reuse the binding snapshot without enumerating the environment again.
-        key <- paste(visited, collapse = "/")
-        if (
-          is.environment(state$child_names) &&
-            exists(key, envir = state$child_names, inherits = FALSE)
-        ) {
-          get(key, envir = state$child_names, inherits = FALSE)
-        } else {
-          child_names <- workspace_env_names(child)
-          if (is.environment(state$child_names)) assign(key, child_names, envir = state$child_names)
-          child_names
-        }
-      },
-      slot = methods::slotNames(child),
-      index = names(child)
-    )
-    label <- if (!is.null(child_name) && !is.na(child_name) && nzchar(child_name)) {
-      child_name
-    } else {
-      paste0("[[", index, "]]")
-    }
-    state$breadcrumbs <- c(state$breadcrumbs, list(list(label = label, path = I(as.list(visited)))))
-  }
-  state$path <- as.list(visited)
-  state
-}
-
-listview_format_values <- function(values) {
+workspace_format_values <- function(values) {
   # Format before extracting individual elements, which may discard their class.
-  formatted <- dataview_format_column(values)
+  formatted <- workspace_format_column(values)
   if (is.character(values) && !is.object(values)) {
     return(encodeString(formatted, quote = "\"", na.encode = TRUE))
   }
@@ -518,7 +335,7 @@ listview_format_values <- function(values) {
   formatted
 }
 
-listview_summary <- function(object) {
+workspace_child_summary <- function(object) {
   if (is.atomic(object) || inherits(object, "POSIXlt")) {
     size <- length(object)
     type <- if (is.object(object)) {
@@ -549,7 +366,7 @@ listview_summary <- function(object) {
     formatted <- if (numeric_preview) {
       vapply(values, format, "", digits = 3L, trim = TRUE, justify = "none")
     } else {
-      listview_format_values(values)
+      workspace_format_values(values)
     }
     paste0(type, shape, " ", paste(formatted, collapse = " "), if (size > preview_size) " ...")
   } else {
@@ -557,61 +374,32 @@ listview_summary <- function(object) {
   }
 }
 
-get_workspace_children <- function(name = NULL, path = list(), start = 1L, view_id = NULL) {
+get_workspace_children <- function(name, path = list(), start = 1L) {
   tryCatch(
     {
-      vector_rows <- FALSE
-      if (is.null(view_id)) {
-        object <- workspace_object(name, path)
-        kind <- if (is.environment(object)) {
-          "name"
-        } else if (isS4(object)) {
-          "slot"
-        } else {
-          "index"
-        }
-        child_names <- switch(
-          kind,
-          name = workspace_env_names(object),
-          slot = methods::slotNames(object),
-          index = names(object)
-        )
+      object <- workspace_object(name, path)
+      kind <- if (is.environment(object)) {
+        "name"
+      } else if (isS4(object)) {
+        "slot"
       } else {
-        state <- dataview_get_state(view_id)
-        if (!identical(state$type, "list")) {
-          stop("Not a list view")
-        }
-        state <- listview_location(state, path)
-        object <- state$data
-        vector_rows <- listview_is_vector(object)
-        kind <- if (vector_rows) "index" else state$kind
-        child_names <- if (vector_rows) names(object) else state$names
+        "index"
       }
-      child_count <- if (kind == "index") {
-        if (vector_rows) {
-          length(object)
-        } else {
-          workspace_child_count(object)
-        }
-      } else {
-        length(child_names)
-      }
+      child_names <- switch(
+        kind,
+        name = workspace_env_names(object),
+        slot = methods::slotNames(object),
+        index = names(object)
+      )
+      child_count <- if (kind == "index") workspace_child_count(object) else length(child_names)
       start <- max(1L, as.integer(start))
       end <- min(child_count, start + workspace_child_page_size - 1L)
       if (start > end) {
         return(list(children = I(list()), next_start = NULL))
       }
-      formatted_values <- if (vector_rows) listview_format_values(object[seq.int(start, end)])
-
       children <- lapply(seq.int(start, end), function(index) {
         child_name <- if (is.null(child_names)) NULL else child_names[[index]]
-        label <- if (vector_rows) {
-          if (!is.null(child_name) && !is.na(child_name) && nzchar(child_name)) {
-            child_name
-          } else {
-            paste0("[", index, "]")
-          }
-        } else if (kind == "slot") {
+        label <- if (kind == "slot") {
           paste0("@ ", child_name)
         } else {
           workspace_child_label(child_name, index)
@@ -622,14 +410,9 @@ get_workspace_children <- function(name = NULL, path = list(), start = 1L, view_
           "removed"
         } else if (kind == "name" && bindingIsActive(child_name, object)) {
           "active_binding"
-        } else {
-          NULL
         }
         if (!is.null(unavailable)) {
           summary <- if (unavailable == "removed") "(removed)" else "(active-binding)"
-          if (!is.null(view_id)) {
-            return(list(label = label, str = summary, viewable = FALSE, index = index))
-          }
           return(list(
             str = paste0(label, ": ", summary),
             class = unavailable,
@@ -637,70 +420,25 @@ get_workspace_children <- function(name = NULL, path = list(), start = 1L, view_
             has_children = FALSE
           ))
         }
-        child <- if (!vector_rows) {
-          switch(
-            kind,
-            name = get(child_name, envir = object, inherits = FALSE),
-            slot = methods::slot(object, child_name),
-            index = object[[index]]
-          )
-        }
-        summary <- if (vector_rows) {
-          formatted_values[[index - start + 1L]]
+        child <- switch(
+          kind,
+          name = get(child_name, envir = object, inherits = FALSE),
+          slot = methods::slot(object, child_name),
+          index = object[[index]]
+        )
+        selector <- if (kind == "index") {
+          list(kind = kind, value = index, name = child_name)
         } else {
-          listview_summary(child)
+          list(kind = kind, value = child_name)
         }
-        if (!is.null(view_id)) {
-          list(
-            label = label,
-            str = summary,
-            viewable = !vector_rows,
-            index = index,
-            has_children = !vector_rows && workspace_child_count(child) > 0L
-          )
-        } else {
-          selector <- if (kind == "index") {
-            list(kind = kind, value = index, name = child_name)
-          } else {
-            list(kind = kind, value = child_name)
-          }
-          workspace_child_item(child, paste0(label, ": ", summary), selector)
-        }
+        workspace_child_item(child, paste0(label, ": ", workspace_child_summary(child)), selector)
       })
       list(children = I(children), next_start = if (end < child_count) end + 1L else NULL)
     },
-    error = function(e) {
-      if (!is.null(view_id)) {
-        stop(e)
-      }
-      list(children = I(list()), next_start = NULL)
-    }
+    error = function(e) list(children = I(list()), next_start = NULL)
   )
 }
 
-handle_listview_view <- function(view_id, index, path = list()) {
-  state <- .sess_env$dataviews[[as.character(view_id)]]
-  if (is.null(state) || !identical(state$type, "list")) {
-    return(FALSE)
-  }
-  path <- c(path, list(index))
-  location <- tryCatch(listview_location(state, path), error = function(e) NULL)
-  if (is.null(location)) {
-    return(FALSE)
-  }
-  if (listview_supported(location$data)) {
-    return(listview_navigation(location))
-  }
-  workspace_show_view(location$data, location$title, state$owner %||% state$title)
-}
-
-# Hover and completion for the socket session. Requests are resolved with the
-# shared inspection parser and resolver (inspection.R) without evaluating the
-# request text. Hover and completion are shown without an explicit user
-# action, so any failure, including invalid requests and errors from methods
-# such as `.DollarNames()`, is reported to the editor as no result rather than
-# as an error with a console warning. Interrupts are not caught, so that the
-# dispatcher can reply that the request was interrupted.
 handle_hover <- function(expr_str) {
   tryCatch(inspection_hover(expr_str), error = function(e) NULL)
 }
@@ -813,656 +551,9 @@ handle_plot_latest <- function(params) {
   }
 }
 
-get_column_def <- function(name, field, value) {
-  tooltip <- sprintf("%s, class: [%s], type: %s", name, toString(class(value)), typeof(value))
-  units <- attr(value, "units", exact = TRUE)
-  if (!is.null(units)) {
-    tooltip <- sprintf("%s, units: %s", tooltip, toString(units))
-  }
-  if (!is.null(dim(value))) {
-    # A matrix/array column contains one composite cell per row. Treating its
-    # flattened elements as scalar sort/filter values invents out-of-range rows.
-    type <- "textColumn"
-    filter <- FALSE
-  } else if (inherits(value, "integer64")) {
-    if (!requireNamespace("bit64", quietly = TRUE)) {
-      stop("Viewing integer64 columns requires the optional 'bit64' package")
-    }
-    type <- "bigintColumn"
-    filter <- "agBigIntColumnFilter"
-  } else if (is.numeric(value) && !is.object(value)) {
-    type <- "numericColumn"
-    filter <- "agNumberColumnFilter"
-  } else if (inherits(value, "Date")) {
-    type <- "dateColumn"
-    filter <- "agDateColumnFilter"
-  } else if (inherits(value, "POSIXct") || inherits(value, "POSIXlt")) {
-    type <- "datetimeColumn"
-    filter <- "agDateColumnFilter"
-  } else if (is.logical(value) && !is.object(value)) {
-    type <- "booleanColumn"
-    filter <- TRUE
-  } else {
-    type <- "textColumn"
-    filter <- "agTextColumnFilter"
-  }
-  sortable <- is.null(dim(value)) &&
-    !is.complex(value) &&
-    !(is.list(value) && !inherits(value, "POSIXlt")) &&
-    !is.raw(value)
-  if (identical(field, "0")) {
-    sortable <- FALSE
-    filter <- FALSE
-  }
-  if (!sortable) {
-    filter <- FALSE
-  }
-  col_def <- list(
-    headerName = jsonlite::unbox(name),
-    headerTooltip = jsonlite::unbox(tooltip),
-    field = jsonlite::unbox(field),
-    type = jsonlite::unbox(type),
-    filter = jsonlite::unbox(filter),
-    sortable = jsonlite::unbox(sortable)
-  )
-  if (identical(type, "booleanColumn")) {
-    col_def$cellDataType <- jsonlite::unbox("boolean")
-  }
-  if (identical(field, "0")) {
-    col_def$lockPosition <- jsonlite::unbox("left")
-    col_def$suppressHeaderMenuButton <- jsonlite::unbox(TRUE)
-  }
-  col_def
-}
-
-dataview_is_table <- function(data) {
-  is.data.frame(data) ||
-    is.matrix(data) ||
-    inherits(data, "ArrowTabular") ||
-    inherits(data, "polars_data_frame")
-}
-
-dataview_schema <- function(data) {
-  if (inherits(data, "ArrowTabular")) {
-    return(data$Slice(0L, 0L)$to_data_frame())
-  }
-  if (inherits(data, "polars_data_frame")) {
-    return(as.data.frame(data$slice(0L, 0L)))
-  }
-  data[0, , drop = FALSE]
-}
-
-dataview_slice <- function(data, row_idx) {
-  if (inherits(data, "ArrowTabular")) {
-    if (!length(row_idx)) {
-      return(data$Slice(0L, 0L)$to_data_frame())
-    }
-    return(data[row_idx, ]$to_data_frame())
-  }
-  if (inherits(data, "polars_data_frame")) {
-    if (!length(row_idx)) {
-      return(as.data.frame(data$slice(0L, 0L)))
-    }
-    if (length(row_idx) == 1L || all(diff(row_idx) == 1L)) {
-      return(as.data.frame(data$slice(row_idx[[1L]] - 1L, length(row_idx))))
-    }
-    return(as.data.frame(data[row_idx, ]))
-  }
-  if (is.matrix(data) && is.object(data)) {
-    page <- lapply(seq_len(ncol(data)), function(position) data[row_idx, position])
-    names(page) <- colnames(data)
-    return(as.data.frame(page, optional = TRUE))
-  }
-  data[row_idx, , drop = FALSE]
-}
-
-dataview_column <- function(data, position) {
-  if (inherits(data, "ArrowTabular")) {
-    return(as.vector(data[[position]]))
-  }
-  if (inherits(data, "polars_data_frame")) {
-    return(as.data.frame(data[, position])[[1L]])
-  }
-  if (is.matrix(data)) {
-    return(data[, position])
-  }
-  data[[position]]
-}
-
-dataview_to_state <- function(data) {
-  if (!dataview_is_table(data)) {
-    stop("data must be a data frame, matrix, Arrow table, or Polars data frame")
-  }
-
-  n <- nrow(data)
-  colnames <- if (inherits(data, "ArrowTabular") || inherits(data, "polars_data_frame")) {
-    names(data)
-  } else {
-    colnames(data)
-  }
-  if (is.null(colnames)) {
-    colnames <- sprintf("(X%d)", seq_len(ncol(data)))
-  } else {
-    colnames <- trimws(colnames)
-  }
-
-  row_index <- if (is.data.frame(data) && .row_names_info(data) > 0L) {
-    rownames(data)
-  } else if (is.matrix(data)) {
-    rownames(data)
-  } else {
-    NULL
-  }
-
-  headers <- c(" ", colnames)
-  fields <- as.character(seq_along(headers) - 1L)
-  schema <- dataview_schema(data)
-  cols <- c(
-    list(if (is.null(row_index)) integer() else character()),
-    lapply(seq_len(ncol(schema)), function(position) dataview_column(schema, position))
-  )
-
-  list(
-    data = data,
-    row_index = row_index,
-    columns = .mapply(get_column_def, list(headers, fields, cols), NULL),
-    total_rows = n,
-    query_key = NULL,
-    query_indices = NULL
-  )
-}
-
-dataview_columns <- function(state) {
-  state$columns
-}
-
-dataview_new_id <- function() {
-  repeat {
-    # Viewing data must neither advance nor initialize the analyst's RNG stream.
-    .sess_env$dataview_sequence <- (.sess_env$dataview_sequence %||% 0) + 1
-    view_id <- sprintf("dv_%d_%.0f", Sys.getpid(), .sess_env$dataview_sequence)
-    if (is.null(.sess_env$dataviews) || is.null(.sess_env$dataviews[[view_id]])) {
-      return(view_id)
-    }
-  }
-}
-
-dataview_set_state <- function(view_id, state) {
-  if (is.null(.sess_env$dataviews)) {
-    .sess_env$dataviews <- list()
-  }
-  state$state_generation <- (.sess_env$dataviews[[view_id]]$state_generation %||% 0L) + 1L
-  .sess_env$dataviews[[view_id]] <- state
-  state
-}
-
-dataview_register <- function(data, view_id = NULL, live = FALSE) {
-  if (is.null(view_id)) {
-    view_id <- dataview_new_id()
-  }
-
-  state <- dataview_to_state(data)
-  state$live <- live
-  state$revision <- .sess_env$dataview_revision %||% 0
-  state <- dataview_set_state(view_id, state)
-  list(
-    view_id = view_id,
-    state_generation = state$state_generation,
-    total_rows = state$total_rows,
-    columns = dataview_columns(state)
-  )
-}
-
-dataview_get_state <- function(view_id, refresh = FALSE) {
-  if (is.null(.sess_env$dataviews) || is.null(.sess_env$dataviews[[view_id]])) {
-    stop(sprintf("Unknown dataview id: %s", view_id))
-  }
-  state <- .sess_env$dataviews[[view_id]]
-  if (isTRUE(state$live)) {
-    current <- dataview_to_state(state$data)
-    if (!refresh && !identical(current$columns, state$columns)) {
-      stop("Table columns changed. Reopen Data viewer from the cell to refresh the full table.")
-    }
-    revision <- .sess_env$dataview_revision %||% 0
-    if (
-      refresh ||
-        !identical(state$revision, revision) ||
-        !identical(state$total_rows, current$total_rows)
-    ) {
-      current$live <- TRUE
-      current$revision <- revision
-      current$state_generation <- state$state_generation
-      state <- current
-      .sess_env$dataviews[[view_id]] <- state
-    }
-  }
-  state
-}
-
-dataview_column_values <- function(state, position, row_idx = NULL) {
-  if (position == 1L) {
-    if (is.null(state$row_index)) {
-      return(if (is.null(row_idx)) seq_len(state$total_rows) else row_idx)
-    }
-    values <- if (is.null(row_idx)) state$row_index else state$row_index[row_idx]
-    return(if (is.matrix(state$data)) trimws(values) else values)
-  }
-
-  if (!is.null(row_idx) && is.matrix(state$data)) {
-    return(state$data[row_idx, position - 1L])
-  }
-  values <- dataview_column(state$data, position - 1L)
-  if (is.null(row_idx)) values else values[row_idx]
-}
-
-# List cells can themselves contain millions of values. Bound traversal before
-# copying, class printing or JSON encoding, while retaining small useful values.
-dataview_preview_text <- function(value) {
-  prefix <- substr(value, 1L, 1001L)
-  long <- !is.na(prefix) & nchar(prefix) > 1000L
-  prefix[long] <- paste0(substr(prefix[long], 1L, 1000L), "… [truncated]")
-  prefix
-}
-
-dataview_cell_preview <- function(value, depth = 0L, budget = new.env(parent = emptyenv())) {
-  if (is.null(budget$remaining)) {
-    budget$remaining <- 100L
-  }
-  size <- if (is.null(dim(value))) length(value) else prod(dim(value))
-  if (
-    size > budget$remaining ||
-      depth >= 3L ||
-      is.environment(value) ||
-      isS4(value) ||
-      is.function(value) ||
-      (is.list(value) && is.object(value) && !is.data.frame(value) && !inherits(value, "POSIXlt"))
-  ) {
-    shape <- if (is.null(dim(value))) length(value) else dim(value)
-    return(sprintf("<%s [%s]>", class(value)[[1L]], paste(shape, collapse = " x ")))
-  }
-  budget$remaining <- budget$remaining - max(1L, size)
-  if (is.data.frame(value)) {
-    value <- dataview_slice(value, seq_len(nrow(value)))
-    for (i in seq_len(ncol(value))) {
-      if (is.list(value[[i]]) && is.null(dim(value[[i]])) && !inherits(value[[i]], "POSIXlt")) {
-        value[[i]] <- lapply(value[[i]], dataview_cell_preview, depth = depth + 1L, budget = budget)
-      } else if (is.character(value[[i]])) {
-        value[[i]] <- dataview_preview_text(value[[i]])
-      }
-    }
-    return(value)
-  }
-  if (is.list(value) && !is.object(value)) {
-    return(lapply(value, dataview_cell_preview, depth = depth + 1L, budget = budget))
-  }
-  if (is.character(value)) {
-    return(dataview_preview_text(value))
-  }
-  if (is.complex(value)) {
-    formatted <- format(value, trim = TRUE, justify = "none")
-    formatted[is.na(value)] <- NA_character_
-    return(formatted)
-  }
-  value
-}
-
-dataview_format_column <- function(values, truncate = TRUE) {
-  if (is.character(values)) {
-    return(if (truncate) dataview_preview_text(values) else values)
-  }
-  # jsonlite's complex formatter rejects the IPC precision setting, digits = NA.
-  if (is.complex(values)) {
-    formatted <- format(values, trim = TRUE, justify = "none")
-    formatted[is.na(values)] <- NA_character_
-    return(formatted)
-  }
-  if (is.list(values) && is.null(dim(values)) && !inherits(values, "POSIXlt")) {
-    return(lapply(values, dataview_cell_preview))
-  }
-  if (!is.object(values) || !is.null(dim(values))) {
-    return(values)
-  }
-
-  # Let the class supply its display, without changing the stored values used for sorting.
-  formatted <- tryCatch(format(values, trim = TRUE, justify = "none"), error = function(e) NULL)
-  if (!is.character(formatted) || !is.null(dim(formatted)) || length(formatted) != length(values)) {
-    formatted <- tryCatch(as.character(values), error = function(e) NULL)
-  }
-  if (!is.character(formatted) || !is.null(dim(formatted)) || length(formatted) != length(values)) {
-    return(values)
-  }
-  tryCatch(
-    {
-      formatted[is.na(values)] <- NA_character_
-      formatted
-    },
-    error = function(e) values
-  )
-}
-
-dataview_match_condition <- function(values, cond) {
-  if (is.null(cond$type)) {
-    return(rep(TRUE, length(values)))
-  }
-
-  cond_type <- as.character(cond$type)
-  if (cond_type == "blank") {
-    return(is.na(values) | trimws(as.character(values)) == "")
-  }
-  if (cond_type == "notBlank") {
-    return(!(is.na(values) | trimws(as.character(values)) == ""))
-  }
-
-  if (is.logical(values) && cond_type == "true") {
-    result <- !is.na(values) & values
-  } else if (is.logical(values) && cond_type == "false") {
-    result <- !is.na(values) & !values
-  } else if (
-    inherits(values, "Date") || inherits(values, "POSIXct") || inherits(values, "POSIXlt")
-  ) {
-    if (inherits(values, "Date")) {
-      ds <- as.Date(values)
-      d1 <- as.Date(if (is.null(cond$dateFrom)) cond$filter else cond$dateFrom)
-      d2 <- as.Date(if (is.null(cond$dateTo)) cond$filterTo else cond$dateTo)
-    } else {
-      ds <- as.POSIXct(values)
-      tz <- attr(ds, "tzone", exact = TRUE) %||% ""
-      d1 <- as.POSIXct(if (is.null(cond$dateFrom)) cond$filter else cond$dateFrom, tz = tz)
-      d2 <- as.POSIXct(if (is.null(cond$dateTo)) cond$filterTo else cond$dateTo, tz = tz)
-    }
-    result <- switch(
-      cond_type,
-      equals = ds == d1,
-      notEqual = ds != d1,
-      greaterThan = ds > d1,
-      greaterThanOrEqual = ds >= d1,
-      lessThan = ds < d1,
-      lessThanOrEqual = ds <= d1,
-      inRange = ds >= d1 & ds <= d2,
-      rep(TRUE, length(values))
-    )
-  } else if (is.numeric(values) || is.logical(values)) {
-    if (inherits(values, "integer64")) {
-      nums <- values
-      f1 <- bit64::as.integer64(cond$filter)
-      f2 <- bit64::as.integer64(cond$filterTo)
-    } else {
-      nums <- as.numeric(values)
-      f1 <- suppressWarnings(as.numeric(cond$filter))
-      f2 <- suppressWarnings(as.numeric(cond$filterTo))
-    }
-    result <- switch(
-      cond_type,
-      equals = nums == f1,
-      notEqual = nums != f1,
-      greaterThan = nums > f1,
-      greaterThanOrEqual = nums >= f1,
-      lessThan = nums < f1,
-      lessThanOrEqual = nums <= f1,
-      inRange = nums >= f1 & nums <= f2,
-      rep(TRUE, length(values))
-    )
-  } else {
-    text <- tolower(as.character(values))
-    filter_value <- tolower(as.character(cond$filter %||% ""))
-    result <- switch(
-      cond_type,
-      equals = text == filter_value,
-      notEqual = text != filter_value,
-      contains = grepl(filter_value, text, fixed = TRUE),
-      notContains = !grepl(filter_value, text, fixed = TRUE),
-      startsWith = startsWith(text, filter_value),
-      endsWith = endsWith(text, filter_value),
-      rep(TRUE, length(values))
-    )
-  }
-
-  result[is.na(result)] <- FALSE
-  result
-}
-
-dataview_filter_values <- function(values, model) {
-  conditions <- model$conditions
-  if (is.null(conditions) && !is.null(model$condition1)) {
-    conditions <- Filter(Negate(is.null), list(model$condition1, model$condition2))
-  }
-  if (is.null(conditions) || !length(conditions)) {
-    return(dataview_match_condition(values, model))
-  }
-
-  matches <- lapply(conditions, function(cond) dataview_match_condition(values, cond))
-  if (identical(toupper(model$operator), "OR")) {
-    Reduce(`|`, matches)
-  } else {
-    Reduce(`&`, matches)
-  }
-}
-
 `%||%` <- function(x, y) {
   if (is.null(x)) y else x
 }
-
-dataview_field_position <- function(field, column_count) {
-  position <- suppressWarnings(as.integer(field)) + 1L
-  if (is.na(position) || position < 1L || position > column_count) {
-    return(NA_integer_)
-  }
-  position
-}
-
-dataview_apply_filter_model <- function(state, filter_model, row_idx) {
-  if (is.null(filter_model) || !length(filter_model)) {
-    return(row_idx)
-  }
-
-  matched <- NULL
-
-  for (col_id in names(filter_model)) {
-    col_model <- filter_model[[col_id]]
-    col_pos <- dataview_field_position(col_id, length(state$columns))
-    if (is.na(col_pos)) {
-      next
-    }
-    if (isFALSE(state$columns[[col_pos]]$filter)) {
-      next
-    }
-
-    values <- dataview_column_values(state, col_pos, row_idx)
-    if (state$columns[[col_pos]]$type == "textColumn") {
-      values <- dataview_format_column(values, truncate = FALSE)
-    }
-    column_match <- dataview_filter_values(values, col_model)
-    column_match[is.na(column_match)] <- FALSE
-    matched <- if (is.null(matched)) column_match else matched & column_match
-  }
-
-  if (is.null(matched)) {
-    row_idx
-  } else if (is.null(row_idx)) {
-    which(matched)
-  } else {
-    row_idx[matched]
-  }
-}
-
-dataview_apply_sort_model <- function(state, sort_model, row_idx) {
-  if (is.null(sort_model) || !length(sort_model)) {
-    return(row_idx)
-  }
-
-  sort_specs <- list()
-
-  for (sort_item in sort_model) {
-    col_id <- as.character(sort_item$colId %||% "")
-    col_pos <- dataview_field_position(col_id, length(state$columns))
-    if (is.na(col_pos)) {
-      next
-    }
-    if (isFALSE(state$columns[[col_pos]]$sortable)) {
-      next
-    }
-
-    raw_values <- dataview_column_values(state, col_pos, row_idx)
-    is_desc <- identical(as.character(sort_item$sort), "desc")
-    sort_vec <- if (is.factor(raw_values) && !is.ordered(raw_values)) {
-      as.character(raw_values)
-    } else {
-      raw_values
-    }
-
-    sort_specs[[length(sort_specs) + 1L]] <- list(values = sort_vec, decreasing = is_desc)
-  }
-
-  if (!length(sort_specs)) {
-    return(row_idx)
-  }
-
-  row_order <- NULL
-  for (i in rev(seq_along(sort_specs))) {
-    spec <- sort_specs[[i]]
-    values <- if (is.null(row_order)) spec$values else spec$values[row_order]
-    order_index <- if (inherits(values, "integer64")) {
-      bit64::order(values, na.last = TRUE, decreasing = spec$decreasing)
-    } else {
-      order(values, na.last = TRUE, decreasing = spec$decreasing, method = "radix")
-    }
-    row_order <- if (is.null(row_order)) order_index else row_order[order_index]
-  }
-  if (is.null(row_idx)) row_order else row_idx[row_order]
-}
-
-dataview_query_key <- function(sort_model, filter_model) {
-  jsonlite::toJSON(
-    list(
-      sortModel = if (is.null(sort_model) || !length(sort_model)) NULL else sort_model,
-      filterModel = if (is.null(filter_model) || !length(filter_model)) NULL else filter_model
-    ),
-    auto_unbox = TRUE,
-    null = "null",
-    force = TRUE,
-    digits = NA
-  )
-}
-
-dataview_query_indices <- function(state, sort_model, filter_model) {
-  if (
-    (is.null(sort_model) || !length(sort_model)) && (is.null(filter_model) || !length(filter_model))
-  ) {
-    return(NULL)
-  }
-
-  # NULL means the original order. Avoid materializing an identity index and
-  # subsetting every full column just to reproduce its existing values.
-  row_idx <- dataview_apply_filter_model(state, filter_model, NULL)
-  dataview_apply_sort_model(state, sort_model, row_idx)
-}
-
-dataview_rows <- function(state, row_idx) {
-  page <- dataview_slice(state$data, row_idx)
-  if (is.matrix(page)) {
-    page <- as.data.frame(page, optional = TRUE)
-  }
-  if (is.data.frame(page)) {
-    for (position in seq_len(ncol(page))) {
-      if (inherits(page[[position]], "POSIXct") || inherits(page[[position]], "POSIXlt")) {
-        page[[position]] <- format(page[[position]], "%Y-%m-%dT%H:%M:%S")
-      } else if (inherits(page[[position]], "integer64")) {
-        page[[position]] <- as.character(page[[position]])
-      } else if (state$columns[[position + 1L]]$type == "textColumn") {
-        page[[position]] <- dataview_format_column(page[[position]])
-      }
-    }
-  }
-  rows <- cbind(data.frame(dataview_column_values(state, 1L, row_idx), check.names = FALSE), page)
-  names(rows) <- as.character(seq_len(ncol(rows)) - 1L)
-  rownames(rows) <- NULL
-  rows
-}
-
-handle_dataview_init <- function(params) {
-  view_id <- as.character(params$view_id %||% "")
-  state <- dataview_get_state(view_id, refresh = TRUE)
-  list(columns = dataview_columns(state), totalRows = state$total_rows, live = isTRUE(state$live))
-}
-
-handle_dataview_page <- function(params) {
-  view_id <- as.character(params$view_id %||% "")
-  state <- dataview_get_state(view_id)
-
-  start_row <- suppressWarnings(as.integer(params$startRow %||% 0L))
-  end_row <- suppressWarnings(as.integer(params$endRow %||% min(state$total_rows, 500L)))
-  if (is.na(start_row) || start_row < 0L) {
-    start_row <- 0L
-  }
-  if (is.na(end_row) || end_row < start_row) {
-    end_row <- start_row
-  }
-
-  sort_model <- params$sortModel %||% list()
-  filter_model <- params$filterModel %||% list()
-  query_key <- dataview_query_key(sort_model, filter_model)
-  if (!identical(query_key, state$query_key)) {
-    state$query_key <- query_key
-    state$query_indices <- dataview_query_indices(state, sort_model, filter_model)
-    .sess_env$dataviews[[view_id]] <- state
-  }
-
-  total <- if (is.null(state$query_indices)) {
-    state$total_rows
-  } else {
-    length(state$query_indices)
-  }
-  end_exclusive <- min(total, end_row)
-  if (start_row >= total || start_row >= end_exclusive) {
-    display_idx <- integer(0)
-    page_idx <- integer(0)
-  } else {
-    display_idx <- seq.int(start_row + 1L, end_exclusive)
-    page_idx <- if (is.null(state$query_indices)) {
-      display_idx
-    } else {
-      state$query_indices[display_idx]
-    }
-  }
-
-  result <- list(
-    rows = dataview_rows(state, page_idx),
-    totalRows = total,
-    totalUnfiltered = state$total_rows,
-    lastRow = total
-  )
-  if (isTRUE(params$formatNumbers)) {
-    # Format only the requested page, using the session's digits, scipen and OutDec.
-    # Keep raw rows unchanged for sorting, filtering and full-precision inspection.
-    numeric_fields <- vapply(
-      state$columns,
-      function(column) column$type == "numericColumn" && column$field != "0",
-      logical(1)
-    )
-    result$formattedColumns <- lapply(result$rows[numeric_fields], function(values) {
-      I(format(values, trim = TRUE, justify = "none"))
-    })
-  }
-  result
-}
-
-handle_dataview_dispose <- function(params) {
-  view_id <- as.character(params$view_id %||% "")
-  state <- if (is.null(.sess_env$dataviews)) NULL else .sess_env$dataviews[[view_id]]
-  state_generation <- suppressWarnings(as.integer(params$state_generation %||% NA_integer_))
-  if (!is.null(state) && identical(state$state_generation, state_generation)) {
-    .sess_env$dataviews[[view_id]] <- NULL
-  }
-  TRUE
-}
-
-# jdv data viewer backend (experimental) -----------------------------------
-#
-# When the jdv package is available, View() registers data frames, matrices,
-# lists and Arrow data with jdv instead of the sess data viewer. jdv talks to the
-# viewer over its own local transport, whose address VS Code provides per
-# session; sess only registers the views. Set `options(sess.dataviewer = "sess")`
-# to keep using the sess data viewer.
 
 .jdv_arrow_classes <- c(
   "ArrowTabular",
@@ -1497,22 +588,33 @@ handle_dataview_dispose <- function(params) {
 # Whether the jdv namespace loads and is a supported version. An older
 # development build can load but lack parts of the API, such as
 # jdv_handle_register(), so the version is checked rather than single functions.
+# Direct sess users and existing arf sessions may already have a compatible copy
+# on their normal library path. Resolve it once, before publishing capabilities.
+.jdv_load_available <- function() {
+  if (isNamespaceLoaded("jdv")) {
+    return(invisible(.jdv_supported()))
+  }
+  for (library in .libPaths()) {
+    version <- tryCatch(utils::packageVersion("jdv", lib.loc = library), error = function(e) NULL)
+    if (!is.null(version) && version >= .jdv_min_version) {
+      try(loadNamespace("jdv", lib.loc = library), silent = TRUE)
+      break
+    }
+  }
+  invisible(.jdv_supported())
+}
+
 .jdv_supported <- function() {
-  requireNamespace("jdv", quietly = TRUE) &&
-    package_version(getNamespaceVersion("jdv")) >= .jdv_min_version
+  isNamespaceLoaded("jdv") && package_version(getNamespaceVersion("jdv")) >= .jdv_min_version
 }
 
 # Make sure jdv has a persistent connection to the viewer host of the client
 # that controls this session now. Control can move to another client, so the
 # host is resolved for every view, and a connection that sess opened to another
 # host is replaced.
-# Returns FALSE, leaving the user's own jdv state untouched, when the sess data
-# viewer should be used instead: jdv is missing, too old or opted out, VS Code
-# offers no transport, or jdv is already connected elsewhere or owned by an
-# embedding host.
-# A connection failure falls back to the sess data viewer.
+# A failed connection leaves transports owned by the user untouched.
 .jdv_connect <- function(address = NULL) {
-  if (identical(getOption("sess.dataviewer", "auto"), "sess") || !.jdv_supported()) {
+  if (!.jdv_supported()) {
     return(FALSE)
   }
   tryCatch(
@@ -1602,8 +704,7 @@ handle_dataview_dispose <- function(params) {
   tryCatch(jdv::jdv_binding(expression, env), error = function(e) NULL)
 }
 
-# Show `x` with jdv. Returns FALSE when jdv cannot be used, so the caller falls
-# back to the sess data viewer.
+# Show `x` with jdv and propagate explicit-open failures.
 #
 # The title is jdv's display slot: View() with the same title replaces the view
 # and increments its generation. Grids are paged so that sorting and filtering
@@ -1620,12 +721,14 @@ handle_dataview_dispose <- function(params) {
 # jdv_rpc(NULL) first.
 .jdv_show <- function(x, title_key, binding = NULL, address = NULL) {
   if (.jdv_is_arrow(x) && !requireNamespace("nanoarrow", quietly = TRUE)) {
-    return(FALSE)
+    stop(
+      "Install nanoarrow in a library visible to this R session to view Arrow data.",
+      call. = FALSE
+    )
   }
   row_count <- if (.jdv_is_arrow(x)) .jdv_arrow_nrow(x) else NULL
   title <- if (nzchar(title_key)) title_key else NULL
-  # Only jdv errors about the binding are retried without it; anything else
-  # ends in FALSE so that View() falls back to the sess data viewer.
+  # Retry with a fixed value if jdv rejects the tracked binding.
   .jdv_show_registered(
     function() {
       if (!is.null(binding) && !.jdv_is_arrow(x)) {
@@ -1650,28 +753,39 @@ handle_dataview_dispose <- function(params) {
 # Interactive handles. A row-count notification is best-effort display metadata.
 .jdv_show_registered <- function(register, address = NULL, row_count = NULL) {
   if (!.jdv_connect(address)) {
-    return(FALSE)
+    if (!.jdv_supported()) {
+      stop("A compatible jdv is unavailable in this R session.", call. = FALSE)
+    }
+    if (is.null(address %||% .jdv_route_address())) {
+      stop("No jdv viewer address is available for this request.", call. = FALSE)
+    }
+    connection <- jdv::jdv_connection()
+    if (identical(connection$state, "embedded")) {
+      stop("jdv is already in use by an embedded viewer.", call. = FALSE)
+    }
+    if (
+      identical(connection$state, "connected") &&
+        !identical(connection$address, .sess_env$jdv_address)
+    ) {
+      stop("jdv is already connected to another viewer host.", call. = FALSE)
+    }
+    stop("Could not connect to the jdv viewer.", call. = FALSE)
   }
-  tryCatch(
-    {
-      registration <- register()
-      if (!is.null(row_count)) {
-        # A notification is only a hint; it must not make a successful View fail.
-        try(
-          notify_client(
-            "jdv/rowCount",
-            list(
-              view = registration$id,
-              generation = registration$generation,
-              nrow = row_count,
-              address = .sess_env$jdv_address
-            )
-          ),
-          silent = TRUE
+  registration <- register()
+  if (!is.null(row_count)) {
+    # A notification is only a hint; it must not make a successful View fail.
+    try(
+      notify_client(
+        "jdv/rowCount",
+        list(
+          view = registration$id,
+          generation = registration$generation,
+          nrow = row_count,
+          address = .sess_env$jdv_address
         )
-      }
-      TRUE
-    },
-    error = function(e) FALSE
-  )
+      ),
+      silent = TRUE
+    )
+  }
+  TRUE
 }

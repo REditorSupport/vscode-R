@@ -159,24 +159,15 @@ Table headings and values use the same alignment: numbers (including integer64 I
 
 Printed snapshots require a session started with this extension build; older output explains why Text is unavailable. Snapshots retain at most 256 KiB of printed text, with a truncation notice. If a custom printer fails, the rich table remains available and the Text tooltip explains the failure. Live table paging and the full data viewer still require the original R process.
 
-When the [jdv](./interactive-viewers.md#jdv) package can be used, inline tables and lists are served by jdv: an inline table references the original object instead of a saved copy of its first rows, and explicit `View()` opens the Data Viewer panel instead of an inline preview. The rest of this section describes the built-in viewer.
+::: info Changed in vscode-R 3.6.0
+From vscode-R 3.6.0, inline tables and lists use jdv instead of the built-in viewer of earlier versions. Older saved outputs are converted to static output when a notebook is opened.
+:::
 
-Data inspection does not initialize or advance R's random-number stream, so opening a table between `set.seed()` and a simulation or train/test split leaves the draws unchanged. Inline tables retain a snapshot of up to **1,000 rows**, reduced to fit **100,000 cells** for wide tables (at least one row). Row subsetting gives data.table snapshots independent columns without a full deep copy. Later `:=`, `setnames()`, and `setorder()` calls do not change those saved rows. Reference assignments remain quiet like the R console; evaluate `DT` or use `DT[, x := value][]` to display the result, or call `View()` / `sess::display()` explicitly.
+Inline tables and lists use [jdv](./interactive-viewers.md#jdv). If jdv cannot show a value, automatic output and `sess::display(x)` use ordinary R printing. Explicit `View()` opens the Data Viewer when jdv is ready.
 
-The saved snapshot is **not a browsing limit**. The inline status initially shows **Saved preview** and the full row count; its tooltip and Text output identify the saved scope, for example **Snapshot: first 1,000 of 832,976,871 rows**. Moving beyond those rows automatically fetches a page from the uncopied original object and changes the status to **Live data**. Once browsing live data, navigation stays live until Reset. Later edits by reference can appear in these pages. The handle retains the original object; assigning a different object to the same variable does not retarget an old viewer.
+The saved grid preview contains the rows captured at execution time. The **Saved preview** status distinguishes these rows from the live total. Browsing the original table, sorting, or filtering can fetch live rows without changing the saved preview or exports. **Reset** returns to the saved preview. **Data viewer** opens the original table in its own panel.
 
-- Use **First**, **Previous**, **Next**, **Last**, or enter a page number and press **Go** / Enter. Choose **20**, **50**, or **100 rows** per page. Only the current fetched page is kept in the renderer; paging does not accumulate the dataset in browser memory.
-- Click a column heading to cycle ascending, descending, and original order. **Filters** offers operators appropriate to the R column type, including missing values, dates, booleans and exact integer64 values. Press **Apply** to run a filter; typing does not query R. Filters on different columns combine with AND, and each active filter has a remove button. Text comparisons are case-insensitive and use literal text.
-- Drag column headings to reorder them. Reordering changes presentation locally and leaves R data unchanged.
-- **Reset** restores the saved first page, 20 rows, original column order, and clears sorting, filters and unfinished filter text. It works locally after R stops and ignores outstanding replies. It does not interrupt an R operation already running; use the session's Interrupt control for that.
-
-Sorting and filtering a large table use the **full dataset**, even from the saved preview. They can scan all rows and allocate query indices; plain paging does neither. Cached queries are reused while paging and invalidated after R execution. When starting a new live query, a changed column schema clears incompatible sorting/filtering. If columns change during ordinary live navigation, use Reset and browse beyond the preview again to refresh, or reopen **Data viewer**. The expanded viewer opens the same full object without copying it and is labelled **Full data**.
-
-Inline page/query/order choices survive output updates in the current window, within a bounded cache of recently used tables. They are temporary: reloads and exports use the original saved output. The Text/Table preference is persisted separately. Live requests require the original R process; stopped or archived cells retain their available page and local Reset/Text/column controls. Sessions with the bounded-snapshot/full-data handles already support these editor-side controls after reloading VS Code. Older output without a full-data handle cannot dynamically expand a truncated snapshot.
-
-Column-header tooltips show R classes and storage types. Actual `NA` and `NaN` values have muted italic labels and explanatory tooltips, distinct from the literal string `"NA"`. Small nested values use readable JSON instead of `[object Object]`; large or deeply nested list cells show their class and size. Text previews shorten strings beyond 1,000 characters with a truncation marker. This prevents a single nested dataset or long string from creating an enormous cell. Inspect the original object in R for its complete contents. Full-view filters use the original string, including text beyond the displayed prefix. Numeric labels continue to use R's formatting without changing the values used in calculations.
-
-Full-table handles retain their original objects in R memory without an additional deep copy. Closing an expanded viewer or clearing completed cells does not release a handle that remains in the transcript. Distinct historical objects can therefore still retain substantial memory; use summaries or explicit `print(DT)` if you do not need a full-data handle. R's usual copy-on-modify rules still apply to later edits of shared ordinary data frames. The default Text view changes presentation only. The asset quota limits disk storage, not R heap usage.
+R's printed Text preview is captured separately and may cover more rows than the saved grid. It is limited to 1,000 rows and 100,000 cells before printing, and to 256 KiB of retained text. The live handle keeps the original object in R memory. Clear completed outputs or stop the session when those objects are no longer needed.
 
 ### Widgets and output controls
 
@@ -186,9 +177,7 @@ Table paging uses arrow icons with tooltips and accessible names. **Data viewer*
 
 ### Numeric formatting
 
-Inline numeric columns use R's `format()` with the session's `digits`, `scipen`, and `OutDec` options. For example, at the default `digits = 7`, `1417.39130434783` displays as `1417.391`. Formatting applies to each requested page, including column-wide decimal places and scientific notation, and HTML reports retain the preview's labels. Hover over a rounded value to inspect the full received number. Raw numeric values remain unchanged for calculations and the expanded data viewer's sorting/filtering; integer64 IDs and numeric-looking text remain exact. This uses base R numeric formatting, rather than class-specific printers such as tibble's pillar display.
-
-Already-running sessions and older saved outputs also get compact numeric display after updating the extension and reloading VS Code, using an approximation of R's default seven significant digits. Exact session-option formatting is available in new sessions using the updated bundled `sess`; existing R sessions can keep running. Previously recorded previews keep their original labels, while new page requests use the current session options.
+jdv supplies the display labels used in tables and HTML reports. Saved `.rnb` previews retain both the labels and the raw numeric values.
 
 ## Persistence, storage, and export
 
@@ -218,6 +207,8 @@ Admission and completion records are flushed to disk. Ordinary output is buffere
 Choose the format first, then choose the destination in the save dialog. This also avoids macOS appending the wrong extension when several save filters are supplied. History and plot exports suggest names based on the session and default to its working directory. Expanded output tabs are named **Plot: session** or **Viewer: session** to distinguish them from the Interactive window.
 
 A saved `.rnb` contains no agent authentication token or forwarded asset URL. Table previews and static plot fallbacks can be read offline. Full interactive widgets and live table handles require reconnection to the originating session; use HTML export when sharing self-contained widget dependencies. IPYNB export retains standard MIME fallbacks; live session handles remain specific to R Interactive.
+
+Opening an older `.rnb` converts its saved data rows, list entries and printed text to static output. Saving the notebook writes the converted output. Run the cell again to browse the full table or open nested list entries.
 
 Saved output disables controls that need an agent and explains how to reconnect. PNG export waits for the plot image to finish loading. Late plot updates preserve the cell's identity and any unsubmitted code edits. Fit R device works while plain R is idle and keeps historical plots associated with their original cells.
 

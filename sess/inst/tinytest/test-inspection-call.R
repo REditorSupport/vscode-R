@@ -4,18 +4,7 @@ local({
   .sess_env <- sess:::.sess_env
   call <- sess:::inspection_call
   prefix <- "sess_inspection_call_"
-  methods <- c(
-    "workspace",
-    "workspace_children",
-    "workspace_view",
-    "listview_navigate",
-    "listview_view",
-    "hover",
-    "completion",
-    "dataview_init",
-    "dataview_page",
-    "dataview_dispose"
-  )
+  methods <- c("workspace", "workspace_children", "workspace_view", "hover", "completion")
   json <- function(...) {
     as.character(jsonlite::toJSON(list(...), auto_unbox = TRUE))
   }
@@ -146,24 +135,8 @@ local({
     "workspace_children",
     json(view_id = "v", path = list(list(kind = "index", value = 1L)))
   ))
-  expect_true(invalid("workspace_children", json(view_id = "v", path = list(0L))))
   expect_true(invalid("workspace_view", "{}"))
   expect_true(invalid("workspace_view", json(name = "x", path = list("a"))))
-  expect_true(invalid("listview_navigate", "{}"))
-  expect_true(invalid("listview_navigate", json(view_id = "v", path = list("a"))))
-  expect_true(invalid("listview_navigate", json(view_id = "v", path = list(-1L))))
-  expect_true(invalid("listview_view", json(view_id = "v", path = list(1L))))
-  expect_true(invalid("listview_view", json(view_id = "v", index = 0L)))
-  expect_true(invalid("listview_view", json(view_id = "v", index = "1")))
-  expect_true(invalid("dataview_init", "{}"))
-  expect_true(invalid("dataview_init", json(view_id = list("a"))))
-  expect_true(invalid("dataview_page", json(view_id = "v", startRow = "0")))
-  expect_true(invalid("dataview_page", json(view_id = "v", endRow = c(1, 2))))
-  expect_true(invalid("dataview_page", json(view_id = "v", sortModel = "asc")))
-  expect_true(invalid("dataview_page", json(view_id = "v", filterModel = 1L)))
-  expect_true(invalid("dataview_page", json(view_id = "v", formatNumbers = "yes")))
-  expect_true(invalid("dataview_dispose", "{}"))
-  expect_true(invalid("dataview_dispose", json(view_id = "v", state_generation = "1")))
 
   # Valid arguments pass validation, and only the fields that a method reads
   # reach its handler.
@@ -174,24 +147,7 @@ local({
     validate("workspace_children", decode('{"name":"x","extra":true}')),
     list(name = "x", path = list(), start = 1L)
   )
-  expect_identical(
-    validate("workspace_children", decode('{"view_id":"v","path":[1,2],"start":3}'))$path,
-    list(1L, 2L)
-  )
   expect_identical(names(validate("completion", decode('{"expr":"x"}'))), "expr")
-  expect_identical(
-    validate("listview_view", decode('{"view_id":"v","index":2,"unused":1}')),
-    list(view_id = "v", path = list(), index = 2L)
-  )
-  expect_identical(
-    sort(names(validate(
-      "dataview_page",
-      decode(
-        '{"view_id":"v","startRow":0,"endRow":10,"sortModel":[],"filterModel":{},"formatNumbers":true}'
-      )
-    ))),
-    sort(c("view_id", "startRow", "endRow", "sortModel", "filterModel", "formatNumbers"))
-  )
   # A JSON null is an absent optional field.
   expect_length(validate("workspace", decode('{"revision":null}')), 0L)
 
@@ -261,8 +217,6 @@ local({
   expect_error(sess:::inspection_encode(strrep("a", 5L * 1024L * 1024L)), "size limit")
 
   # The same request gives the same result on both transports.
-  view_id <- sess:::dataview_register(data.frame(value = 1:3, label = c("a", "b", NA)))$view_id
-  on.exit(.sess_env$dataviews[[view_id]] <- NULL, add = TRUE)
   socket <- function(method, params) {
     sess:::dispatch_message(as.character(jsonlite::toJSON(
       list(jsonrpc = "2.0", id = "request", method = method, params = params),
@@ -271,20 +225,7 @@ local({
     decode(processx::conn_read_chars(pipe[[1L]]))$result
   }
   assign("sess_inspection_call_children", list(first = 1L, second = list(3L)), envir = .GlobalEnv)
-  requests <- list(
-    list("dataview_init", list(view_id = view_id)),
-    list("dataview_page", list(view_id = view_id, startRow = 0L, endRow = 2L)),
-    list(
-      "dataview_page",
-      list(view_id = view_id, startRow = 1L, endRow = 5L, formatNumbers = TRUE)
-    ),
-    list(
-      "dataview_page",
-      list(view_id = view_id, sortModel = list(list(colId = "1", sort = "desc")))
-    ),
-    list("workspace_children", list(name = "sess_inspection_call_children")),
-    list("dataview_dispose", list(view_id = "unknown"))
-  )
+  requests <- list(list("workspace_children", list(name = "sess_inspection_call_children")))
   for (request in requests) {
     method <- request[[1L]]
     params <- do.call(json, request[[2L]])
@@ -364,16 +305,11 @@ local({
       )
     }
   }
-  unknown <- tryCatch(call("dataview_init", json(view_id = "unknown")), error = function(e) e)
+  unknown <- tryCatch(call("workspace_view", json(name = "unknown")), error = function(e) e)
   expect_true(inherits(unknown, "error"))
-  expect_true(grepl("Unknown dataview id", conditionMessage(unknown), fixed = TRUE))
-  # Validation errors have their own class; other errors do not.
   expect_false(inherits(unknown, "sess_inspection_invalid"))
   expect_true(inherits(
-    tryCatch(call("dataview_init", "{}"), error = function(e) e),
+    tryCatch(call("workspace_view", "{}"), error = function(e) e),
     "sess_inspection_invalid"
   ))
-  # A result that cannot be encoded is an error, too.
-  .sess_env$dataviews[[view_id]]$columns[[2L]]$headerTooltip <- 1 + 2i
-  expect_error(suppressWarnings(call("dataview_init", json(view_id = view_id))))
 })

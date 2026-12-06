@@ -256,7 +256,7 @@ export async function launchWithStartupJdv(
             ]);
             if (!approved || consent.aborted || !live()) {
                 log(
-                    'Optional jdv installation was skipped. The existing data viewer remains available.',
+                    'Optional jdv installation was skipped. R Interactive will use printed output if jdv is unavailable.',
                 );
                 return;
             }

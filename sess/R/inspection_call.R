@@ -30,13 +30,8 @@ inspection_call_methods <- c(
   "workspace",
   "workspace_children",
   "workspace_view",
-  "listview_navigate",
-  "listview_view",
   "hover",
-  "completion",
-  "dataview_init",
-  "dataview_page",
-  "dataview_dispose"
+  "completion"
 )
 
 # Encoded results beyond this size would exceed the client's frame limit.
@@ -47,15 +42,10 @@ inspection_call_max_bytes <- 4L * 1024L * 1024L
 inspection_handlers <- function() {
   list(
     workspace = function(p) get_workspace_data(p$revision),
-    workspace_children = function(p) get_workspace_children(p$name, p$path, p$start, p$view_id),
+    workspace_children = function(p) get_workspace_children(p$name, p$path, p$start),
     workspace_view = function(p) {
       handle_workspace_view(p$name, p$path, p$jdv_revision, p$jdv_address)
-    },
-    listview_navigate = function(p) handle_listview_navigate(p$view_id, p$path),
-    listview_view = function(p) handle_listview_view(p$view_id, p$index, p$path),
-    dataview_init = function(p) handle_dataview_init(p),
-    dataview_page = function(p) handle_dataview_page(p),
-    dataview_dispose = function(p) handle_dataview_dispose(p)
+    }
   )
 }
 
@@ -198,57 +188,21 @@ inspection_validate <- function(method, params) {
   switch(
     method,
     workspace = fields(revision = one("revision", number)),
-    workspace_children = {
-      view_id <- one("view_id", string)
-      name <- one("name", string)
-      if (is.null(view_id) && is.null(name)) {
-        inspection_invalid("name or view_id is required")
-      }
-      # A list view is addressed by item indices, a workspace object by selectors.
-      path_check <- if (is.null(view_id)) {
-        inspection_check_selector_path
-      } else {
-        inspection_check_index_path
-      }
-      fields(
-        name = name,
-        view_id = view_id,
-        path = one("path", path_check, default = list()),
-        start = one("start", index, default = 1L)
-      )
-    },
+    workspace_children = fields(
+      name = one("name", string, required = TRUE),
+      path = one("path", inspection_check_selector_path, default = list()),
+      start = one("start", index, default = 1L)
+    ),
     workspace_view = fields(
       name = one("name", string, required = TRUE),
       path = one("path", inspection_check_selector_path, default = list()),
       jdv_revision = one("jdv_revision", index),
       jdv_address = one("jdv_address", string)
     ),
-    listview_navigate = fields(
-      view_id = one("view_id", string, required = TRUE),
-      path = one("path", inspection_check_index_path, default = list())
-    ),
-    listview_view = fields(
-      view_id = one("view_id", string, required = TRUE),
-      path = one("path", inspection_check_index_path, default = list()),
-      index = one("index", index, required = TRUE)
-    ),
     hover = fields(expr = one("expr", string, required = TRUE)),
     completion = fields(
       expr = one("expr", string, required = TRUE),
       trigger = one("trigger", string)
-    ),
-    dataview_init = fields(view_id = one("view_id", string, required = TRUE)),
-    dataview_page = fields(
-      view_id = one("view_id", string, required = TRUE),
-      startRow = one("startRow", number),
-      endRow = one("endRow", number),
-      sortModel = one("sortModel", inspection_check_list),
-      filterModel = one("filterModel", inspection_check_list),
-      formatNumbers = one("formatNumbers", inspection_check_flag)
-    ),
-    dataview_dispose = fields(
-      view_id = one("view_id", string, required = TRUE),
-      state_generation = one("state_generation", number)
     ),
     inspection_invalid("unknown inspection method")
   )
