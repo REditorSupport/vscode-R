@@ -37,6 +37,10 @@ preview <- function(value) {
   jsonlite::toJSON(list(rows = rows, text = text), auto_unbox = TRUE, digits = NA)
 }
 invisible(preview(iris)) # Warm namespace loading and byte compilation before measurement.
+# jdv returns JSON text; read the zero-based source rows without a JSON parser.
+source_rows <- function(page) {
+  as.numeric(strsplit(sub('.*"source_row":\\[([^]]*)\\].*', "\\1", page), ",", fixed = TRUE)[[1L]])
+}
 last_page <- function(value, n) {
   handle <- jdv::jdv_handle(value, mode = "paged")
   on.exit(jdv::jdv_handle_close(handle))
@@ -52,7 +56,7 @@ for (n in c(100000L, 2000000L)) {
   output <- measure(sprintf("Complete bounded preview (%s x 23)", n), function() preview(dt))
   stopifnot(nchar(output, type = "bytes") < 350000L)
   page <- measure(sprintf("Full table last page (%s x 23)", n), function() last_page(dt, n))
-  stopifnot(length(jsonlite::fromJSON(page)$data$source_row) == 20L)
+  stopifnot(length(source_rows(page)) == 20L)
   rm(dt)
 }
 n <- 832976871L
@@ -65,4 +69,4 @@ huge <- structure(
 output <- measure("Complete bounded preview (832976871 x 23, ALTREP)", function() preview(huge))
 stopifnot(nchar(output, type = "bytes") < 350000L)
 page <- measure("Full table last page (832976871 x 23, ALTREP)", function() last_page(huge, n))
-stopifnot(tail(jsonlite::fromJSON(page)$data$source_row, 1L) == n - 1L)
+stopifnot(tail(source_rows(page), 1L) == n - 1L)

@@ -6,15 +6,14 @@ display tabular data, graphics, [htmlwidgets](http://www.htmlwidgets.org/) and
 
 ## Data viewer
 
-`View()` will open a tab to view the object.
+When jdv is available, `View()` will open a tab to view the object.
 
 | Object type | Viewer |
 | --- | --- |
 | `data.frame` or `matrix` | paged table viewer |
 | [Apache Arrow](https://arrow.apache.org/docs/r/) table | paged table viewer |
 | Polars DataFrame | paged table viewer |
-| `list` | JSON viewer |
-| others, including environments | R code viewer |
+| other R objects, including lists | tree viewer |
 
 ### jdv
 
