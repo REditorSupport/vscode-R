@@ -305,6 +305,8 @@ vscode_r_attach_sess <- function(
   tool_prepare_helper = Sys.getenv("VSCODE_R_TOOL_PREPARE_HELPER", unset = ""),
   jgd_can_prompt = TRUE,
   jgd_minimum_version = Sys.getenv("VSCODE_R_JGD_MINIMUM_VERSION", unset = ""),
+  jdv_can_prompt = TRUE,
+  jdv_minimum_version = Sys.getenv("VSCODE_R_JDV_MINIMUM_VERSION", unset = ""),
   rstudioapi_can_prompt = TRUE,
   rstudioapi_minimum_version = Sys.getenv("VSCODE_R_RSTUDIOAPI_MINIMUM_VERSION", unset = "")
 ) {
@@ -384,6 +386,15 @@ vscode_r_attach_sess <- function(
       args$attachment_id <- attachment_id
       args$auto_activate <- auto_activate
     }
+    vscode_r_with_jdv(
+      tool_prepare_helper,
+      tool_root,
+      tool_consent_directory,
+      tool_library_helper,
+      tool_consent_helper,
+      jdv_can_prompt,
+      jdv_minimum_version
+    )
     vscode_r_with_rstudioapi(
       use_rstudioapi,
       tool_prepare_helper,
@@ -414,4 +425,30 @@ vscode_r_attach_sess <- function(
     return(vscode_r_startup_run(startup_context, attach))
   }
   attach()
+}
+
+vscode_r_with_jdv <- function(
+  tool_prepare_helper = Sys.getenv("VSCODE_R_TOOL_PREPARE_HELPER", unset = ""),
+  tool_root = Sys.getenv("VSCODE_R_TOOL_ROOT", unset = ""),
+  consent_directory = Sys.getenv("VSCODE_R_TOOL_CONSENT_DIRECTORY", unset = ""),
+  library_helper = Sys.getenv("VSCODE_R_TOOL_LIBRARY_HELPER", unset = ""),
+  consent_helper = Sys.getenv("VSCODE_R_TOOL_CONSENT_HELPER", unset = ""),
+  can_prompt = identical(Sys.getenv("VSCODE_R_JDV_CAN_PROMPT"), "TRUE"),
+  minimum_version = Sys.getenv("VSCODE_R_JDV_MINIMUM_VERSION", unset = "")
+) {
+  if (!nzchar(minimum_version) || identical(getOption("sess.dataviewer"), "sess")) {
+    return(invisible(FALSE))
+  }
+  setup <- vscode_r_load_prepare_helper(tool_prepare_helper, "jdv")
+  if (!is.null(setup) && is.function(setup$vscode_r_prepare_jdv)) {
+    return(invisible(setup$vscode_r_prepare_jdv(
+      tool_root,
+      consent_directory,
+      library_helper,
+      consent_helper,
+      can_prompt,
+      minimum_version
+    )))
+  }
+  invisible(FALSE)
 }

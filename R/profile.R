@@ -61,6 +61,7 @@ invisible(local({
     connect <- get("connect", envir = ns, inherits = FALSE)
     use_rstudioapi <- as.logical(Sys.getenv("SESS_RSTUDIOAPI", "TRUE"))
     track_variables <- as.logical(Sys.getenv("SESS_TRACK_VARIABLES", "TRUE"))
+    vscode_r_with_jdv()
     vscode_r_with_rstudioapi(use_rstudioapi)
     result <- vscode_r_with_jgd(plot_backend, function(allow_jgd = TRUE) {
       connect(

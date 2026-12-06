@@ -164,3 +164,25 @@ vscode_r_prepare_rstudioapi <- function(
     report_load_failure = FALSE
   )
 }
+
+vscode_r_prepare_jdv <- function(
+  tool_root,
+  consent_directory,
+  library_helper,
+  consent_helper,
+  can_prompt,
+  minimum_version
+) {
+  vscode_r_prepare_tool_package(
+    "jdv",
+    "once",
+    tool_root,
+    consent_directory,
+    library_helper,
+    consent_helper,
+    can_prompt,
+    minimum_version,
+    support = "jdv data viewer",
+    fallback = "using the existing data viewer"
+  )
+}

@@ -121,7 +121,7 @@ local({
     tryCatch(tool_library_check("arbitrary", "1.0.0", root_path), error = identity),
     "error"
   ))
-  stopifnot(identical(unname(.vscode_r_tool_packages), c("jgd", "rstudioapi")))
+  stopifnot(identical(unname(.vscode_r_tool_packages), c("jdv", "jgd", "rstudioapi")))
   stopifnot(isTRUE(.tool_validate_request("rstudioapi", "0.4.0")))
   for (invalid in c("", "1.foo", "https://example.com/pkg")) {
     stopifnot(inherits(
