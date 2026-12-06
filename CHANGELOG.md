@@ -8,10 +8,12 @@
 - Reload VS Code windows still running an older extension version before they take control of an R Interactive session. (#2015)
 - The VS Code data and list viewers now use jdv. If jdv is unavailable, R keeps its standard `View()` function.
 - Older R Interactive notebooks convert their saved data previews to static output when opened.
+- Workspace **View** no longer types `View()` code into the R console, so a user-defined `View()` is not called.
 
 ### New features
 
 - R terminals and R Interactive now offer to install jdv into a vscode-R-managed tool library when they start or attach.
+- On R 4.6 or later, Workspace **View** on a top-level item follows the variable like `View(df)`.
 
 ## 3.4.0 - 2026-11-09
 
