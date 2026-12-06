@@ -286,4 +286,44 @@ suite('Rd syntax highlighting', () => {
         );
         assertSection(scopesAt, '\\seealso{\\code{\\link{list.files}}}', 'seealso');
     });
+
+    // tools::parse_Rd() drops the rest of a line that starts with #endif, so
+    // braces there don't count, as in these platform-specific examples.
+    test('braces after #endif do not end \\dontrun', async () => {
+        const close = '#endif # }}}';
+        const open = '#endif /* { */';
+        const scopesAt = await tokenizeRd([
+            '\\examples{',
+            '\\dontrun{',
+            '#ifdef unix % {{{',
+            'system("pwd")',
+            close,
+            '}',
+            '\\dontrun{',
+            'if (interactive()) {',
+            '#ifdef windows',
+            'shell("cd")',
+            open,
+            '}',
+            '}',
+            'x <- 1',
+            '}',
+            '\\seealso{\\code{\\link{list.files}}}',
+            '',
+        ]);
+        for (const [line, brace] of [
+            [close, '}'],
+            [open, '{'],
+        ]) {
+            assert.ok(
+                scopesAt(line, brace).includes('comment.line.number-sign.r'),
+                `"${brace}" in ${line} should be in an R comment`,
+            );
+        }
+        assert.ok(
+            scopesAt('x <- 1', '<-').includes('keyword.operator.assignment.r'),
+            '"<-" should be R code',
+        );
+        assertSection(scopesAt, '\\seealso{\\code{\\link{list.files}}}', 'seealso');
+    });
 });
