@@ -14,7 +14,6 @@ import {
 } from 'vscode';
 import { runTextInTerm } from './rTerminal';
 import { RpcTimeoutError } from './nativeRpc';
-import { ArfTransportTimeoutError } from './interactive/arf';
 import {
     workspaceData,
     WorkspaceData,
@@ -607,7 +606,7 @@ export async function viewItem(node: GlobalEnvItem): Promise<void> {
             // A terminal session handles the request once R is idle, so a busy R
             // can still open the item after the wait ends.
             const message =
-                error instanceof RpcTimeoutError || error instanceof ArfTransportTimeoutError
+                error instanceof RpcTimeoutError
                     ? 'R did not respond. The item may open when R finishes its current work.'
                     : error instanceof Error
                       ? error.message
