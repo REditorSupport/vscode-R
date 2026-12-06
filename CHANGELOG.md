@@ -7,6 +7,10 @@
 - Restart R sessions started before updating the extension, or they cannot reconnect. (#2014)
 - Reload VS Code windows still running an older extension version before they take control of an R Interactive session. (#2015)
 
+### New features
+
+- R terminals and R Interactive now offer to install `jdv` into a vscode-R-managed tool library when they start or attach, and keep the existing data viewer if you skip it or setup fails.
+
 ## 3.4.0 - 2026-11-09
 
 ### Compatibility and upgrade notes

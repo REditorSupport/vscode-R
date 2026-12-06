@@ -18,9 +18,18 @@ display tabular data, graphics, [htmlwidgets](http://www.htmlwidgets.org/) and
 
 ### jdv
 
-When the [jdv](https://cran.r-project.org/package=jdv) package is installed in
-the library that the R session uses (`install.packages("jdv")`), `View()` on a
-data frame, matrix, list or Arrow data is served by jdv when it can be used.
+The [jdv](https://cran.r-project.org/package=jdv) package can serve `View()` for
+data frames, matrices, lists and Arrow data. vscode-R checks for a compatible
+copy when it starts or attaches a terminal session, starts R Interactive, or
+explicitly adopts an existing arf session. If it needs to install jdv, it asks
+during setup and installs into a vscode-R-managed library. User and project
+libraries are left alone. A source build may need system build tools.
+
+If you decline or preparation fails, the existing viewer remains available.
+vscode-R does not ask again during `View()` or when reconnecting to an
+Interactive session. If an incompatible jdv is already loaded, restart R
+before using a newer copy. For Arrow data, install `nanoarrow` separately
+in a library visible to the R session.
 The table and list viewers stay the same; jdv reads the pages, sorts and
 filters in R.
 
