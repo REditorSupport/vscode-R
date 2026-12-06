@@ -9,7 +9,7 @@
 
 ### New features
 
-- R terminals and R Interactive now offer to install `jdv` into a vscode-R-managed tool library when they start or attach, and keep the existing data viewer if you skip it or setup fails.
+- R terminals and R Interactive now offer to install jdv into a vscode-R-managed tool library when they start or attach, and keep the existing data viewer if you skip it or setup fails.
 
 ## 3.4.0 - 2026-11-09
 

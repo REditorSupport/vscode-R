@@ -18,6 +18,10 @@ display tabular data, graphics, [htmlwidgets](http://www.htmlwidgets.org/) and
 
 ### jdv
 
+::: info New in vscode-R 3.6.0
+The jdv data viewer and its preparation at session startup are new in vscode-R 3.6.0.
+:::
+
 The [jdv](https://cran.r-project.org/package=jdv) package can serve `View()` for
 data frames, matrices, lists and Arrow data. vscode-R checks for a compatible
 copy when it starts or attaches a terminal session, starts R Interactive, or
@@ -28,7 +32,7 @@ libraries are left alone. A source build may need system build tools.
 If you decline or preparation fails, the existing viewer remains available.
 vscode-R does not ask again during `View()` or when reconnecting to an
 Interactive session. If an incompatible jdv is already loaded, restart R
-before using a newer copy. For Arrow data, install `nanoarrow` separately
+before using a newer copy. For Arrow data, install nanoarrow separately
 in a library visible to the R session.
 The table and list viewers stay the same; jdv reads the pages, sorts and
 filters in R.
