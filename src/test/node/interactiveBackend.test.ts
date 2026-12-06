@@ -1261,7 +1261,7 @@ suite('Interactive backend contract', function () {
         const observer = new AgentClient(client.manifest);
         await observer.connect();
         try {
-            for (const method of ['jdv_open_viewer', 'jdv_handle_close']) {
+            for (const method of ['jdv_open_viewer', 'jdv_handle_close', 'workspace_view']) {
                 await assert.rejects(
                     observer.request('inspect', { method, params: { handle_id: 'h1' } }),
                     /observing/,
@@ -2122,6 +2122,7 @@ suite('Interactive backend contract', function () {
         internals.bridge = {
             pendingJdvRoute: () => route?.promise,
             jdvRouteApplied: () => route === undefined && routeAccepted,
+            workspaceJdvRoute: () => ({ revision: 7, address: 'viewer-address' }),
             request: (method: InspectionRequest['method']) => {
                 requests.push({ method, params: {} });
                 return Promise.resolve('opened');
@@ -2155,6 +2156,12 @@ suite('Interactive backend contract', function () {
                 assert.strictEqual(await opened, 'opened');
                 const sent = requests.pop()!;
                 assert.strictEqual(sent.method, method);
+                if (method === 'workspace_view') {
+                    assert.deepStrictEqual(sent.params, {
+                        jdv_revision: 7,
+                        jdv_address: 'viewer-address',
+                    });
+                }
                 if (method !== 'jdv_open_viewer') {
                     // arf gets only what is left of the start deadline.
                     assert.ok(sent.startBy !== undefined && sent.startBy - Date.now() < 1000);

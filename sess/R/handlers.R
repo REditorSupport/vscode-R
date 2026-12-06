@@ -228,7 +228,15 @@ workspace_show_view <- function(object, title, owner, context = NULL) {
   TRUE
 }
 
-handle_workspace_view <- function(name, path = list()) {
+handle_workspace_view <- function(name, path = list(), jdv_revision = NULL, jdv_address = NULL) {
+  if (!is.null(jdv_revision)) {
+    route <- .sess_env$attach_jdv
+    if (
+      !isTRUE(route[["revision"]] == jdv_revision) || !identical(route[["address"]], jdv_address)
+    ) {
+      stop("The jdv viewer route changed before this item could open. Try again.", call. = FALSE)
+    }
+  }
   root <- listview_state(workspace_object(name), name, name)
   context <- listview_context(root, path)
   workspace_show_view(context$data, context$navigation$title, name, context)

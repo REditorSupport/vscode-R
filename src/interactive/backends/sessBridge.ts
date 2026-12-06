@@ -266,6 +266,11 @@ export class SessBridge {
         void applying.catch(() => undefined);
     }
 
+    /** The current jdv route, which a Workspace open asks R to match before it shows a viewer. */
+    workspaceJdvRoute(): { revision: number; address?: string } | undefined {
+        return this.jdvRoute;
+    }
+
     /** The route revision that dispatched code must have R apply before it opens a viewer. */
     jdvRouteRevision(): number | undefined {
         return this.jdvRoute?.revision;

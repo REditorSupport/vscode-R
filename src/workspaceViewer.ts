@@ -585,13 +585,20 @@ export async function viewItem(node: GlobalEnvItem): Promise<void> {
             );
             return;
         }
-        await sessionRequest(
-            {
-                method: 'workspace_view',
-                params: { name: node.rootName, path: node.objectPath },
-            },
-            node.owner,
-        );
+        try {
+            await sessionRequest(
+                {
+                    method: 'workspace_view',
+                    params: { name: node.rootName, path: node.objectPath },
+                },
+                node.owner,
+                { throwOnError: true },
+            );
+        } catch (error) {
+            void window.showWarningMessage(
+                `R Workspace: ${error instanceof Error ? error.message : String(error)}`,
+            );
+        }
     }
 }
 

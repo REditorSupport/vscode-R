@@ -4677,7 +4677,7 @@ export async function cleanupSession(sessionId: string, closingSocket?: IpcSocke
 export async function sessionRequest(
     data: Record<string, unknown>,
     target: Session | string | null | undefined = activeSession,
-    options: RpcRequestOptions = {},
+    options: RpcRequestOptions & { throwOnError?: boolean } = {},
 ): Promise<unknown> {
     try {
         const owner = typeof target === 'string' ? sessions.get(target) : target;
@@ -4693,6 +4693,9 @@ export async function sessionRequest(
         }
         return await rpc.request(data, options);
     } catch (error) {
+        if (options.throwOnError) {
+            throw error;
+        }
         if (error instanceof Error && error.name === 'AbortError') {
             return undefined;
         }

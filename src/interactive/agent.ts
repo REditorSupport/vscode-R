@@ -717,7 +717,11 @@ export class SessionAgent {
                 const method = inspectionMethod(params.method);
                 // Opening a viewer and closing a handle change what every client
                 // of the session sees, while reading a page does not.
-                if (method === 'jdv_open_viewer' || method === 'jdv_handle_close') {
+                if (
+                    method === 'workspace_view' ||
+                    method === 'jdv_open_viewer' ||
+                    method === 'jdv_handle_close'
+                ) {
                     this.requireControl(client);
                 }
                 if (this.current) {
@@ -732,8 +736,10 @@ export class SessionAgent {
                     throw new Error('R is busy; cached data remains available. Retry when idle.');
                 }
                 const inspectionParams = object(params.params ?? {});
-                if (method === 'jdv_open_viewer') {
+                if (method === 'jdv_open_viewer' || method === 'workspace_view') {
                     delete inspectionParams.address;
+                    delete inspectionParams.jdv_revision;
+                    delete inspectionParams.jdv_address;
                 }
                 // A viewer opened after control moved, even back to this
                 // window, would use a route the request did not wait for.

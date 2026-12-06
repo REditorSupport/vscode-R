@@ -336,6 +336,19 @@ export class SessBackend implements SessionBackend {
                 throw new Error('R has not applied the current jdv viewer route; try again');
             }
         }
+        if (request.method === 'workspace_view') {
+            const route = this.bridge.workspaceJdvRoute();
+            if (route) {
+                request = {
+                    ...request,
+                    params: {
+                        ...request.params,
+                        jdv_revision: route.revision,
+                        jdv_address: route.address,
+                    },
+                };
+            }
+        }
         // An adopted session that does not publish the handlers keeps the socket,
         // as do the methods that are never published.
         return this.frontend.callsInspection() && !socketInspectionMethod(request.method)
