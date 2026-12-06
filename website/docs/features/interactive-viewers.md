@@ -34,6 +34,14 @@ vscode-R does not ask again during `View()` or when reconnecting to an
 Interactive session. If an incompatible jdv is already loaded, restart R
 before using a newer copy. For Arrow data, install nanoarrow separately
 in a library visible to the R session.
+
+R Interactive installs jdv in a separate R process that inherits the vscode-R
+extension host's environment. Proxy and certificate settings made only in the
+R session through `.Renviron` or `.Rprofile` do not reach the installer. Set
+the required environment variables for the extension host, or let vscode-R
+install jdv from an R terminal that can reach your repository, using the same R
+version and platform, then restart R Interactive.
+
 The table and list viewers stay the same; jdv reads the pages, sorts and
 filters in R.
 
