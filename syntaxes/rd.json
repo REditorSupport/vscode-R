@@ -126,7 +126,7 @@
                 }
             ]
         },
-        "L:source.r.embedded string.quoted - string.quoted.double.raw - string.quoted.single.raw - meta.dontrun.rd" : {
+        "L:source.r.embedded string.quoted - string.quoted.double.raw - string.quoted.single.raw" : {
             "patterns" : [
                 {
                     "include" : "#escaped-quote"
@@ -172,7 +172,42 @@
             "name" : "meta.dontrun.rd",
             "patterns" : [
                 {
-                    "include" : "source.r"
+                    "include" : "#dontrun-body"
+                }
+            ]
+        },
+        "dontrun-body" : {
+            "patterns" : [
+                {
+                    "begin" : "\\{",
+                    "beginCaptures" : {
+                        "0" : {
+                            "name" : "punctuation.section.block.begin.bracket.curly.r"
+                        }
+                    },
+                    "end" : "\\}",
+                    "endCaptures" : {
+                        "0" : {
+                            "name" : "punctuation.section.block.end.bracket.curly.r"
+                        }
+                    },
+                    "patterns" : [
+                        {
+                            "include" : "#dontrun-body"
+                        }
+                    ]
+                },
+                {
+                    "match" : "((?:\\\\(?:.|$)|[^{}%\\\\\\n]|%.*$)+)",
+                    "captures" : {
+                        "1" : {
+                            "patterns" : [
+                                {
+                                    "include" : "source.r"
+                                }
+                            ]
+                        }
+                    }
                 }
             ]
         },

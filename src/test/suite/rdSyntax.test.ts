@@ -196,35 +196,37 @@ suite('Rd syntax highlighting', () => {
         assertSection(scopesAt, '\\value{An answer}', 'value');
     });
 
-    // \dontrun{} is verbatim in tools::parse_Rd(), so it can hold text that
-    // isn't R, such as a Windows command. Rd-escaped quotes are not handled
-    // there, so these strings end at the quote after the backslashes, as the
-    // R grammar reads them. With R code between the closing braces, this
-    // catches both a string that stays open and an \examples that ends one
-    // brace too early.
-    test('a Windows path in \\dontrun does not run into the next section', async () => {
-        const scopesAt = await tokenizeRd([
-            '\\examples{',
-            '\\dontrun{',
-            'dir "C:\\\\"',
-            '}',
-            'x <- 1',
-            '}',
-            '\\seealso{\\code{\\link{list.files}}}',
-            '',
-        ]);
-        assert.ok(
-            scopesAt('x <- 1', '<-').includes('keyword.operator.assignment.r'),
-            '"<-" should be R code',
-        );
-        assertSection(scopesAt, '\\seealso{\\code{\\link{list.files}}}', 'seealso');
-    });
+    // \dontrun{} is verbatim in tools::parse_Rd(), so its matching brace ends
+    // it whatever the quotes inside: an R string with an Rd-escaped quote, or
+    // text that isn't R, such as a Windows command. With R code between the
+    // closing braces, this catches both a string that stays open and an
+    // \examples that ends one brace too early.
+    for (const body of ['dir "C:\\\\"', 'read.csv(f, quote = "\\\\"")', "echo Don't"]) {
+        test(`\\dontrun ends at its brace after ${body}`, async () => {
+            const scopesAt = await tokenizeRd([
+                '\\examples{',
+                '\\dontrun{',
+                body,
+                '}',
+                'x <- 1',
+                '}',
+                '\\seealso{\\code{\\link{list.files}}}',
+                '',
+            ]);
+            assert.ok(
+                scopesAt('x <- 1', '<-').includes('keyword.operator.assignment.r'),
+                '"<-" should be R code',
+            );
+            assertSection(scopesAt, '\\seealso{\\code{\\link{list.files}}}', 'seealso');
+        });
+    }
 
-    // The matching brace ends \dontrun{}, also when it is inside an R block.
-    // Escaped braces stay inside it, as in tools::parse_Rd(). After
-    // \dontrun{}, Rd-escaped quotes are handled again.
+    // The matching brace ends \dontrun{}, also after an R comment and inside an
+    // R block. Escaped braces stay inside it and braces in it pair up, as in
+    // tools::parse_Rd(). Rd-escaped quotes are handled there as in other R code.
     test('the matching brace ends \\dontrun', async () => {
-        const afterDontrun = 'sep <- "\\\\"" # one quote';
+        const quote = '  sep <- "\\\\"" # one quote';
+        const afterComment = '\\dontrun{f() # note }';
         const inBlock = '  \\dontrun{copy "C:\\\\" "D:\\\\"}';
         const scopesAt = await tokenizeRd([
             '\\examples{',
@@ -234,7 +236,12 @@ suite('Rd syntax highlighting', () => {
             '\\dontrun{',
             'echo \\{',
             '}',
-            afterDontrun,
+            '\\dontrun{',
+            'if (interactive()) {',
+            quote,
+            '}',
+            '}',
+            afterComment,
             'if (.Platform$OS.type == "windows") {',
             inBlock,
             '  \\dontrun{cd D:\\\\}',
@@ -249,24 +256,30 @@ suite('Rd syntax highlighting', () => {
             '"{" should start \\dontrun',
         );
         assert.ok(
+            scopesAt('if (interactive()) {', '{').includes(
+                'punctuation.section.block.begin.bracket.curly.r',
+            ),
+            '"{" should start an R block',
+        );
+        assert.ok(
             scopesAt('echo \\}', '\\}').includes('constant.character.escape.rd'),
             '"\\}" should be an Rd escape',
         );
-        for (const line of ['}', inBlock]) {
+        assert.ok(
+            scopesAt(quote, '#').includes('comment.line.number-sign.r'),
+            `"#" should start an R comment in ${quote}`,
+        );
+        for (const line of ['}', afterComment, inBlock]) {
             const scopes = scopesAt(line, '}');
             assert.ok(
-                !scopes.includes('string.quoted.double.r'),
-                `"}" in ${line} should not be in a string`,
+                !scopes.some((s) => s.startsWith('string.') || s.startsWith('comment.')),
+                `"}" in ${line} should not be in a string or comment`,
             );
             assert.ok(
                 scopes.includes('punctuation.section.block.end.bracket.curly.r'),
                 `"}" in ${line} should end \\dontrun`,
             );
         }
-        assert.ok(
-            scopesAt(afterDontrun, '#').includes('comment.line.number-sign.r'),
-            `"#" should start an R comment in ${afterDontrun}`,
-        );
         assert.ok(
             scopesAt('x <- 1', '<-').includes('keyword.operator.assignment.r'),
             '"<-" should be R code',
