@@ -10,6 +10,7 @@ import * as workspace from '../../workspaceViewer';
 import * as extension from '../../extension';
 import * as rTerminal from '../../rTerminal';
 import * as util from '../../util';
+import { RpcTimeoutError } from '../../nativeRpc';
 import type { RSessionApi } from '../../api';
 
 const extension_root: string = path.join(__dirname, '..', '..', '..');
@@ -236,24 +237,25 @@ suite('Workspace Viewer', () => {
     test('View and Remove use the node owner and quote non-syntactic names', async () => {
         first.jdv = true;
         session.updateSessionWorkspace(first, data('odd " name'));
+        const request = sandbox.stub().resolves(true);
+        first.requester = request;
         const node = (await envNodes())[0];
         await session.activateSession(second);
         await workspace.viewItem(node);
         await workspace.removeItem(node);
-        sinon.assert.calledWithExactly(
-            first.execute as sinon.SinonStub,
-            sinon.match(
-                String.raw`View(get("odd \" name", envir = .GlobalEnv, inherits = FALSE), title = "odd \" name")`,
-            ),
-        );
-        sinon.assert.calledWithExactly(
+        // View asks the session; it types nothing into the console.
+        sinon.assert.calledOnceWithExactly(request, {
+            method: 'workspace_view',
+            params: { name: 'odd " name', path: [] },
+        });
+        sinon.assert.calledOnceWithExactly(
             first.execute as sinon.SinonStub,
             'rm(list = "odd \\" name", envir = .GlobalEnv)',
         );
         sinon.assert.notCalled(second.execute as sinon.SinonStub);
     });
 
-    test('View and Remove send to a public API bound pseudoterminal after terminal focus changes', async () => {
+    test('Remove sends to a public API bound pseudoterminal after terminal focus changes', async () => {
         first.jdv = true;
         first.execute = undefined;
         second.execute = undefined;
@@ -294,22 +296,15 @@ suite('Workspace Viewer', () => {
         activeTerminal.value(otherTerminal);
         await session.switchSessionByTerminal(otherTerminal);
 
-        await workspace.viewItem(node);
         await workspace.removeItem(node);
-        sinon.assert.calledWithExactly(
-            sendText,
-            sinon.match(
-                'View(get("table", envir = .GlobalEnv, inherits = FALSE), title = "table")',
-            ),
-        );
-        sinon.assert.calledWithExactly(sendText, 'rm(list = "table", envir = .GlobalEnv)');
+        sinon.assert.calledOnceWithExactly(sendText, 'rm(list = "table", envir = .GlobalEnv)');
         sinon.assert.notCalled(otherSendText);
 
         rTerminal.deleteTerminal(terminal);
         const warning = sandbox.stub(vscode.window, 'showWarningMessage').resolves(undefined);
-        await workspace.viewItem(node);
+        await workspace.removeItem(node);
         sinon.assert.calledOnce(warning);
-        sinon.assert.calledTwice(sendText);
+        sinon.assert.calledOnce(sendText);
         sinon.assert.notCalled(otherSendText);
     });
 
@@ -338,6 +333,15 @@ suite('Workspace Viewer', () => {
         sinon.assert.notCalled(first.execute as sinon.SinonStub);
         sinon.assert.calledTwice(warning);
         sinon.assert.alwaysCalledWithMatch(warning, sinon.match(/compatible jdv is unavailable/));
+    });
+
+    test('Workspace says a busy R may still open the item after the request times out', async () => {
+        first.jdv = true;
+        session.updateSessionWorkspace(first, data('table'));
+        first.requester = sandbox.stub().rejects(new RpcTimeoutError());
+        const warning = sandbox.stub(vscode.window, 'showWarningMessage').resolves(undefined);
+        await workspace.viewItem((await envNodes())[0]);
+        sinon.assert.calledOnceWithMatch(warning, sinon.match(/may open when R finishes/));
     });
 
     test('Workspace asks to restart an Interactive session whose agent predates jdv', async () => {

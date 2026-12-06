@@ -62,9 +62,14 @@ jdv reads the pages, sorts and filters in R.
   frames. This requires the nanoarrow package, and these views cannot be sorted
   or filtered.
 - On R >= 4.6, `View(df)` follows the variable `df`: assigning a new value to it
-  updates the open view. Turn this off with `options(sess.dataviewer.track =
-  FALSE)` in R, or for R terminals with `r.session.viewers.trackVariables`; the
-  R option takes precedence.
+  updates the open view. **View** on a top-level Workspace item follows its
+  variable in the same way; nested items do not. Turn this off with
+  `options(sess.dataviewer.track = FALSE)` in R, or for R terminals with
+  `r.session.viewers.trackVariables`; the R option takes precedence.
+- Workspace **View** opens the item without typing code into the R console, so
+  a `View()` function that you define yourself is not called. While an R
+  terminal is busy, it reports that R did not respond; the item may still open
+  when R finishes its current work.
 
 ### Table viewer
 

@@ -13,6 +13,8 @@ import {
     ThemeIcon,
 } from 'vscode';
 import { runTextInTerm } from './rTerminal';
+import { RpcTimeoutError } from './nativeRpc';
+import { WORKSPACE_VIEW_LATE_MESSAGE } from './sessProtocol';
 import {
     workspaceData,
     WorkspaceData,
@@ -590,13 +592,8 @@ export async function viewItem(node: GlobalEnvItem): Promise<void> {
             );
             return;
         }
-        if (!node.objectPath.length) {
-            await runWorkspaceCode(
-                `View(get(${JSON.stringify(node.rootName)}, envir = .GlobalEnv, inherits = FALSE), title = ${JSON.stringify(node.rootName)})`,
-                node.owner,
-            );
-            return;
-        }
+        // Ask the session directly rather than typing View() into its console:
+        // R resolves the name in .GlobalEnv and lets jdv follow a root item.
         try {
             await sessionRequest(
                 {
@@ -607,9 +604,15 @@ export async function viewItem(node: GlobalEnvItem): Promise<void> {
                 { throwOnError: true },
             );
         } catch (error) {
-            void window.showWarningMessage(
-                `R Workspace: ${error instanceof Error ? error.message : String(error)}`,
-            );
+            // A terminal session handles the request once R is idle, so a busy R
+            // can still open the item after the wait ends.
+            const message =
+                error instanceof RpcTimeoutError
+                    ? WORKSPACE_VIEW_LATE_MESSAGE
+                    : error instanceof Error
+                      ? error.message
+                      : String(error);
+            void window.showWarningMessage(`R Workspace: ${message}`);
         }
     }
 }

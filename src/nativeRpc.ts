@@ -12,6 +12,39 @@ interface PendingRequest {
     removeAbortListener?: () => void;
 }
 
+/**
+ * The session did not answer in time. The request stays queued in R, which may
+ * still handle it after this error, for example once a long computation ends.
+ */
+export class RpcTimeoutError extends Error {
+    constructor() {
+        super('Request timed out');
+        this.name = 'RpcTimeoutError';
+    }
+}
+
+/** A JSON-RPC error reply from R, kept as an Error so callers can show its message. */
+export class RpcResponseError extends Error {
+    readonly code?: number;
+    readonly data?: unknown;
+    constructor(error: unknown) {
+        const fields =
+            typeof error === 'object' && error !== null ? (error as Record<string, unknown>) : {};
+        super(
+            typeof fields.message === 'string' && fields.message
+                ? fields.message
+                : 'The R session reported an error',
+        );
+        this.name = 'RpcResponseError';
+        if (typeof fields.code === 'number') {
+            this.code = fields.code;
+        }
+        if ('data' in fields) {
+            this.data = fields.data;
+        }
+    }
+}
+
 function cancelledRequest(): Error {
     const error = new Error('Request cancelled');
     error.name = 'AbortError';
@@ -83,10 +116,7 @@ export class NativeRpcConnection {
             const pending: PendingRequest = {
                 resolve: (value) => finish(undefined, value),
                 reject: (error) => finish(error),
-                timer: setTimeout(
-                    () => finish(new Error('Request timed out')),
-                    options.timeout ?? 5000,
-                ),
+                timer: setTimeout(() => finish(new RpcTimeoutError()), options.timeout ?? 5000),
             };
             this.pending.set(id, pending);
             const signal = options.signal;
@@ -111,7 +141,7 @@ export class NativeRpcConnection {
             return;
         }
         if (message.error) {
-            pending.reject(message.error);
+            pending.reject(new RpcResponseError(message.error));
         } else {
             pending.resolve(message.result);
         }

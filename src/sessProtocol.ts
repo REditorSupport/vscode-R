@@ -1,5 +1,12 @@
 export const SESS_PROTOCOL_VERSION = 3;
 
+/**
+ * Shown when a Workspace View request over the sess socket stops waiting. R
+ * keeps the request queued, so the item can still open once R is idle.
+ */
+export const WORKSPACE_VIEW_LATE_MESSAGE =
+    'R did not respond. The item may open when R finishes its current work.';
+
 export function isSessRequestId(id: unknown): id is string | number {
     return typeof id === 'string' || (typeof id === 'number' && Number.isFinite(id));
 }

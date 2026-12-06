@@ -9,8 +9,8 @@ import * as sinon from 'sinon';
 import { spawn } from 'child_process';
 import { localEndpoint } from '../../interactive/transport';
 import { JsonLines } from '../../interactive/framing';
-import { SESS_PROTOCOL_VERSION } from '../../sessProtocol';
-import { SessBridge } from '../../interactive/backends/sessBridge';
+import { SESS_PROTOCOL_VERSION, WORKSPACE_VIEW_LATE_MESSAGE } from '../../sessProtocol';
+import { SessBridge, SessRequestTimeoutError } from '../../interactive/backends/sessBridge';
 import {
     disposeInteractiveJdvHostOnControlLoss,
     watchInteractiveJdvHost,
@@ -2221,6 +2221,34 @@ suite('Interactive backend contract', function () {
                 'opened',
             );
             route!.resolve();
+        } finally {
+            await backend.dispose();
+        }
+    });
+
+    test('a Workspace View that times out over the sess socket says it may still open', async () => {
+        const backend = sessBackend('managed');
+        const internals = backend as unknown as { frontend: unknown; bridge: unknown };
+        const bridge = internals.bridge as { dispose(): void };
+        // An adopted arf without published handlers sends inspections over the socket.
+        internals.frontend = { callsInspection: () => false, dispose: () => undefined };
+        internals.bridge = {
+            pendingJdvRoute: () => undefined,
+            jdvRouteApplied: () => true,
+            workspaceJdvRoute: () => undefined,
+            request: () => Promise.reject(new SessRequestTimeoutError()),
+            dispose: () => bridge.dispose(),
+        };
+        try {
+            await assert.rejects(
+                backend.inspect({ method: 'workspace_view', params: {}, timeout: 100 }),
+                (error: unknown) =>
+                    error instanceof Error && error.message === WORKSPACE_VIEW_LATE_MESSAGE,
+            );
+            await assert.rejects(
+                backend.inspect({ method: 'workspace', params: {} }),
+                SessRequestTimeoutError,
+            );
         } finally {
             await backend.dispose();
         }

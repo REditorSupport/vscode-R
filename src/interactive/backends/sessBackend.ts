@@ -18,7 +18,8 @@ import {
     socketInspectionMethod,
     VIEWER_OPENING_METHODS,
 } from '../backend';
-import { SessBridge } from './sessBridge';
+import { SessBridge, SessRequestTimeoutError } from './sessBridge';
+import { WORKSPACE_VIEW_LATE_MESSAGE } from '../../sessProtocol';
 import { SessGraphics } from './sessGraphics';
 import { Arf } from './arf';
 import { rString } from './rCode';
@@ -371,9 +372,19 @@ export class SessBackend implements SessionBackend {
         }
         // An adopted session that does not publish the handlers keeps the socket,
         // as do the methods that are never published.
-        return this.frontend.callsInspection() && !socketInspectionMethod(request.method)
-            ? this.frontend.inspect(request)
-            : this.bridge.request(request.method, request.params, request.timeout ?? 5000);
+        if (this.frontend.callsInspection() && !socketInspectionMethod(request.method)) {
+            return this.frontend.inspect(request);
+        }
+        const method = request.method;
+        return this.bridge
+            .request(method, request.params, request.timeout ?? 5000)
+            .catch((error: unknown) => {
+                // Errors reach the extension host as text, so say here that a
+                // Workspace item can still open later.
+                throw method === 'workspace_view' && error instanceof SessRequestTimeoutError
+                    ? new Error(WORKSPACE_VIEW_LATE_MESSAGE)
+                    : error;
+            });
     }
     private async untilJdvRouteApplied(startBy: number): Promise<void> {
         // A route that R failed to apply is tried once more per open.
