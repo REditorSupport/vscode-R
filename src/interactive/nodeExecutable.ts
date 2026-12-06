@@ -18,7 +18,7 @@ export function resolveNodeRuntime(command: string, directory: string): NodeRunt
     const executable = resolveExecutable(command, directory);
     if (!executable) {
         throw new Error(
-            `Cannot find an executable Node.js runtime “${command}”. Set r.interactive.nodePath to a Node.js 18+ executable on the R host (the remote server when using Remote SSH), or clear it to use VS Code's runtime.`,
+            `Cannot find an executable Node.js runtime “${command}”. Set r.interactive.nodePath to a Node.js 22+ executable on the R host (the remote server when using Remote SSH), or clear it to use VS Code's runtime.`,
         );
     }
     return { executable, electron: false };

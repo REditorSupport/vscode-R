@@ -187,7 +187,7 @@ export async function prepareNodeRuntime(
 ): Promise<NodeRuntime> {
     const node = runtime.executable;
     const help =
-        "Set r.interactive.nodePath to a Node.js 18+ executable on the R host, or clear it to use VS Code's runtime. Reload VS Code to refresh the automatic runtime; repair or update VS Code (VS Code Server on a remote host) if needed.";
+        "Set r.interactive.nodePath to a Node.js 22+ executable on the R host, or clear it to use VS Code's runtime. Reload VS Code to refresh the automatic runtime; repair or update VS Code (VS Code Server on a remote host) if needed.";
     let version: string;
     try {
         version = (
@@ -201,9 +201,9 @@ export async function prepareNodeRuntime(
         throw new Error(`Cannot run the Node.js runtime “${node}”. ${help}`, { cause: error });
     }
     const major = /^(\d+)\.\d+\.\d+(?:[-+].*)?$/.exec(version)?.[1];
-    if (!major || Number(major) < 18) {
+    if (!major || Number(major) < 22) {
         throw new Error(
-            `The session agent requires Node.js 18 or newer; “${node}” reported “${version}”. ${help}`,
+            `The session agent requires Node.js 22 or newer; “${node}” reported “${version}”. ${help}`,
         );
     }
     return runtime;

@@ -205,7 +205,7 @@ Use the types in [backend.ts](backend.ts) as the source of truth. The essential 
 
 Graphics flushes already-buffered updates before reporting execution completion and preserves attribution for later updates. Restart invalidates live table/device handles from the previous R generation; retained static output remains usable. Reconnection replays history without evaluation. The execution ledger is not a transaction system or a checkpoint of R memory.
 
-The agent uses the extension host runtime by default: Electron in Node mode on desktop, or VS Code Server's Node remotely. The optional `r.interactive.nodePath` selects standalone Node.js 18+. Runtime and supervisor checks happen before package installation or stopping R for restart. Reconnection uses the existing agent without replacing its executable. The common launcher handles detached, tmux, and systemd supervision independently of the backend.
+The agent uses the extension host runtime by default: Electron in Node mode on desktop, or VS Code Server's Node remotely. The optional `r.interactive.nodePath` selects standalone Node.js 22+. Runtime and supervisor checks happen before package installation or stopping R for restart. Reconnection uses the existing agent without replacing its executable. The common launcher handles detached, tmux, and systemd supervision independently of the backend.
 
 ## Validation and design history
 
