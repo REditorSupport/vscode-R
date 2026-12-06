@@ -29,7 +29,8 @@ explicitly adopts an existing arf session. If it needs to install jdv, it asks
 during setup and installs into a vscode-R-managed library. User and project
 libraries are left alone. A source build may need system build tools.
 
-If you decline or preparation fails, the existing viewer remains available.
+If jdv is unavailable, vscode-R leaves the session’s existing `View()` function in place.
+Workspace viewer actions explain why the VS Code viewer is unavailable.
 vscode-R does not ask again during `View()` or when reconnecting to an
 Interactive session. If an incompatible jdv is already loaded, restart R
 before using a newer copy. For Arrow data, install nanoarrow separately
@@ -48,8 +49,7 @@ offer. Starting the session may then ask for approval again. A jdv that takes
 too long to load can make R Interactive fail to start; restart it after
 removing or updating that copy.
 
-The table and list viewers stay the same; jdv reads the pages, sorts and
-filters in R.
+jdv reads the pages, sorts and filters in R.
 
 - Filters offer the operators that jdv defines for each column type.
 - Arrow tables, record batch readers, nanoarrow array streams and Polars data
@@ -60,9 +60,6 @@ filters in R.
   updates the open view. Turn this off with `options(sess.dataviewer.track =
   FALSE)` in R, or for R terminals with `r.session.viewers.trackVariables`; the
   R option takes precedence.
-- When jdv cannot be used (for example, it is not installed or is already
-  connected to another viewer), or with `options(sess.dataviewer = "sess")`,
-  the built-in viewer described below is used.
 
 ### Table viewer
 
@@ -88,13 +85,9 @@ across the full table.
   starts on the first page. **Reset view** restores fit-width sizing, the
   default layout, filters, sorting, and configured page size.
 
-<img width="1004" alt="image" src="https://user-images.githubusercontent.com/4662568/126723146-24b81ad9-44a8-402c-9d21-381ae36ed112.png">
-
 ### List viewer
 
 The list viewer supports collapsing nodes.
-
-<img width="1003" alt="image" src="https://user-images.githubusercontent.com/4662568/126723222-2eb9d3ad-5f80-41ed-a9a1-2b52f156e375.png">
 
 ## Plot viewer
 
