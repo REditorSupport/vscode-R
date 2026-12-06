@@ -12,6 +12,17 @@ interface PendingRequest {
     removeAbortListener?: () => void;
 }
 
+/**
+ * The session did not answer in time. The request stays queued in R, which may
+ * still handle it after this error, for example once a long computation ends.
+ */
+export class RpcTimeoutError extends Error {
+    constructor() {
+        super('Request timed out');
+        this.name = 'RpcTimeoutError';
+    }
+}
+
 function cancelledRequest(): Error {
     const error = new Error('Request cancelled');
     error.name = 'AbortError';
@@ -83,10 +94,7 @@ export class NativeRpcConnection {
             const pending: PendingRequest = {
                 resolve: (value) => finish(undefined, value),
                 reject: (error) => finish(error),
-                timer: setTimeout(
-                    () => finish(new Error('Request timed out')),
-                    options.timeout ?? 5000,
-                ),
+                timer: setTimeout(() => finish(new RpcTimeoutError()), options.timeout ?? 5000),
             };
             this.pending.set(id, pending);
             const signal = options.signal;

@@ -10,6 +10,7 @@ import * as workspace from '../../workspaceViewer';
 import * as extension from '../../extension';
 import * as rTerminal from '../../rTerminal';
 import * as util from '../../util';
+import { RpcTimeoutError } from '../../nativeRpc';
 import type { RSessionApi } from '../../api';
 
 const extension_root: string = path.join(__dirname, '..', '..', '..');
@@ -332,6 +333,15 @@ suite('Workspace Viewer', () => {
         sinon.assert.notCalled(first.execute as sinon.SinonStub);
         sinon.assert.calledTwice(warning);
         sinon.assert.alwaysCalledWithMatch(warning, sinon.match(/compatible jdv is unavailable/));
+    });
+
+    test('Workspace says a busy R may still open the item after the request times out', async () => {
+        first.jdv = true;
+        session.updateSessionWorkspace(first, data('table'));
+        first.requester = sandbox.stub().rejects(new RpcTimeoutError());
+        const warning = sandbox.stub(vscode.window, 'showWarningMessage').resolves(undefined);
+        await workspace.viewItem((await envNodes())[0]);
+        sinon.assert.calledOnceWithMatch(warning, sinon.match(/may open when R finishes/));
     });
 
     test('Workspace asks to restart an Interactive session whose agent predates jdv', async () => {
