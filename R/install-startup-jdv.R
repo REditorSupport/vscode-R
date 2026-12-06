@@ -49,11 +49,9 @@ for (key in c("libraries", "packageType")) {
   }
 }
 .libPaths(environment$libraries)
-repos <- environment$repos
-if (!any(!is.na(repos) & nzchar(repos) & repos != "@CRAN@")) {
-  repos <- "https://cloud.r-project.org"
-}
-options(repos = repos, pkgType = environment$packageType[[1L]], timeout = 30)
+# Use the session's repositories as they are: tool_library_plan() declines
+# to offer an installation, and says how to configure one, when none is usable.
+options(repos = environment$repos, pkgType = environment$packageType[[1L]], timeout = 30)
 tool <- new.env()
 sys.source(library_helper, envir = tool)
 if (identical(action, "plan")) {

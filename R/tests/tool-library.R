@@ -304,26 +304,49 @@ local({
   encode <- function(value) {
     vapply(value, utils::URLencode, "", reserved = TRUE, repeated = TRUE, USE.NAMES = FALSE)
   }
-  writeLines(c(
-    paste0("libraries=", encode(managed_paths)),
-    paste0("repos=", encode(repo)),
-    "packageType=source"
-  ), environment_file)
-  run_worker <- function(action) {
-    output <- system2(
+  writeLines(
+    c(
+      paste0("libraries=", encode(managed_paths)),
+      paste0("repos=", encode(repo)),
+      "packageType=source"
+    ),
+    environment_file
+  )
+  run_worker <- function(action, environment = environment_file) {
+    output <- suppressWarnings(system2(
       file.path(R.home("bin"), "Rscript"),
-      c("--vanilla", shQuote("R/install-startup-jdv.R"), shQuote(environment_file), action,
-        "999.0.0", shQuote(root_path), shQuote(normalizePath("R/tool-library.R", winslash = "/")),
-        shQuote(file.path(root, "startup-plan.rds"))),
-      stdout = TRUE
-    )
-    stopifnot(is.null(attr(output, "status")))
-    output
+      c(
+        "--vanilla",
+        shQuote("R/install-startup-jdv.R"),
+        shQuote(environment),
+        action,
+        "999.0.0",
+        shQuote(root_path),
+        shQuote(normalizePath("R/tool-library.R", winslash = "/")),
+        shQuote(file.path(root, "startup-plan.rds"))
+      ),
+      stdout = TRUE,
+      stderr = TRUE
+    ))
+    status <- attr(output, "status")
+    attr(output, "status") <- NULL
+    list(status = if (is.null(status)) 0L else status, output = output)
   }
+  # Without a usable repository the worker declines like the terminal does,
+  # rather than substituting one the session did not configure.
+  unconfigured_file <- file.path(root, "startup-environment-unconfigured")
+  writeLines(
+    c(paste0("libraries=", encode(managed_paths)), "repos=%40CRAN%40", "packageType=source"),
+    unconfigured_file
+  )
+  unconfigured <- run_worker("plan", unconfigured_file)
+  stopifnot(unconfigured$status != 0L, any(grepl("placeholder", unconfigured$output, fixed = TRUE)))
   planned <- run_worker("plan")
+  stopifnot(identical(planned$status, 0L))
+  planned <- planned$output
   version <- utils::URLdecode(sub("^version=", "", grep("^version=", planned, value = TRUE)))
   stopifnot(identical(version, "999.0.0"), !dir.exists(file.path(managed, "jdv")))
-  run_worker("install")
+  stopifnot(identical(run_worker("install")$status, 0L))
   stopifnot(identical(as.character(utils::packageVersion("jdv", lib.loc = managed)), version))
 
   cat("managed tool library tests passed\n")
