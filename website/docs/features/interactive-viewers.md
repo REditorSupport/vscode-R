@@ -67,7 +67,9 @@ jdv reads the pages, sorts and filters in R.
   `options(sess.dataviewer.track = FALSE)` in R, or for R terminals with
   `r.session.viewers.trackVariables`; the R option takes precedence.
 - Workspace **View** opens the item without typing code into the R console, so
-  a `View()` function that you define yourself is not called.
+  a `View()` function that you define yourself is not called. While an R
+  terminal is busy, it reports that R did not respond; the item may still open
+  when R finishes its current work.
 
 ### Table viewer
 
