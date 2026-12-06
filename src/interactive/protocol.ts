@@ -88,6 +88,13 @@ export interface AgentSettings extends SessionIdentity {
     /** Completed processes whose transcripts precede this generation in the same window. */
     previousGenerations?: string[];
     label: string;
+    jdvStartup?: {
+        endpoint: string;
+        token: string;
+        toolRoot: string;
+        libraryHelper: string;
+        minimumVersion: string;
+    };
     directory: string;
     storage: string;
     provider: ProviderKind;

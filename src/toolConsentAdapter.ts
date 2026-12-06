@@ -66,29 +66,60 @@ export function createToolConsentService(
             );
         },
         intervalMs,
-        prompt: async (request): Promise<ToolConsentChoice> => {
-            const install = 'Install package';
-            const notNow = 'Not now';
-            const dontAskAgain = "Don't ask again";
-            const choice =
-                request.policy === 'once'
-                    ? await vscode.window.showWarningMessage(
-                          formatPlan(request),
-                          install,
-                          notNow,
-                          dontAskAgain,
-                      )
-                    : await vscode.window.showWarningMessage(formatPlan(request), install, notNow);
-            if (choice === install) {
-                return 'install';
-            }
-            if (choice === notNow) {
-                return 'notNow';
-            }
-            if (choice === dontAskAgain) {
-                return 'dontAskAgain';
-            }
-            return 'dismiss';
-        },
+        prompt: promptToolInstall,
     });
+}
+
+async function promptToolInstall(request: ToolConsentRequest): Promise<ToolConsentChoice> {
+    const install = 'Install package';
+    const notNow = 'Not now';
+    const dontAskAgain = "Don't ask again";
+    const choice =
+        request.policy === 'once'
+            ? await vscode.window.showWarningMessage(
+                  formatPlan(request),
+                  install,
+                  notNow,
+                  dontAskAgain,
+              )
+            : await vscode.window.showWarningMessage(formatPlan(request), install, notNow);
+    if (choice === install) {
+        return 'install';
+    }
+    if (choice === notNow) {
+        return 'notNow';
+    }
+    if (choice === dontAskAgain) {
+        return 'dontAskAgain';
+    }
+    return 'dismiss';
+}
+
+export function canPromptForStartupJdv(globalState: vscode.Memento): boolean {
+    return (
+        globalState.get(dismissedMinimumVersionKey('jdv')) !== TOOL_MINIMUM_VERSIONS.jdv &&
+        !hostSessionState.promptedPackages.has('jdv')
+    );
+}
+
+export async function confirmStartupJdv(
+    request: ToolConsentRequest,
+    globalState: vscode.Memento,
+    signal: AbortSignal,
+    isLive: () => boolean,
+): Promise<boolean> {
+    const key = dismissedMinimumVersionKey('jdv');
+    const minimum = TOOL_MINIMUM_VERSIONS.jdv;
+    if (signal.aborted || !isLive() || !canPromptForStartupJdv(globalState)) {
+        return false;
+    }
+    hostSessionState.promptedPackages.add('jdv');
+    const choice = await promptToolInstall(request);
+    if (signal.aborted || !isLive()) {
+        return false;
+    }
+    if (choice === 'dontAskAgain') {
+        await globalState.update(key, minimum);
+    }
+    return choice === 'install';
 }

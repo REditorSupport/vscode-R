@@ -69,11 +69,11 @@ jobs:
       # Bootstrap checks run before R test dependencies are installed.
       - name: Verify sess source identity and bootstrap
         run: pnpm run test:sess-source
-      - name: Verify managed tool library
-        run: pnpm run test:tool-library
       - name: Verify managed tool consent
         run: pnpm run test:tool-consent
       - uses: ./.github/actions/prepare-test-runtime
+      - name: Verify managed tool library
+        run: pnpm run test:tool-library
       - name: Verify terminal profile inheritance
         run: Rscript --vanilla R/tests/terminal-profile.R
       - name: Verify managed jgd preparation

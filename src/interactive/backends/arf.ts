@@ -255,6 +255,21 @@ export class Arf {
             await delay(250, undefined, { signal: this.abort.signal });
         }
     }
+    async startupEnvironment(code: string): Promise<Record<string, unknown>> {
+        const attach = await this.attached();
+        const result = object(
+            await attach.request(
+                'evaluate',
+                { code, visible: true, timeout_ms: 4000, execution_timeout_ms: 3000 },
+                { timeout: 5000, signal: this.abort.signal },
+            ),
+        );
+        if (result.status !== 'ok' || typeof result.stdout !== 'string') {
+            throw new Error('Could not check jdv in the R session');
+        }
+        return object(JSON.parse(result.stdout));
+    }
+
     async bootstrap(code: string): Promise<void> {
         // Visible evaluation respects arf's advertised IPC policy, including
         // bootstrap. It goes over the attach connection, which reached the

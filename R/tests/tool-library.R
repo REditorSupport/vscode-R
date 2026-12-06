@@ -296,5 +296,32 @@ local({
   stopifnot(inherits(child_rejection, "error"))
   stopifnot(identical(.libPaths(), managed_paths))
 
+  # Exercise the Interactive worker's two subprocesses with a frozen local plan.
+  write_package("jdv", "999.0.0")
+  tools::write_PACKAGES(file.path(root, "repo", "src", "contrib"), type = "source")
+  worker_context <- jsonlite::toJSON(list(
+    libraries = I(managed_paths),
+    repos = I(repo),
+    packageType = "source",
+    minimumVersion = "999.0.0",
+    toolRoot = root_path,
+    libraryHelper = normalizePath("R/tool-library.R", winslash = "/"),
+    planFile = file.path(root, "startup-plan.rds")
+  ), auto_unbox = TRUE)
+  run_worker <- function(action) {
+    output <- system2(
+      file.path(R.home("bin"), "Rscript"),
+      c("--vanilla", shQuote("R/install-startup-jdv.R"), shQuote(worker_context), action,
+        shQuote(dirname(find.package("jsonlite")))),
+      stdout = TRUE
+    )
+    stopifnot(is.null(attr(output, "status")))
+    paste(output, collapse = "\n")
+  }
+  approved <- jsonlite::fromJSON(run_worker("plan"))
+  stopifnot(identical(approved$version, "999.0.0"), !dir.exists(file.path(managed, "jdv")))
+  run_worker("install")
+  stopifnot(identical(as.character(utils::packageVersion("jdv", lib.loc = managed)), approved$version))
+
   cat("managed tool library tests passed\n")
 })

@@ -1,3 +1,4 @@
+import * as http from 'http';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -143,6 +144,7 @@ export class SessBackend implements SessionBackend {
             event = { ...event, executionId: this.current };
         }
         if (event.type === 'exit') {
+            this.startupJdv.abort();
             this.graphics.flush();
             this.graphics.dispose();
         }
@@ -153,6 +155,71 @@ export class SessBackend implements SessionBackend {
     start(): Promise<void> {
         return (this.startup ??= this.startRuntime());
     }
+    private readonly startupJdv = new AbortController();
+
+    private async prepareJdv(): Promise<string> {
+        const setup = this.settings.jdvStartup;
+        if (!setup) {
+            return '';
+        }
+        const loadEnvironment = `base::local({tools <- base::new.env(); base::sys.source(${rString(setup.libraryHelper)}, envir=tools);`;
+        const toolArgs = `"jdv",${rString(setup.minimumVersion)},${rString(setup.toolRoot)}`;
+        try {
+            const environment = await this.frontend.startupEnvironment(
+                `${loadEnvironment}
+                selected <- tools$tool_library_check(${toolArgs});
+                if (!base::requireNamespace("jsonlite", quietly=TRUE)) {
+                    base::loadNamespace("jsonlite", lib.loc=${rString(this.options.library)})
+                }
+                encode <- base::getExportedValue("jsonlite", "toJSON");
+                base::cat(encode(base::list(
+                    install = !base::identical(base::getOption("sess.dataviewer"), "sess") && selected$install_required,
+                    pid = base::Sys.getpid(), rHome = base::R.home(), libraries = base::I(base::.libPaths()),
+                    repos = base::I(base::unname(base::getOption("repos"))),
+                    packageType = base::getOption("pkgType"),
+                    runtime = base::paste0(base::R.version$platform, "|", base::R.version$major, ".", base::strsplit(base::R.version$minor, ".", fixed=TRUE)[[1L]][1L])
+                ), auto_unbox=TRUE))})`,
+            );
+            if (environment.install === true && !this.startupJdv.signal.aborted) {
+                const body = JSON.stringify(environment);
+                await new Promise<void>((resolve, reject) => {
+                    const request = http.request(
+                        {
+                            socketPath: setup.endpoint,
+                            method: 'POST',
+                            path: '/',
+                            headers: {
+                                authorization: setup.token,
+                                'content-length': Buffer.byteLength(body),
+                            },
+                            signal: this.startupJdv.signal,
+                        },
+                        (response) => {
+                            response.resume();
+                            response.once('end', resolve);
+                            response.once('error', reject);
+                        },
+                    );
+                    request.once('error', reject);
+                    request.setTimeout(540_000, () => {
+                        request.destroy(new Error('jdv startup preparation timed out'));
+                    });
+                    request.end(body);
+                });
+            }
+        } catch (error) {
+            this.emit({
+                type: 'warning',
+                message: `Optional jdv preparation was skipped: ${String(error)}`,
+            });
+        }
+        return `${loadEnvironment}
+            if (!base::identical(base::getOption("sess.dataviewer"), "sess")) {
+                tools$tool_library_load(${toolArgs})
+            }});
+        `;
+    }
+
     private async startRuntime(): Promise<void> {
         await this.bridge.start();
         if (this.closed) {
@@ -164,6 +231,7 @@ export class SessBackend implements SessionBackend {
             { ...process.env, SESS_ENDPOINT: this.bridge.endpoint, JGD_SOCKET: '' },
             exposeInspectionExpression(this.options.library),
         );
+        const loadJdv = await this.prepareJdv();
         const hostLibraries = await this.graphics.start(async () => {
             const { libraryPaths, rHome } = await this.frontend.rEnvironment();
             return {
@@ -197,6 +265,7 @@ export class SessBackend implements SessionBackend {
             ? `support_libraries=c(${hostLibraries.map(rString).join(',')})`
             : `host_library_env=c(${libraryEnv.join(',')})`;
         const code =
+            `base::tryCatch({${loadJdv}}, error=function(e) base::message("Could not load optional jdv: ", base::conditionMessage(e))); ` +
             `base::source(${rString(path.join(this.options.resources, 'interactive-worker.R'))}, local=base::new.env(parent=base::baseenv()))$value(` +
             `${rString(this.options.library)}, ${rString(bootstrap)}, ${support}, managed=${this.ownership === 'managed' ? 'TRUE' : 'FALSE'})`;
         await this.frontend.bootstrap(code);
@@ -305,6 +374,7 @@ export class SessBackend implements SessionBackend {
     }
     async stop(options?: { force?: boolean }): Promise<void> {
         // Stop may arrive after the control endpoint opens but before R is spawned.
+        this.startupJdv.abort();
         await this.startup;
         await this.frontend.stop(options?.force);
     }
@@ -317,6 +387,7 @@ export class SessBackend implements SessionBackend {
     }
     private async disposeRuntime(): Promise<void> {
         this.closed = true;
+        this.startupJdv.abort();
         this.listeners.clear();
         this.orderedOutput = [];
         this.orderedEvents.clear();

@@ -28,11 +28,11 @@ import {
     defaultStorage,
     discoverSessions,
     hasSessionEndpoint,
-    launchAgent,
     newIdentity,
     prepareNodeRuntime,
     readSessionManifest,
 } from './launcher';
+import { launchWithStartupJdv, STARTUP_WITH_JDV_TIMEOUT } from './startupJdv';
 import { NodeRuntime, resolveNodeRuntime } from './nodeExecutable';
 import { backendDescriptor, prepareBackendRuntime } from './backendRegistry';
 import {
@@ -1247,8 +1247,12 @@ export class InteractiveManager
                 });
                 config = runtime.config;
                 progress.report({ message: 'Launching the independent session agent' });
-                const manifest = await launchAgent(config, runtime.agent, node, (text) =>
-                    this.output.appendLine(text),
+                const manifest = await launchWithStartupJdv(
+                    config,
+                    runtime.agent,
+                    node,
+                    this.context,
+                    (text) => this.output.appendLine(text),
                 );
                 this.refresh();
                 await this.open(manifest);
@@ -3532,8 +3536,12 @@ export class InteractiveManager
             }
             view.executions.clear();
             view.client.close();
-            const manifest = await launchAgent(config, runtime.agent, node, (text) =>
-                this.output.appendLine(text),
+            const manifest = await launchWithStartupJdv(
+                config,
+                runtime.agent,
+                node,
+                this.context,
+                (text) => this.output.appendLine(text),
             );
             if (view.disposed) {
                 return;
@@ -3548,7 +3556,7 @@ export class InteractiveManager
             view.target = target;
             this.listen(view, view.client);
             await view.client.connect();
-            const deadline = Date.now() + 30000;
+            const deadline = Date.now() + STARTUP_WITH_JDV_TIMEOUT;
             while (
                 (await view.client.request<{ status: string }>('heartbeat')).status === 'starting'
             ) {

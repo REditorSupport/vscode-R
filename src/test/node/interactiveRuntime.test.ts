@@ -1,5 +1,6 @@
 import * as assert from 'assert';
 import * as fs from 'fs';
+import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
 import { execFile, spawn } from 'child_process';
@@ -17,6 +18,7 @@ import {
     ExecutionRecord,
 } from '../../interactive/protocol';
 import { defaultStorage, installRuntime, nodeEnvironment } from '../../interactive/launcher';
+import { localEndpoint, listenLocal } from '../../interactive/transport';
 import { resolveExecutable } from '../../interactive/executable';
 import { hostNodeRuntime } from '../../interactive/nodeExecutable';
 import { HistoryPage } from '../../interactive/history';
@@ -49,6 +51,7 @@ suite('Interactive real R runtime', function () {
     let manifest: SessionManifest;
     let events: SessionEvent[];
     let historyDirectory: string;
+    let startupJdvEnvironment: string | undefined;
 
     suiteSetup(async () => {
         temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'r-interactive-runtime-'));
@@ -103,6 +106,33 @@ suite('Interactive real R runtime', function () {
             maxOutputBytes: 1024 * 1024,
             maxJournalBytes: 16 * 1024 * 1024,
         };
+        let startupServer: http.Server | undefined;
+        if (this.currentTest?.title === 'prepares optional jdv before worker bootstrap') {
+            const transport = fs.mkdtempSync(path.join(os.tmpdir(), 'r-jdv-test-'));
+            const endpoint = localEndpoint(transport, 'startup');
+            const token = randomUUID();
+            config.jdvStartup = {
+                endpoint,
+                token,
+                toolRoot: transport,
+                libraryHelper: path.resolve('R/tool-library.R'),
+                minimumVersion: '999.0.0',
+            };
+            startupServer = http.createServer((request, response) => {
+                const chunks: Buffer[] = [];
+                request.on('data', (chunk: Buffer) => chunks.push(chunk));
+                request.on('end', () => {
+                    if (request.headers.authorization === token) {
+                        startupJdvEnvironment = Buffer.concat(chunks).toString();
+                    }
+                    response.end();
+                });
+            });
+            startupServer.once('close', () =>
+                fs.rmSync(transport, { recursive: true, force: true }),
+            );
+            await listenLocal(startupServer, endpoint);
+        }
         agent = new SessionAgent(config);
         historyDirectory = path.join(temporary, 'arf-history', id);
         const previousHistoryDirectory = process.env.ARF_HISTORY_DIR;
@@ -110,6 +140,7 @@ suite('Interactive real R runtime', function () {
         try {
             manifest = await agent.start();
         } finally {
+            startupServer?.close();
             if (previousHistoryDirectory === undefined) {
                 delete process.env.ARF_HISTORY_DIR;
             } else {
@@ -168,6 +199,18 @@ suite('Interactive real R runtime', function () {
     }
 })`;
     }
+
+    test('prepares optional jdv before worker bootstrap', () => {
+        assert.ok(startupJdvEnvironment);
+        const environment = JSON.parse(startupJdvEnvironment) as {
+            pid: number;
+            libraries: string[];
+            install: boolean;
+        };
+        assert.strictEqual(environment.pid, manifest.rPid);
+        assert.ok(environment.libraries.length > 0);
+        assert.strictEqual(environment.install, true);
+    });
 
     /** The dataview registry serves inline previews when jdv is not used (or not installed). */
     const legacyViewerTest = (name: string, body: (this: Mocha.Context) => Promise<void>): void => {
