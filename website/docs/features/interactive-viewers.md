@@ -6,6 +6,12 @@ display tabular data, graphics, [htmlwidgets](http://www.htmlwidgets.org/) and
 
 ## Data viewer
 
+::: info Changed in vscode-R 3.6.0
+From vscode-R 3.6.0, the data viewer is provided by jdv. The built-in table and
+list viewers of earlier versions have been removed. Without jdv, `View()` is R's
+own function.
+:::
+
 When jdv is available, `View()` will open a tab to view the object.
 
 | Object type | Viewer |
