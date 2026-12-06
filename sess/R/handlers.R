@@ -176,18 +176,49 @@ get_workspace_data <- function(revision = NULL) {
   c(snapshot, list(revision = current_revision))
 }
 
+# Resolve a Workspace path without evaluating active bindings. A path cached by
+# the Workspace view can be stale: ask for a refresh instead of opening another value.
 workspace_object <- function(name, path = list()) {
-  object <- get(name, envir = .GlobalEnv, inherits = FALSE)
+  object <- workspace_binding(name, .GlobalEnv)
   for (selector in path) {
     object <- switch(
       selector$kind,
-      index = object[[as.integer(selector$value)]],
-      name = get(selector$value, envir = object, inherits = FALSE),
+      index = {
+        index <- as.integer(selector$value)
+        if (
+          index > length(object) ||
+            !identical(workspace_name_at(object, index), workspace_name_at(selector, "name"))
+        ) {
+          workspace_stale()
+        }
+        object[[index]]
+      },
+      name = workspace_binding(selector$value, object),
       slot = methods::slot(object, selector$value),
       stop("Unknown workspace selector")
     )
   }
   object
+}
+
+workspace_binding <- function(name, envir) {
+  if (!exists(name, envir = envir, inherits = FALSE)) {
+    workspace_stale()
+  }
+  if (bindingIsActive(name, envir)) {
+    stop("Active bindings are not evaluated from the Workspace view.", call. = FALSE)
+  }
+  get(name, envir = envir, inherits = FALSE)
+}
+
+# An element name as the Workspace view records it: "" when unnamed.
+workspace_name_at <- function(x, at) {
+  name <- if (is.character(at)) x[[at]] else names(x)[at]
+  if (length(name) != 1L || is.na(name)) "" else name
+}
+
+workspace_stale <- function() {
+  stop("This Workspace item has changed. Refresh the Workspace view and try again.", call. = FALSE)
 }
 
 workspace_child_page_size <- 500L
@@ -212,15 +243,19 @@ workspace_child_label <- function(name, index) {
 }
 
 handle_workspace_view <- function(name, path = list(), jdv_revision = NULL, jdv_address = NULL) {
-  object <- workspace_object(name, path)
-  if (!is.null(jdv_revision)) {
+  # The request can only name the route it expects; the viewer is always the
+  # session's own route. Check it before reading the object.
+  if (!is.null(jdv_revision) || !is.null(jdv_address)) {
     route <- .sess_env$attach_jdv
     if (
-      !isTRUE(route[["revision"]] == jdv_revision) || !identical(route[["address"]], jdv_address)
+      is.null(jdv_revision) ||
+        !isTRUE(route[["revision"]] == jdv_revision) ||
+        !identical(route[["address"]], jdv_address)
     ) {
       stop("The jdv viewer route changed before this item could open. Try again.", call. = FALSE)
     }
   }
+  object <- workspace_object(name, path)
   title <- name
   for (selector in path) {
     title <- paste0(
@@ -237,7 +272,7 @@ handle_workspace_view <- function(name, path = list(), jdv_revision = NULL, jdv_
       )
     )
   }
-  .jdv_show(object, title, address = jdv_address)
+  .jdv_show(object, title)
 }
 
 workspace_format_column <- function(values, truncate = TRUE) {

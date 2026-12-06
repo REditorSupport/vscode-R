@@ -69,6 +69,67 @@ local({
   )
 })
 
+# Opening a nested Workspace item checks the viewer route first, never evaluates
+# an active binding, and rejects a cached path whose names no longer match.
+local({
+  ns <- asNamespace("sess")
+  .sess_env <- sess:::.sess_env
+  shown <- list()
+  show <- get(".jdv_show", envir = ns)
+  unlockBinding(".jdv_show", ns)
+  assign(
+    ".jdv_show",
+    function(...) {
+      shown[[length(shown) + 1L]] <<- list(...)
+      TRUE
+    },
+    envir = ns
+  )
+  old_route <- .sess_env$attach_jdv
+  .sess_env$attach_jdv <- list(revision = 2, address = "current")
+  name <- basename(tempfile("workspace_view_"))
+  on.exit(
+    {
+      assign(".jdv_show", show, envir = ns)
+      lockBinding(".jdv_show", ns)
+      .sess_env$attach_jdv <- old_route
+      rm(list = name, envir = .GlobalEnv)
+    },
+    add = TRUE
+  )
+  calls <- 0L
+  object <- new.env(parent = emptyenv())
+  makeActiveBinding(
+    "counter",
+    function() {
+      calls <<- calls + 1L
+      "value"
+    },
+    object
+  )
+  object$values <- list(first = "A", second = "B")
+  assign(name, object, envir = .GlobalEnv)
+  view <- function(path, ...) {
+    tryCatch(sess:::handle_workspace_view(name, path, ...), error = conditionMessage)
+  }
+  counter <- list(list(kind = "name", value = "counter"))
+  first <- list(
+    list(kind = "name", value = "values"),
+    list(kind = "index", value = 1L, name = "first")
+  )
+
+  expect_match(view(counter, 1, "old"), "route changed")
+  expect_match(view(first, NULL, "current"), "route changed")
+  expect_match(view(counter, 2, "current"), "Active bindings")
+  expect_identical(calls, 0L)
+
+  expect_true(view(first, 2, "current"))
+  expect_identical(shown[[1L]], list("A", paste0(name, "$values$first")))
+  object$values <- object$values[2:1]
+  expect_match(view(first), "Refresh the Workspace view")
+  expect_identical(length(shown), 1L)
+})
+
 # Runtime startup and shutdown are reversible and idempotent.
 local({
   .sess_env <- sess:::.sess_env
