@@ -36,8 +36,9 @@ suite('Saved Interactive output migration', () => {
                             output({
                                 kind: 'table',
                                 tableView: 'text',
+                                // Only the note that older versions appended is replaced.
                                 printedText:
-                                    '  a\n1 1\n[Snapshot: first 1,000 of 2,000 rows. Open Data viewer for the full table.]\n',
+                                    '  a\n1 [Snapshot: first 1 of 2 rows. Open Data viewer for the full table.]\n[Snapshot: first 1,000 of 2,000 rows. Open Data viewer for the full table.]\n',
                             }),
                             output({ kind: 'table', viewId: 'missing' }),
                             output({ kind: 'table', handleId: 'modern', rows: [] }),
@@ -55,7 +56,7 @@ suite('Saved Interactive output migration', () => {
         assert.strictEqual(read(2), 'R output');
         assert.strictEqual(
             read(3),
-            '  a\n1 1\n[Snapshot: first 1,000 of 2,000 rows. Run this cell again to browse the full table.]\n',
+            '  a\n1 [Snapshot: first 1 of 2 rows. Open Data viewer for the full table.]\n[Snapshot: first 1,000 of 2,000 rows. Run this cell again to browse the full table.]\n',
         );
         assert.match(read(4), /Run this cell again/);
         assert.deepStrictEqual(JSON.parse(read(5)) as unknown, {

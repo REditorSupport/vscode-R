@@ -42,12 +42,14 @@ export function migrateSavedViewerOutput(
     // Older versions ended a truncated table's text with a pointer to the full
     // data viewer, which a converted output can no longer open.
     const printed =
-        typeof display.printedText === 'string'
-            ? display.printedText.replace(
-                  /(\[Snapshot: first [\d,]+ of [\d,]+ rows\.) Open Data viewer for the full table\.\]/,
-                  '$1 Run this cell again to browse the full table.]',
-              )
-            : undefined;
+        typeof display.printedText !== 'string'
+            ? undefined
+            : display.kind === 'table'
+              ? display.printedText.replace(
+                    /(\n\[Snapshot: first [\d,]+ of [\d,]+ rows\.) Open Data viewer for the full table\.\]\n$/,
+                    '$1 Run this cell again to browse the full table.]\n',
+                )
+              : display.printedText;
     let html: string | undefined;
     if (display.kind === 'table' && records(display.columns) && records(display.rows)) {
         const columns = display.columns.filter(
