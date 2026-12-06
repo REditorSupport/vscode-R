@@ -51,7 +51,7 @@ suite('Saved Interactive output migration', () => {
         const read = (index: number) =>
             Buffer.from(migrated.cells[0].outputs![index].items[0].data).toString();
         assert.match(read(0), /first 1 of 100 rows/);
-        assert.match(read(0), /&lt;Column&gt;[\s\S]*<td>1\.20<\/td>/);
+        assert.match(read(0), /&lt;Column&gt;[\s\S]*<td data-raw-value="1.2">1\.20<\/td>/);
         assert.match(read(1), /<li>&lt;name&gt; List of 2<\/li>/);
         assert.strictEqual(read(2), 'R output');
         assert.strictEqual(
@@ -68,6 +68,74 @@ suite('Saved Interactive output migration', () => {
         assert.deepStrictEqual(
             serializer.serializeNotebook(serializer.deserializeNotebook(saved)),
             saved,
+        );
+    });
+    test('keeps saved values and the original plain-text fallback across a resave', () => {
+        const serializer = new InteractiveSerializer();
+        const encode = (text: string) => Buffer.from(text).toString('base64');
+        const output = (custom: string, text: string) => ({
+            items: [
+                { mime: DISPLAY_MIME, data: encode(custom) },
+                { mime: 'text/plain', data: encode(text) },
+            ],
+        });
+        const stale =
+            '  x\n1 3.142\n[Snapshot: first 1 of 2 rows. Open Data viewer for the full table.]\n';
+        const input = Buffer.from(
+            JSON.stringify({
+                version: 1,
+                cells: [
+                    {
+                        kind: 2,
+                        value: 'x',
+                        language: 'r',
+                        metadata: {},
+                        outputs: [
+                            output(
+                                JSON.stringify({
+                                    kind: 'table',
+                                    columns: [{ field: 'x', headerName: 'x' }],
+                                    formattedColumns: { x: ['3.142'] },
+                                    rows: [{ x: 3.14159265358979 }],
+                                }),
+                                '1 rows\n[{"x": 3.14159265358979}]',
+                            ),
+                            output('{', 'R output that survived'),
+                            output(
+                                JSON.stringify({
+                                    kind: 'table',
+                                    tableView: 'text',
+                                    printedText: stale,
+                                }),
+                                stale,
+                            ),
+                        ],
+                    },
+                ],
+            }),
+        );
+        const resaved = serializer.deserializeNotebook(
+            serializer.serializeNotebook(serializer.deserializeNotebook(input)),
+        );
+        const texts = (index: number) =>
+            resaved.cells[0].outputs![index].items.map((item) => ({
+                mime: item.mime,
+                text: Buffer.from(item.data).toString(),
+            }));
+        assert.match(texts(0)[0].text, /<td data-raw-value="3.14159265358979">3\.142<\/td>/);
+        assert.deepStrictEqual(texts(0)[1], {
+            mime: 'text/plain',
+            text: '1 rows\n[{"x": 3.14159265358979}]',
+        });
+        assert.deepStrictEqual(texts(1), [{ mime: 'text/plain', text: 'R output that survived' }]);
+        assert.deepStrictEqual(
+            texts(2).filter((item) => item.mime === 'text/plain'),
+            [
+                {
+                    mime: 'text/plain',
+                    text: '  x\n1 3.142\n[Snapshot: first 1 of 2 rows. Run this cell again to browse the full table.]\n',
+                },
+            ],
         );
     });
 });

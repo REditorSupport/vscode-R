@@ -32,7 +32,7 @@ function records(value: unknown): value is Record<string, unknown>[] {
 
 export function migrateSavedViewerOutput(
     display: Record<string, unknown>,
-): { text: string; html?: string } | undefined {
+): { text: string; html?: string; printed: boolean } | undefined {
     if (
         (display.kind !== 'table' && display.kind !== 'list') ||
         typeof display.handleId === 'string'
@@ -66,7 +66,8 @@ export function migrateSavedViewerOutput(
                         `<tr>${columns
                             .map(
                                 ({ field }) =>
-                                    `<td>${escape(tableDisplayValue(display, row, field, index))}</td>`,
+                                    // Keep the saved value: the label can be rounded.
+                                    `<td${field in row ? ` data-raw-value="${escape(JSON.stringify(row[field]) ?? 'null')}"` : ''}>${escape(tableDisplayValue(display, row, field, index))}</td>`,
                             )
                             .join('')}</tr>`,
                 )
@@ -103,5 +104,6 @@ export function migrateSavedViewerOutput(
             printed ??
             (html ? 'Saved data preview. Run the cell again to explore the data.' : rerun),
         html,
+        printed: printed !== undefined,
     };
 }

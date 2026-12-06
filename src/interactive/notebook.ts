@@ -16,9 +16,10 @@ export function savedViewerItems(
     display: Record<string, unknown>,
 ): vscode.NotebookCellOutputItem[] | undefined {
     const migrated = migrateSavedViewerOutput(display);
-    if (!migrated) {
-        return undefined;
-    }
+    return migrated && migratedItems(migrated);
+}
+
+function migratedItems(migrated: { text: string; html?: string }): vscode.NotebookCellOutputItem[] {
     const text = vscode.NotebookCellOutputItem.text(migrated.text);
     return migrated.html
         ? [vscode.NotebookCellOutputItem.text(migrated.html, 'text/html'), text]
@@ -28,36 +29,46 @@ export function savedViewerItems(
 function deserializeOutputItems(
     items: SavedCell['outputs'][number]['items'],
 ): vscode.NotebookCellOutputItem[] {
-    let migrated = false;
+    // Generated text replaces the original fallback only when it carries the same printed output.
+    const generated = new Map<vscode.NotebookCellOutputItem, string | undefined>();
     const output = items.flatMap((item) => {
         const bytes = Buffer.from(item.data, 'base64');
         if (item.mime === DISPLAY_MIME) {
             try {
                 const display = JSON.parse(bytes.toString()) as Record<string, unknown>;
-                const replacement = savedViewerItems(display);
-                if (replacement) {
-                    migrated = true;
+                const migrated = migrateSavedViewerOutput(display);
+                if (migrated) {
+                    const replacement = migratedItems(migrated);
+                    const text = replacement[replacement.length - 1];
+                    generated.set(
+                        text,
+                        migrated.printed ? (display.printedText as string) : undefined,
+                    );
                     return replacement;
                 }
             } catch {
-                migrated = true;
-                return [
-                    vscode.NotebookCellOutputItem.text(
-                        'This saved output could not be read. Run this cell again to recreate it.',
-                    ),
-                ];
+                const text = vscode.NotebookCellOutputItem.text(
+                    'This saved output could not be read. Run this cell again to recreate it.',
+                );
+                generated.set(text, undefined);
+                return [text];
             }
         }
         return [new vscode.NotebookCellOutputItem(bytes, item.mime)];
     });
-    // The legacy renderer added a duplicate text/plain fallback to its custom item.
-    return migrated
-        ? output.filter(
-              (item, index) =>
-                  item.mime !== 'text/plain' ||
-                  output.findIndex((entry) => entry.mime === 'text/plain') === index,
-          )
-        : output;
+    if (!generated.size) {
+        return output;
+    }
+    // The legacy renderer saved a text/plain fallback next to its custom item.
+    const original = output.find((item) => item.mime === 'text/plain' && !generated.has(item));
+    const originalText = original && Buffer.from(original.data).toString();
+    const kept =
+        [...generated].find(
+            ([, printed]) => printed !== undefined && printed === originalText,
+        )?.[0] ??
+        original ??
+        output.find((item) => item.mime === 'text/plain');
+    return output.filter((item) => item.mime !== 'text/plain' || item === kept);
 }
 
 /** Native Interactive uses the IPython serializer, which retains only metadata.metadata. */
