@@ -181,7 +181,7 @@ export class SessBackend implements SessionBackend {
         toolArgs: string,
     ): Promise<void> {
         try {
-            const install = await this.frontend.startupCheck(
+            const { install, detached } = await this.frontend.startupCheck(
                 `${loadEnvironment}
                 selected <- tools$tool_library_check(${toolArgs});
                 install <- !base::identical(base::getOption("sess.dataviewer"), "sess") && base::isTRUE(selected$install_required);
@@ -197,7 +197,8 @@ export class SessBackend implements SessionBackend {
                 };
                 base::cat(base::ifelse(install, "TRUE", "FALSE"))})`,
             );
-            if (install && !this.startupJdv.signal.aborted) {
+            const signal = AbortSignal.any([this.startupJdv.signal, detached]);
+            if (install && !signal.aborted) {
                 const body = '{}';
                 await new Promise<void>((resolve, reject) => {
                     const request = http.request(
@@ -209,7 +210,9 @@ export class SessBackend implements SessionBackend {
                                 authorization: offer.token,
                                 'content-length': Buffer.byteLength(body),
                             },
-                            signal: this.startupJdv.signal,
+                            // Aborting ends the offer in the extension host, which then
+                            // neither installs nor saves a dismissal.
+                            signal,
                         },
                         (response) => {
                             response.resume();

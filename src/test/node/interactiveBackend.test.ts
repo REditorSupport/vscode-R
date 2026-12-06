@@ -1780,6 +1780,24 @@ suite('Interactive backend contract', function () {
         };
     }
 
+    test('a jdv startup check stops applying once arf replaces the session', async () => {
+        const session = await adopt({}, undefined, (method) =>
+            method === 'evaluate' ? { result: { status: 'ok', stdout: 'TRUE' } } : undefined,
+        );
+        try {
+            const { install, detached } = await session.adapter.startupCheck('check()');
+            assert.strictEqual(install, true);
+            assert.strictEqual(detached.aborted, false);
+            // arf :restart keeps the PID, replaces the session and closes the attach connection.
+            session.arf.replace('restarted arf');
+            await new Promise<void>((resolve) =>
+                detached.addEventListener('abort', () => resolve(), { once: true }),
+            );
+        } finally {
+            await session.close();
+        }
+    });
+
     test('reads the active R environment after an adopted arf becomes available', async () => {
         let requests = 0;
         const session = await adopt({}, () =>

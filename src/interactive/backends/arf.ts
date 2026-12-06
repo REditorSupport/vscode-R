@@ -58,6 +58,8 @@ export class Arf {
     private abort = new AbortController();
     private started = false;
     private attach?: ArfAttachConnection;
+    /** Aborted when `attach` closes, as it does when the arf session is replaced. */
+    private attachClosed?: AbortSignal;
     private attaching?: Promise<Record<string, unknown>>;
     private handlerApi?: ArfHandlerApi;
     private inspections = new InspectionCalls((selector, args, limits, beforeSend) =>
@@ -277,8 +279,12 @@ export class Arf {
      * the user to approve visible evaluation, the wait leaves time to answer
      * the terminal prompt; a busy session can then also hold it that long.
      */
-    async startupCheck(code: string): Promise<boolean> {
+    async startupCheck(code: string): Promise<{ install: boolean; detached: AbortSignal }> {
         const attach = await this.attached();
+        // An arf :restart replaces the session and closes this connection. On
+        // Unix it keeps the PID, so the extension host's PID check cannot tell;
+        // the answer must not outlive the session that asked.
+        const detached = this.attachClosed!;
         // TODO: Read what the check needs without evaluating code, for example
         // through a published handler call, so that it needs no approval of
         // its own and bootstrap does not ask a second time.
@@ -293,7 +299,7 @@ export class Arf {
         if (result.status !== 'ok' || typeof result.stdout !== 'string') {
             throw new Error('Could not check jdv in the R session');
         }
-        return /\bTRUE$/.test(result.stdout.trim());
+        return { install: /\bTRUE$/.test(result.stdout.trim()), detached };
     }
 
     async bootstrap(code: string): Promise<void> {
@@ -395,7 +401,9 @@ export class Arf {
         return undefined;
     }
     private async attachTo(endpoint: string, timeout?: number): Promise<Record<string, unknown>> {
+        const closed = new AbortController();
         const { connection, result } = await ArfAttachConnection.open(endpoint, {
+            onClose: () => closed.abort(),
             timeout,
             subscribe: [STARTED_TOPIC],
             client: { name: 'vscode-R Interactive' },
@@ -412,6 +420,7 @@ export class Arf {
         }
         this.sessionId = result.sessionId;
         this.attach = connection;
+        this.attachClosed = closed.signal;
         this.handlerApi = parseHandlerApi(result.session);
         return result.session;
     }
