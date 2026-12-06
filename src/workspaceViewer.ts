@@ -14,6 +14,7 @@ import {
 } from 'vscode';
 import { runTextInTerm } from './rTerminal';
 import { RpcTimeoutError } from './nativeRpc';
+import { WORKSPACE_VIEW_LATE_MESSAGE } from './sessProtocol';
 import {
     workspaceData,
     WorkspaceData,
@@ -607,7 +608,7 @@ export async function viewItem(node: GlobalEnvItem): Promise<void> {
             // can still open the item after the wait ends.
             const message =
                 error instanceof RpcTimeoutError
-                    ? 'R did not respond. The item may open when R finishes its current work.'
+                    ? WORKSPACE_VIEW_LATE_MESSAGE
                     : error instanceof Error
                       ? error.message
                       : String(error);

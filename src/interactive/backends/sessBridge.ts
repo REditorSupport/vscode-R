@@ -18,6 +18,14 @@ interface Pending {
 }
 
 /** Pure R sess transport for inspection, editor requests, and adopted events. */
+/** R did not answer in time; the request stays queued in R, which may still handle it. */
+export class SessRequestTimeoutError extends Error {
+    constructor() {
+        super('R request timed out');
+        this.name = 'SessRequestTimeoutError';
+    }
+}
+
 export class SessBridge {
     private sess?: net.Socket;
     private sockets = new Set<net.Socket>();
@@ -324,7 +332,7 @@ export class SessBridge {
             const id = ++this.counter;
             const timer = setTimeout(() => {
                 this.pending.delete(id);
-                reject(new Error('R request timed out'));
+                reject(new SessRequestTimeoutError());
             }, timeout);
             this.pending.set(id, { resolve, reject, timer });
             this.send(socket, { jsonrpc: '2.0', id, method, params });
