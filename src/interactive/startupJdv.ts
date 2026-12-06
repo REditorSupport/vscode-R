@@ -10,14 +10,15 @@ import { canPromptForStartupJdv, confirmStartupJdv } from '../toolConsentAdapter
 import { TOOL_MINIMUM_VERSIONS } from '../toolVersions';
 import { redactUrlCredentials, type ToolPackagePlan } from '../toolConsent';
 import { localEndpoint, listenLocal } from './transport';
-import type { AgentConfig } from './protocol';
+import { STARTUP_CHECK_APPROVAL_TIMEOUT, type AgentConfig } from './protocol';
 import { launchAgent } from './launcher';
 
 const run = promisify(execFile);
 const PLAN_TIMEOUT = 30_000;
 const CONSENT_TIMEOUT = 180_000;
 const INSTALL_TIMEOUT = 300_000;
-export const STARTUP_WITH_JDV_TIMEOUT = PLAN_TIMEOUT + CONSENT_TIMEOUT + INSTALL_TIMEOUT + 90_000;
+export const STARTUP_WITH_JDV_TIMEOUT =
+    STARTUP_CHECK_APPROVAL_TIMEOUT + PLAN_TIMEOUT + CONSENT_TIMEOUT + INSTALL_TIMEOUT + 90_000;
 const MAX_ENVIRONMENT_BYTES = 65536;
 
 /** Read a UTF-8 file, failing without reading past `limit` bytes. */
@@ -117,7 +118,20 @@ export async function launchWithStartupJdv(
     context: vscode.ExtensionContext,
     log: (text: string) => void,
 ) {
-    delete config.jdvStartup;
+    const libraryHelper = context.asAbsolutePath('R/tool-library.R');
+    const toolRoot = context.globalStorageUri.fsPath;
+    const minimumVersion = TOOL_MINIMUM_VERSIONS.jdv;
+    // Bootstrap loads a compatible jdv either way.
+    const jdvStartup: NonNullable<AgentConfig['jdvStartup']> = {
+        toolRoot,
+        libraryHelper,
+        minimumVersion,
+    };
+    config.jdvStartup = jdvStartup;
+    // Without an offer, R runs no startup check, which arf may ask the user to approve.
+    if (!canPromptForStartupJdv(context.globalState)) {
+        return launchAgent(config, agent, node, log);
+    }
     let directory: string;
     try {
         directory = fs.mkdtempSync(path.join(os.tmpdir(), 'r-jdv-'));
@@ -127,9 +141,6 @@ export async function launchWithStartupJdv(
     }
     const endpoint = localEndpoint(directory, 'startup');
     const token = randomUUID();
-    const libraryHelper = context.asAbsolutePath('R/tool-library.R');
-    const toolRoot = context.globalStorageUri.fsPath;
-    const minimumVersion = TOOL_MINIMUM_VERSIONS.jdv;
     const environmentFile = path.join(directory, 'environment.json');
     const controller = new AbortController();
     let installing: Promise<boolean> | undefined;
@@ -289,7 +300,7 @@ export async function launchWithStartupJdv(
         clearTimeout(idle);
         server.close(() => fs.rmSync(directory, { recursive: true, force: true }));
     };
-    const idle = setTimeout(close, 90_000);
+    const idle = setTimeout(close, STARTUP_CHECK_APPROVAL_TIMEOUT + 90_000);
     idle.unref();
     try {
         await listenLocal(server, endpoint);
@@ -298,14 +309,7 @@ export async function launchWithStartupJdv(
         log(`Could not start optional jdv preparation: ${String(error)}`);
         return launchAgent(config, agent, node, log);
     }
-    config.jdvStartup = {
-        endpoint,
-        token,
-        libraryHelper,
-        toolRoot,
-        minimumVersion,
-        environmentFile,
-    };
+    jdvStartup.offer = { endpoint, token, environmentFile };
     try {
         return await launchAgent(config, agent, node, log);
     } catch (error) {

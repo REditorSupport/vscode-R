@@ -15,7 +15,13 @@ import {
     InspectionRequest,
     StopRefusedError,
 } from '../backend';
-import { ArfRegistryEnvironment, MAX_MESSAGE_BYTES, object, Submission } from '../protocol';
+import {
+    ArfRegistryEnvironment,
+    MAX_MESSAGE_BYTES,
+    object,
+    STARTUP_CHECK_APPROVAL_TIMEOUT,
+    Submission,
+} from '../protocol';
 import { RuntimeProcess } from './process';
 import { rString } from './rCode';
 import { ArfOutput } from './arfOutput';
@@ -58,6 +64,8 @@ export class Arf {
         this.callHandler(selector, args, limits, beforeSend),
     );
     private sessionId?: string;
+    /** Whether arf asks the user before each visible evaluation. */
+    private visibleNeedsApproval = false;
     private execution?: Execution;
     private failure?: Error;
     private stopping?: Promise<void>;
@@ -202,6 +210,15 @@ export class Arf {
         // Subscribe before submitting anything so that no started event is missed.
         const metadata = await this.connect();
         checkArfSession(metadata);
+        const policy = metadata.ipc_policy;
+        const visible =
+            policy && typeof policy === 'object'
+                ? (policy as { visible?: unknown }).visible
+                : undefined;
+        this.visibleNeedsApproval =
+            !!visible &&
+            typeof visible === 'object' &&
+            (visible as { mode?: unknown }).mode === 'approval_required';
         // The published table must match the selectors that inspection calls.
         if (!this.process.adopted && !this.callsInspection()) {
             throw new Error('arf did not publish the R Interactive inspection handlers');
@@ -255,14 +272,22 @@ export class Arf {
             await delay(250, undefined, { signal: this.abort.signal });
         }
     }
-    /** Runs a short startup check that prints TRUE or FALSE last. */
+    /**
+     * Runs a short startup check that prints TRUE or FALSE last. When arf asks
+     * the user to approve visible evaluation, the wait leaves time to answer
+     * the terminal prompt; a busy session can then also hold it that long.
+     */
     async startupCheck(code: string): Promise<boolean> {
         const attach = await this.attached();
+        // TODO: Read what the check needs without evaluating code, for example
+        // through a published handler call, so that it needs no approval of
+        // its own and bootstrap does not ask a second time.
+        const wait = this.visibleNeedsApproval ? STARTUP_CHECK_APPROVAL_TIMEOUT : 4000;
         const result = object(
             await attach.request(
                 'evaluate',
-                { code, visible: true, timeout_ms: 4000, execution_timeout_ms: 3000 },
-                { timeout: 5000, signal: this.abort.signal },
+                { code, visible: true, timeout_ms: wait, execution_timeout_ms: 3000 },
+                { timeout: wait + 1000, signal: this.abort.signal },
             ),
         );
         if (result.status !== 'ok' || typeof result.stdout !== 'string') {

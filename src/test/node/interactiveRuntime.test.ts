@@ -111,15 +111,13 @@ suite('Interactive real R runtime', function () {
             const transport = fs.mkdtempSync(path.join(os.tmpdir(), 'r-jdv-test-'));
             const endpoint = localEndpoint(transport, 'startup');
             const token = randomUUID();
+            const environmentFile = path.join(transport, 'environment.json');
             config.jdvStartup = {
-                endpoint,
-                token,
                 toolRoot: transport,
                 libraryHelper: path.resolve('R/tool-library.R'),
                 minimumVersion: '999.0.0',
-                environmentFile: path.join(transport, 'environment.json'),
+                offer: { endpoint, token, environmentFile },
             };
-            const environmentFile = config.jdvStartup.environmentFile;
             startupServer = http.createServer((request, response) => {
                 request.resume();
                 request.on('end', () => {

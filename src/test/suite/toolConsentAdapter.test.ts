@@ -1,6 +1,5 @@
 import * as assert from 'assert';
 import * as fs from 'node:fs/promises';
-import * as http from 'node:http';
 import * as os from 'os';
 import * as path from 'path';
 import * as sinon from 'sinon';
@@ -159,7 +158,7 @@ suite('Managed package consent persistence', () => {
         }
     });
 
-    test('skips Interactive jdv planning when installation was dismissed', async () => {
+    test('skips the Interactive jdv startup check but keeps loading when installation was dismissed', async () => {
         const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'vscode-r-jdv-dismissed-'));
         const sandbox = sinon.createSandbox();
         const log = sandbox.spy();
@@ -174,35 +173,17 @@ suite('Managed package consent persistence', () => {
                         : undefined,
             },
         } as vscode.ExtensionContext;
-        const launch = sandbox.stub(launcher, 'launchAgent').callsFake(async (config) => {
-            const setup = config.jdvStartup;
-            assert.ok(setup);
-            // A missing R executable makes an attempted plan observable in the log.
-            await fs.writeFile(
-                setup.environmentFile,
-                `pid=${process.pid}\nrHome=${encodeURIComponent(directory)}\nruntime=test\n`,
-            );
-            await new Promise<void>((resolve, reject) => {
-                const request = http.request(
-                    {
-                        socketPath: setup.endpoint,
-                        method: 'POST',
-                        headers: { authorization: setup.token },
-                    },
-                    (response) => {
-                        response.resume();
-                        response.once('end', resolve);
-                        response.once('error', reject);
-                    },
-                );
-                request.once('error', reject);
-                request.end('{}');
-            });
-            return {} as SessionManifest;
-        });
+        const launch = sandbox.stub(launcher, 'launchAgent').resolves({} as SessionManifest);
         try {
-            await launchWithStartupJdv({ directory } as AgentConfig, '', undefined, context, log);
+            const config = { directory } as AgentConfig;
+            await launchWithStartupJdv(config, '', undefined, context, log);
             assert.strictEqual(launch.callCount, 1);
+            // Without an offer, R runs no startup check that arf may ask to approve.
+            assert.deepStrictEqual(config.jdvStartup, {
+                toolRoot: directory,
+                libraryHelper: path.join(directory, 'R/tool-library.R'),
+                minimumVersion: TOOL_MINIMUM_VERSIONS.jdv,
+            });
             assert.strictEqual(prompt.callCount, 0);
             assert.deepStrictEqual(log.args, []);
         } finally {

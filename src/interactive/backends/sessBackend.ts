@@ -164,6 +164,22 @@ export class SessBackend implements SessionBackend {
         }
         const loadEnvironment = `base::local({tools <- base::new.env(); base::sys.source(${rString(setup.libraryHelper)}, envir=tools);`;
         const toolArgs = `"jdv",${rString(setup.minimumVersion)},${rString(setup.toolRoot)}`;
+        if (setup.offer) {
+            await this.offerJdv(setup.offer, loadEnvironment, toolArgs);
+        }
+        return `${loadEnvironment}
+            if (!base::identical(base::getOption("sess.dataviewer"), "sess")) {
+                tools$tool_library_load(${toolArgs})
+            }});
+        `;
+    }
+
+    /** Ask the extension host to offer jdv if R reports that it needs one. */
+    private async offerJdv(
+        offer: NonNullable<NonNullable<AgentSettings['jdvStartup']>['offer']>,
+        loadEnvironment: string,
+        toolArgs: string,
+    ): Promise<void> {
         try {
             const install = await this.frontend.startupCheck(
                 `${loadEnvironment}
@@ -177,7 +193,7 @@ export class SessBackend implements SessionBackend {
                         line("libraries", base::.libPaths()), line("repos", base::Filter(base::Negate(base::is.na), base::unname(base::getOption("repos")))),
                         line("packageType", base::getOption("pkgType")),
                         line("runtime", base::paste0(base::R.version$platform, "|", base::R.version$major, ".", base::strsplit(base::R.version$minor, ".", fixed=TRUE)[[1L]][1L]))
-                    ), ${rString(setup.environmentFile)}, useBytes=TRUE)
+                    ), ${rString(offer.environmentFile)}, useBytes=TRUE)
                 };
                 base::cat(base::ifelse(install, "TRUE", "FALSE"))})`,
             );
@@ -186,11 +202,11 @@ export class SessBackend implements SessionBackend {
                 await new Promise<void>((resolve, reject) => {
                     const request = http.request(
                         {
-                            socketPath: setup.endpoint,
+                            socketPath: offer.endpoint,
                             method: 'POST',
                             path: '/',
                             headers: {
-                                authorization: setup.token,
+                                authorization: offer.token,
                                 'content-length': Buffer.byteLength(body),
                             },
                             signal: this.startupJdv.signal,
@@ -214,11 +230,6 @@ export class SessBackend implements SessionBackend {
                 message: `Optional jdv preparation was skipped: ${String(error)}`,
             });
         }
-        return `${loadEnvironment}
-            if (!base::identical(base::getOption("sess.dataviewer"), "sess")) {
-                tools$tool_library_load(${toolArgs})
-            }});
-        `;
     }
 
     private async startRuntime(): Promise<void> {
@@ -265,6 +276,10 @@ export class SessBackend implements SessionBackend {
         const support = hostLibraries
             ? `support_libraries=c(${hostLibraries.map(rString).join(',')})`
             : `host_library_env=c(${libraryEnv.join(',')})`;
+        // TODO: Loading jdv shares bootstrap's 30-second deadline, so a jdv whose
+        // .onLoad stalls fails Interactive startup. Bound the optional load on
+        // its own so that mandatory initialisation can still start and finish.
+        // A separate request alone is not enough while R is still in .onLoad.
         const code =
             `base::tryCatch({${loadJdv}}, error=function(e) base::message("Could not load optional jdv: ", base::conditionMessage(e))); ` +
             `base::source(${rString(path.join(this.options.resources, 'interactive-worker.R'))}, local=base::new.env(parent=base::baseenv()))$value(` +
