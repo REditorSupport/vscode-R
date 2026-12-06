@@ -9,7 +9,7 @@
 - The VS Code data and list viewers now use jdv. If jdv is unavailable, R keeps its standard `View()` function.
 - Older R Interactive notebooks convert their saved data previews to static output when opened.
 - Workspace **View** no longer types `View()` code into the R console, so a user-defined `View()` is not called.
-- The R Interactive session agent now requires Node.js 22 or newer when `r.interactive.nodePath` selects a standalone runtime.
+- The R Interactive session agent now requires Node.js 22 or newer. If `r.interactive.nodePath` points to an older Node.js, update it or clear the setting to use VS Code's runtime.
 
 ### New features
 
