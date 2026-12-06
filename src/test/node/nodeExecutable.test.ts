@@ -101,7 +101,7 @@ suite('Interactive Node runtime', () => {
         const runtime = { executable, electron: true };
         const script = (version: string): string =>
             `#!/bin/sh\n[ "$ELECTRON_RUN_AS_NODE" = 1 ] && [ "$1" = -p ] && [ "$2" = process.versions.node ] || exit 1\nprintf '${version}\\n'\n`;
-        fs.writeFileSync(executable, script('24.0.0'), { mode: 0o700 });
+        fs.writeFileSync(executable, script('22.0.0'), { mode: 0o700 });
         assert.deepStrictEqual(await prepareNodeRuntime(root, runtime), runtime);
         for (const version of ['20.19.0', 'not node']) {
             fs.writeFileSync(executable, script(version));
