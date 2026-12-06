@@ -120,6 +120,9 @@
                 },
                 {
                     "include" : "#escape"
+                },
+                {
+                    "include" : "#dontrun"
                 }
             ]
         },
@@ -127,6 +130,13 @@
             "patterns" : [
                 {
                     "include" : "#escaped-quote"
+                }
+            ]
+        },
+        "L:meta.dontrun.rd - comment - string" : {
+            "patterns" : [
+                {
+                    "include" : "#escaped-brace"
                 }
             ]
         }
@@ -146,8 +156,79 @@
                 }
             }
         },
+        "dontrun" : {
+            "begin" : "(?<!\\\\)(?:\\\\\\\\)*\\\\dontrun(\\{)",
+            "beginCaptures" : {
+                "1" : {
+                    "name" : "punctuation.section.block.begin.bracket.curly.r"
+                }
+            },
+            "end" : "\\}",
+            "endCaptures" : {
+                "0" : {
+                    "name" : "punctuation.section.block.end.bracket.curly.r"
+                }
+            },
+            "name" : "meta.dontrun.rd",
+            "patterns" : [
+                {
+                    "include" : "#dontrun-body"
+                }
+            ]
+        },
+        "dontrun-body" : {
+            "patterns" : [
+                {
+                    "match" : "^#endif(?![A-Za-z]).*",
+                    "captures" : {
+                        "0" : {
+                            "patterns" : [
+                                {
+                                    "include" : "source.r"
+                                }
+                            ]
+                        }
+                    }
+                },
+                {
+                    "begin" : "\\{",
+                    "beginCaptures" : {
+                        "0" : {
+                            "name" : "punctuation.section.block.begin.bracket.curly.r"
+                        }
+                    },
+                    "end" : "\\}",
+                    "endCaptures" : {
+                        "0" : {
+                            "name" : "punctuation.section.block.end.bracket.curly.r"
+                        }
+                    },
+                    "patterns" : [
+                        {
+                            "include" : "#dontrun-body"
+                        }
+                    ]
+                },
+                {
+                    "match" : "((?:\\\\(?:.|$)|[^{}%\\\\\\n]|%.*$)+)",
+                    "captures" : {
+                        "1" : {
+                            "patterns" : [
+                                {
+                                    "include" : "source.r"
+                                }
+                            ]
+                        }
+                    }
+                }
+            ]
+        },
         "escape" : {
             "match" : "(?<!\\\\)(?:\\\\\\\\)*\\\\%",
+            "name" : "constant.character.escape.rd"
+        },
+        "escaped-brace" : {
+            "match" : "(?<!\\\\)(?:\\\\\\\\)*\\\\[{}]",
             "name" : "constant.character.escape.rd"
         },
         "escaped-quote" : {
