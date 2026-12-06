@@ -19,13 +19,39 @@ const CONSENT_TIMEOUT = 180_000;
 const INSTALL_TIMEOUT = 300_000;
 export const STARTUP_WITH_JDV_TIMEOUT = PLAN_TIMEOUT + CONSENT_TIMEOUT + INSTALL_TIMEOUT + 90_000;
 
-interface JdvEnvironment {
-    pid: number;
-    rHome: string;
-    libraries: string[];
-    repos: string[];
-    packageType: string;
-    runtime: string;
+/** Hide user information, such as a token, in URLs quoted by an error. */
+export function redactUrlCredentials(text: string): string {
+    return text.replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, '$1***@');
+}
+
+/**
+ * Reads `key=value` lines whose values R URL-encoded. Keys may repeat for
+ * multi-valued items such as library paths. This avoids a JSON dependency in R.
+ */
+export function parseKeyValues(text: string): Map<string, string[]> {
+    const values = new Map<string, string[]>();
+    for (const line of text.split(/\r?\n/)) {
+        if (!line) {
+            continue;
+        }
+        const separator = line.indexOf('=');
+        if (separator <= 0) {
+            throw new Error('Malformed key=value output from R');
+        }
+        const key = line.slice(0, separator);
+        const list = values.get(key) ?? [];
+        list.push(decodeURIComponent(line.slice(separator + 1)));
+        values.set(key, list);
+    }
+    return values;
+}
+
+function single(values: Map<string, string[]>, key: string): string {
+    const value = values.get(key);
+    if (value?.length !== 1) {
+        throw new Error(`R reported ${value ? 'several values' : 'no value'} for ${key}`);
+    }
+    return value[0];
 }
 
 /** Offer preparation only to the agent launched by this explicit operation. */
@@ -49,7 +75,9 @@ export async function launchWithStartupJdv(
     const libraryHelper = context.asAbsolutePath('R/tool-library.R');
     const toolRoot = context.globalStorageUri.fsPath;
     const minimumVersion = TOOL_MINIMUM_VERSIONS.jdv;
+    const environmentFile = path.join(directory, 'environment.json');
     const controller = new AbortController();
+    let installing: Promise<boolean> | undefined;
     let accepted = false;
     const server = http.createServer((request, response) => {
         if (accepted || request.method !== 'POST' || request.headers.authorization !== token) {
@@ -60,48 +88,55 @@ export async function launchWithStartupJdv(
         clearTimeout(idle);
         response.once('close', () => controller.abort());
         void (async () => {
-            const chunks: Buffer[] = [];
-            let bytes = 0;
-            for await (const chunk of request as AsyncIterable<Buffer>) {
-                bytes += chunk.length;
-                if (bytes > 65536) {
-                    throw new Error('R startup environment is too large');
-                }
-                chunks.push(chunk);
-            }
+            request.resume();
             if (controller.signal.aborted || !canPromptForStartupJdv(context.globalState)) {
                 return;
             }
-            const runtime = JSON.parse(Buffer.concat(chunks).toString()) as JdvEnvironment;
+            // R writes its environment here rather than printing it: repository
+            // URLs can carry credentials, and an adopted session shows its output.
+            const environment = fs.readFileSync(environmentFile, 'utf8');
+            if (Buffer.byteLength(environment) > 65536) {
+                throw new Error('R startup environment is too large');
+            }
+            const values = parseKeyValues(environment);
+            const runtime = {
+                pid: Number(single(values, 'pid')),
+                rHome: single(values, 'rHome'),
+                runtime: single(values, 'runtime'),
+            };
             const r = path.join(
                 runtime.rHome,
                 'bin',
                 process.platform === 'win32' ? 'Rscript.exe' : 'Rscript',
             );
             const worker = context.asAbsolutePath('R/install-startup-jdv.R');
-            const options = JSON.stringify({
-                ...runtime,
+            // The worker reads the environment file itself, so repository URLs
+            // stay out of the command line and of the errors that quote it.
+            const workerArgs = (action: 'plan' | 'install') => [
+                '--vanilla',
+                worker,
+                environmentFile,
+                action,
                 minimumVersion,
                 toolRoot,
                 libraryHelper,
-                planFile: path.join(directory, 'plan.rds'),
+                path.join(directory, 'plan.rds'),
+            ];
+            const { stdout } = await run(r, workerArgs('plan'), {
+                cwd: config.directory,
+                signal: controller.signal,
+                timeout: PLAN_TIMEOUT,
             });
-            const { stdout } = await run(
-                r,
-                ['--vanilla', worker, options, 'plan', config.library ?? ''],
-                {
-                    cwd: config.directory,
-                    signal: controller.signal,
-                    timeout: PLAN_TIMEOUT,
-                },
-            );
-            const plan = JSON.parse(stdout) as Omit<
-                ToolPackagePlan,
-                'name' | 'minimumVersion'
-            > | null;
-            if (!plan) {
+            if (!stdout.trim()) {
                 return;
             }
+            const planned = parseKeyValues(stdout);
+            const plan: Omit<ToolPackagePlan, 'name' | 'minimumVersion'> = {
+                version: single(planned, 'version'),
+                repository: single(planned, 'repository'),
+                packageType: single(planned, 'packageType'),
+                sourceBuild: single(planned, 'sourceBuild') === 'TRUE',
+            };
             const live = () => {
                 if (!Number.isSafeInteger(runtime.pid) || runtime.pid <= 0) {
                     return false;
@@ -142,25 +177,42 @@ export async function launchWithStartupJdv(
                 );
                 return;
             }
-            await vscode.window.withProgress(
-                { location: vscode.ProgressLocation.Notification, title: 'Installing jdv for R' },
-                async () => {
-                    await run(r, ['--vanilla', worker, options, 'install', config.library ?? ''], {
-                        cwd: config.directory,
-                        // Once approved, let the installer finish even if the
-                        // session exits. Killing it on disconnect can strand the
-                        // shared library lock.
-                        timeout: INSTALL_TIMEOUT,
-                        killSignal: process.platform === 'win32' ? 'SIGTERM' : 'SIGINT',
-                        env: { ...process.env, _R_INSTALL_PACKAGES_ELAPSED_TIMEOUT_: '240s' },
-                    });
+            // Once approved, the installer is never killed: it holds the shared
+            // tool library lock, and R's elapsed-time limit ends a stalled build.
+            // Startup waits for it only up to INSTALL_TIMEOUT.
+            installing = run(r, workerArgs('install'), {
+                cwd: config.directory,
+                env: { ...process.env, _R_INSTALL_PACKAGES_ELAPSED_TIMEOUT_: '240s' },
+            }).then(
+                () => true,
+                (error: unknown) => {
+                    log(`Could not install optional jdv: ${redactUrlCredentials(String(error))}`);
+                    return false;
                 },
             );
+            const install = installing;
+            void vscode.window.withProgress(
+                { location: vscode.ProgressLocation.Notification, title: 'Installing jdv for R' },
+                () => install,
+            );
+            let waited: NodeJS.Timeout | undefined;
+            const finished = await Promise.race([
+                install.then(() => true),
+                new Promise<false>((resolve) => {
+                    waited = setTimeout(() => resolve(false), INSTALL_TIMEOUT);
+                }),
+            ]);
+            clearTimeout(waited);
+            if (!finished) {
+                log('jdv is still installing. R sessions started after it finishes can use it.');
+            }
         })()
-            .catch((error: unknown) => log(`Could not prepare optional jdv: ${String(error)}`))
+            .catch((error: unknown) =>
+                log(`Could not prepare optional jdv: ${redactUrlCredentials(String(error))}`),
+            )
             .finally(() => {
                 response.end();
-                close();
+                void (installing ?? Promise.resolve()).finally(close);
             });
     });
     const close = () => {
@@ -176,7 +228,14 @@ export async function launchWithStartupJdv(
         log(`Could not start optional jdv preparation: ${String(error)}`);
         return launchAgent(config, agent, node, log);
     }
-    config.jdvStartup = { endpoint, token, libraryHelper, toolRoot, minimumVersion };
+    config.jdvStartup = {
+        endpoint,
+        token,
+        libraryHelper,
+        toolRoot,
+        minimumVersion,
+        environmentFile,
+    };
     try {
         return await launchAgent(config, agent, node, log);
     } catch (error) {

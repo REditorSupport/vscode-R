@@ -299,29 +299,32 @@ local({
   # Exercise the Interactive worker's two subprocesses with a frozen local plan.
   write_package("jdv", "999.0.0")
   tools::write_PACKAGES(file.path(root, "repo", "src", "contrib"), type = "source")
-  worker_context <- jsonlite::toJSON(list(
-    libraries = I(managed_paths),
-    repos = I(repo),
-    packageType = "source",
-    minimumVersion = "999.0.0",
-    toolRoot = root_path,
-    libraryHelper = normalizePath("R/tool-library.R", winslash = "/"),
-    planFile = file.path(root, "startup-plan.rds")
-  ), auto_unbox = TRUE)
+  # Values are URL-encoded so that a literal "%2F" in a path survives the round trip.
+  environment_file <- file.path(root, "startup-environment")
+  encode <- function(value) {
+    vapply(value, utils::URLencode, "", reserved = TRUE, repeated = TRUE, USE.NAMES = FALSE)
+  }
+  writeLines(c(
+    paste0("libraries=", encode(managed_paths)),
+    paste0("repos=", encode(repo)),
+    "packageType=source"
+  ), environment_file)
   run_worker <- function(action) {
     output <- system2(
       file.path(R.home("bin"), "Rscript"),
-      c("--vanilla", shQuote("R/install-startup-jdv.R"), shQuote(worker_context), action,
-        shQuote(dirname(find.package("jsonlite")))),
+      c("--vanilla", shQuote("R/install-startup-jdv.R"), shQuote(environment_file), action,
+        "999.0.0", shQuote(root_path), shQuote(normalizePath("R/tool-library.R", winslash = "/")),
+        shQuote(file.path(root, "startup-plan.rds"))),
       stdout = TRUE
     )
     stopifnot(is.null(attr(output, "status")))
-    paste(output, collapse = "\n")
+    output
   }
-  approved <- jsonlite::fromJSON(run_worker("plan"))
-  stopifnot(identical(approved$version, "999.0.0"), !dir.exists(file.path(managed, "jdv")))
+  planned <- run_worker("plan")
+  version <- utils::URLdecode(sub("^version=", "", grep("^version=", planned, value = TRUE)))
+  stopifnot(identical(version, "999.0.0"), !dir.exists(file.path(managed, "jdv")))
   run_worker("install")
-  stopifnot(identical(as.character(utils::packageVersion("jdv", lib.loc = managed)), approved$version))
+  stopifnot(identical(as.character(utils::packageVersion("jdv", lib.loc = managed)), version))
 
   cat("managed tool library tests passed\n")
 })

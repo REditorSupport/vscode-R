@@ -165,23 +165,24 @@ export class SessBackend implements SessionBackend {
         const loadEnvironment = `base::local({tools <- base::new.env(); base::sys.source(${rString(setup.libraryHelper)}, envir=tools);`;
         const toolArgs = `"jdv",${rString(setup.minimumVersion)},${rString(setup.toolRoot)}`;
         try {
-            const environment = await this.frontend.startupEnvironment(
+            const install = await this.frontend.startupCheck(
                 `${loadEnvironment}
                 selected <- tools$tool_library_check(${toolArgs});
-                if (!base::requireNamespace("jsonlite", quietly=TRUE)) {
-                    base::loadNamespace("jsonlite", lib.loc=${rString(this.options.library)})
-                }
-                encode <- base::getExportedValue("jsonlite", "toJSON");
-                base::cat(encode(base::list(
-                    install = !base::identical(base::getOption("sess.dataviewer"), "sess") && selected$install_required,
-                    pid = base::Sys.getpid(), rHome = base::R.home(), libraries = base::I(base::.libPaths()),
-                    repos = base::I(base::unname(base::getOption("repos"))),
-                    packageType = base::getOption("pkgType"),
-                    runtime = base::paste0(base::R.version$platform, "|", base::R.version$major, ".", base::strsplit(base::R.version$minor, ".", fixed=TRUE)[[1L]][1L])
-                ), auto_unbox=TRUE))})`,
+                install <- !base::identical(base::getOption("sess.dataviewer"), "sess") && base::isTRUE(selected$install_required);
+                if (install) {
+                    encode <- function(value) base::vapply(base::enc2utf8(base::as.character(value)), utils::URLencode, "", reserved=TRUE, repeated=TRUE, USE.NAMES=FALSE);
+                    line <- function(key, value) if (base::length(value)) base::paste0(key, "=", encode(value)) else base::character();
+                    base::writeLines(base::c(
+                        line("pid", base::Sys.getpid()), line("rHome", base::R.home()),
+                        line("libraries", base::.libPaths()), line("repos", base::unname(base::getOption("repos"))),
+                        line("packageType", base::getOption("pkgType")),
+                        line("runtime", base::paste0(base::R.version$platform, "|", base::R.version$major, ".", base::strsplit(base::R.version$minor, ".", fixed=TRUE)[[1L]][1L]))
+                    ), ${rString(setup.environmentFile)}, useBytes=TRUE)
+                };
+                base::cat(base::ifelse(install, "TRUE", "FALSE"))})`,
             );
-            if (environment.install === true && !this.startupJdv.signal.aborted) {
-                const body = JSON.stringify(environment);
+            if (install && !this.startupJdv.signal.aborted) {
+                const body = '{}';
                 await new Promise<void>((resolve, reject) => {
                     const request = http.request(
                         {

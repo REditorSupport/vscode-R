@@ -255,7 +255,8 @@ export class Arf {
             await delay(250, undefined, { signal: this.abort.signal });
         }
     }
-    async startupEnvironment(code: string): Promise<Record<string, unknown>> {
+    /** Runs a short startup check that prints TRUE or FALSE last. */
+    async startupCheck(code: string): Promise<boolean> {
         const attach = await this.attached();
         const result = object(
             await attach.request(
@@ -267,7 +268,7 @@ export class Arf {
         if (result.status !== 'ok' || typeof result.stdout !== 'string') {
             throw new Error('Could not check jdv in the R session');
         }
-        return object(JSON.parse(result.stdout));
+        return /\bTRUE$/.test(result.stdout.trim());
     }
 
     async bootstrap(code: string): Promise<void> {

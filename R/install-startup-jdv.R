@@ -1,42 +1,79 @@
 # The extension starts this worker with the R executable and library order
-# reported by the actual session. Keep the plan shown in the notification for
-# the install call so that approval applies to exactly that version and source.
+# reported by the actual session. The session writes its environment to a
+# private file, one `key=value` line per item with URL-encoded values, so that
+# repository URLs stay off the command line. Keep the plan shown in the
+# notification for the install call so that approval applies to exactly that
+# version and source. The worker avoids jsonlite, which vscode-R is phasing out.
 args <- commandArgs(trailingOnly = TRUE)
-support_library <- args[[3L]]
-if (nzchar(support_library) && !requireNamespace("jsonlite", quietly = TRUE)) {
-  loadNamespace("jsonlite", lib.loc = support_library)
+environment_file <- args[[1L]]
+action <- args[[2L]]
+minimum_version <- args[[3L]]
+tool_root <- args[[4L]]
+library_helper <- args[[5L]]
+plan_file <- args[[6L]]
+
+read_values <- function(file) {
+  lines <- readLines(file, encoding = "UTF-8", warn = FALSE)
+  if (!all(grepl("^[A-Za-z]+=", lines))) {
+    stop("Malformed R startup environment", call. = FALSE)
+  }
+  keys <- sub("=.*$", "", lines)
+  values <- vapply(
+    sub("^[^=]*=", "", lines),
+    function(value) {
+      decoded <- utils::URLdecode(value)
+      Encoding(decoded) <- "UTF-8"
+      decoded
+    },
+    character(1L),
+    USE.NAMES = FALSE
+  )
+  split(values, factor(keys, levels = unique(keys)))
 }
-context <- jsonlite::fromJSON(args[[1L]])
-.libPaths(context$libraries)
-repos <- context$repos
+
+encode <- function(value) {
+  vapply(
+    enc2utf8(as.character(value)),
+    utils::URLencode,
+    character(1L),
+    reserved = TRUE,
+    repeated = TRUE,
+    USE.NAMES = FALSE
+  )
+}
+
+environment <- read_values(environment_file)
+for (key in c("libraries", "packageType")) {
+  if (is.null(environment[[key]])) {
+    stop("R startup environment is missing ", key, call. = FALSE)
+  }
+}
+.libPaths(environment$libraries)
+repos <- environment$repos
 if (!any(!is.na(repos) & nzchar(repos) & repos != "@CRAN@")) {
   repos <- "https://cloud.r-project.org"
 }
-options(repos = repos, pkgType = context$packageType, timeout = 30)
+options(repos = repos, pkgType = environment$packageType[[1L]], timeout = 30)
 tool <- new.env()
-sys.source(context$libraryHelper, envir = tool)
-if (identical(args[[2L]], "plan")) {
-  plan <- tool$tool_library_plan("jdv", context$minimumVersion, context$toolRoot)
-  if (is.null(plan)) {
-    cat("null")
-  } else {
-    saveRDS(plan, context$planFile)
-    cat(jsonlite::toJSON(
-      list(
-        version = plan$version,
-        repository = plan$repository,
-        packageType = plan$package_type,
-        sourceBuild = plan$source_build
-      ),
-      auto_unbox = TRUE
-    ))
+sys.source(library_helper, envir = tool)
+if (identical(action, "plan")) {
+  plan <- tool$tool_library_plan("jdv", minimum_version, tool_root)
+  if (!is.null(plan)) {
+    saveRDS(plan, plan_file)
+    fields <- list(
+      version = plan$version,
+      repository = plan$repository,
+      packageType = plan$package_type,
+      sourceBuild = if (isTRUE(plan$source_build)) "TRUE" else "FALSE"
+    )
+    writeLines(paste0(names(fields), "=", vapply(fields, encode, character(1L))))
   }
 } else {
   tool$tool_library_install(
     "jdv",
-    context$minimumVersion,
-    context$toolRoot,
+    minimum_version,
+    tool_root,
     timeout_seconds = 30,
-    plan = readRDS(context$planFile)
+    plan = readRDS(plan_file)
   )
 }

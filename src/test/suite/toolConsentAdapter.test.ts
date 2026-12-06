@@ -174,6 +174,11 @@ suite('Managed package consent persistence', () => {
         const launch = sandbox.stub(launcher, 'launchAgent').callsFake(async (config) => {
             const setup = config.jdvStartup;
             assert.ok(setup);
+            // A missing R executable makes an attempted plan observable in the log.
+            await fs.writeFile(
+                setup.environmentFile,
+                `pid=${process.pid}\nrHome=${encodeURIComponent(directory)}\nruntime=test\n`,
+            );
             await new Promise<void>((resolve, reject) => {
                 const request = http.request(
                     {
@@ -188,8 +193,7 @@ suite('Managed package consent persistence', () => {
                     },
                 );
                 request.once('error', reject);
-                // A missing R executable makes an attempted plan observable in the log.
-                request.end(JSON.stringify({ pid: process.pid, rHome: directory }));
+                request.end('{}');
             });
             return {} as SessionManifest;
         });

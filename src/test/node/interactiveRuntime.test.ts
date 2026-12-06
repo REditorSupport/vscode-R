@@ -117,13 +117,15 @@ suite('Interactive real R runtime', function () {
                 toolRoot: transport,
                 libraryHelper: path.resolve('R/tool-library.R'),
                 minimumVersion: '999.0.0',
+                environmentFile: path.join(transport, 'environment.json'),
             };
+            const environmentFile = config.jdvStartup.environmentFile;
             startupServer = http.createServer((request, response) => {
-                const chunks: Buffer[] = [];
-                request.on('data', (chunk: Buffer) => chunks.push(chunk));
+                request.resume();
                 request.on('end', () => {
+                    // R asks only when an install is needed, after writing its environment.
                     if (request.headers.authorization === token) {
-                        startupJdvEnvironment = Buffer.concat(chunks).toString();
+                        startupJdvEnvironment = fs.readFileSync(environmentFile, 'utf8');
                     }
                     response.end();
                 });
@@ -202,14 +204,9 @@ suite('Interactive real R runtime', function () {
 
     test('prepares optional jdv before worker bootstrap', () => {
         assert.ok(startupJdvEnvironment);
-        const environment = JSON.parse(startupJdvEnvironment) as {
-            pid: number;
-            libraries: string[];
-            install: boolean;
-        };
-        assert.strictEqual(environment.pid, manifest.rPid);
-        assert.ok(environment.libraries.length > 0);
-        assert.strictEqual(environment.install, true);
+        const lines = startupJdvEnvironment.split('\n');
+        assert.ok(lines.includes(`pid=${manifest.rPid}`));
+        assert.ok(lines.some((line) => line.startsWith('libraries=')));
     });
 
     /** The dataview registry serves inline previews when jdv is not used (or not installed). */

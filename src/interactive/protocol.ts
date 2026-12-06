@@ -94,6 +94,7 @@ export interface AgentSettings extends SessionIdentity {
         toolRoot: string;
         libraryHelper: string;
         minimumVersion: string;
+        environmentFile: string;
     };
     directory: string;
     storage: string;
