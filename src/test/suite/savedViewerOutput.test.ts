@@ -109,6 +109,10 @@ suite('Saved Interactive output migration', () => {
                                 }),
                                 stale,
                             ),
+                            output(
+                                JSON.stringify({ kind: 'list', printedText: 'R printed <list>' }),
+                                'Different fallback',
+                            ),
                         ],
                     },
                 ],
@@ -137,5 +141,9 @@ suite('Saved Interactive output migration', () => {
                 },
             ],
         );
+        assert.deepStrictEqual(texts(3), [
+            { mime: 'text/html', text: '<pre>R printed &lt;list&gt;</pre>' },
+            { mime: 'text/plain', text: 'Different fallback' },
+        ]);
     });
 });

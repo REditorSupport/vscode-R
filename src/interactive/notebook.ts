@@ -1,4 +1,4 @@
-import { migrateSavedViewerOutput } from './savedViewerOutput';
+import { escape, migrateSavedViewerOutput } from './savedViewerOutput';
 import * as vscode from 'vscode';
 
 interface SavedCell {
@@ -30,7 +30,7 @@ function deserializeOutputItems(
     items: SavedCell['outputs'][number]['items'],
 ): vscode.NotebookCellOutputItem[] {
     // Generated text replaces the original fallback only when it carries the same printed output.
-    const generated = new Map<vscode.NotebookCellOutputItem, string | undefined>();
+    const generated = new Map<vscode.NotebookCellOutputItem, { printed?: string; html: boolean }>();
     const output = items.flatMap((item) => {
         const bytes = Buffer.from(item.data, 'base64');
         if (item.mime === DISPLAY_MIME) {
@@ -40,17 +40,17 @@ function deserializeOutputItems(
                 if (migrated) {
                     const replacement = migratedItems(migrated);
                     const text = replacement[replacement.length - 1];
-                    generated.set(
-                        text,
-                        migrated.printed ? (display.printedText as string) : undefined,
-                    );
+                    generated.set(text, {
+                        printed: migrated.printed ? (display.printedText as string) : undefined,
+                        html: migrated.html !== undefined,
+                    });
                     return replacement;
                 }
             } catch {
                 const text = vscode.NotebookCellOutputItem.text(
                     'This saved output could not be read. Run this cell again to recreate it.',
                 );
-                generated.set(text, undefined);
+                generated.set(text, { html: false });
                 return [text];
             }
         }
@@ -64,11 +64,25 @@ function deserializeOutputItems(
     const originalText = original && Buffer.from(original.data).toString();
     const kept =
         [...generated].find(
-            ([, printed]) => printed !== undefined && printed === originalText,
+            ([, { printed }]) => printed !== undefined && printed === originalText,
         )?.[0] ??
         original ??
         output.find((item) => item.mime === 'text/plain');
-    return output.filter((item) => item.mime !== 'text/plain' || item === kept);
+    return output.flatMap((item) => {
+        if (item.mime !== 'text/plain' || item === kept) {
+            return [item];
+        }
+        // A printed output that differs from the kept text stays as HTML.
+        const source = generated.get(item);
+        return source?.printed !== undefined && !source.html
+            ? [
+                  vscode.NotebookCellOutputItem.text(
+                      `<pre>${escape(Buffer.from(item.data).toString())}</pre>`,
+                      'text/html',
+                  ),
+              ]
+            : [];
+    });
 }
 
 /** Native Interactive uses the IPython serializer, which retains only metadata.metadata. */

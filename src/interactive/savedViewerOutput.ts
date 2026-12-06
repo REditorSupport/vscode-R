@@ -3,7 +3,7 @@ import { tableDisplayValue } from './tableFormatting';
 const rerun =
     'This output was saved in an older format. Run this cell again to display it in the current data viewer.';
 
-function escape(value: string): string {
+export function escape(value: string): string {
     return value.replace(/[&<>"']/g, (character) => {
         switch (character) {
             case '&':
