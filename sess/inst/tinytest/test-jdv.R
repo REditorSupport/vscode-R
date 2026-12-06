@@ -397,6 +397,26 @@ local({
     expect_identical(wait_generations("tracking", 2L, timeout = 0.5), 1L)
   }
 
+  # A Workspace root item follows its variable like View(<symbol>); a nested
+  # item stays fixed.
+  assign("workspace_tracking", data.frame(a = 1:3), envir = .GlobalEnv)
+  assign("workspace_nested", list(df = data.frame(a = 1:3)), envir = .GlobalEnv)
+  on.exit(rm(list = c("workspace_tracking", "workspace_nested"), envir = .GlobalEnv), add = TRUE)
+  request_view("workspace_view", list(name = "workspace_tracking"))
+  request_view(
+    "workspace_view",
+    list(name = "workspace_nested", path = list(list(kind = "index", value = 1L, name = "df")))
+  )
+  expect_identical(wait_generations("workspace_tracking", 1L), 1L)
+  expect_identical(wait_generations("workspace_nested$df", 1L), 1L)
+  assign("workspace_tracking", data.frame(a = 4:6), envir = .GlobalEnv)
+  assign("workspace_nested", list(df = data.frame(a = 4:6)), envir = .GlobalEnv)
+  expect_identical(
+    wait_generations("workspace_tracking", 2L, timeout = if (getRversion() >= "4.6.0") 5 else 0.5),
+    if (getRversion() >= "4.6.0") 1:2 else 1L
+  )
+  expect_identical(wait_generations("workspace_nested$df", 2L, timeout = 0.5), 1L)
+
   # The opt-out and expressions that are not a single variable stay fixed.
   options(sess.dataviewer.track = FALSE)
   fixed <- data.frame(a = 1:3)

@@ -272,7 +272,10 @@ handle_workspace_view <- function(name, path = list(), jdv_revision = NULL, jdv_
       )
     )
   }
-  .jdv_show(object, title)
+  # A root item follows its variable like View(<symbol>) does. A nested item
+  # does not: the root's binding does not hold the selected child.
+  binding <- if (length(path) == 0L) .jdv_track_binding(as.symbol(name), .GlobalEnv)
+  .jdv_show(object, title, binding = binding)
 }
 
 workspace_format_column <- function(values, truncate = TRUE) {

@@ -590,13 +590,8 @@ export async function viewItem(node: GlobalEnvItem): Promise<void> {
             );
             return;
         }
-        if (!node.objectPath.length) {
-            await runWorkspaceCode(
-                `View(get(${JSON.stringify(node.rootName)}, envir = .GlobalEnv, inherits = FALSE), title = ${JSON.stringify(node.rootName)})`,
-                node.owner,
-            );
-            return;
-        }
+        // Ask the session directly rather than typing View() into its console:
+        // R resolves the name in .GlobalEnv and lets jdv follow a root item.
         try {
             await sessionRequest(
                 {
