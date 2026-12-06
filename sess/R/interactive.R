@@ -621,8 +621,10 @@ interactive_cell_preview <- function(value, depth = 0L, budget = new.env(parent 
 }
 
 # Capture `value` and read its descriptor and preview pages. Returns NULL, leaving no
-# handle behind, when jdv cannot represent the value; the caller prints it.
-.interactive_handle_preview <- function(value, kind, data = list()) {
+# handle behind, when jdv cannot represent the value; the caller prints it. `printed`
+# runs R's printer only once jdv has returned the first page, so that a fallback
+# never prints the value twice.
+.interactive_handle_preview <- function(value, kind, data = list(), printed = NULL) {
   if (!.interactive_jdv_usable()) {
     return(NULL)
   }
@@ -634,6 +636,18 @@ interactive_cell_preview <- function(value, depth = 0L, budget = new.env(parent 
       .interactive_handle_store()
       id <- paste0("h", .sess_env$interactive_handle_seq + 1L)
       page <- if (kind == "table") {
+        request <- function(offset) {
+          jdv::jdv_handle_request(
+            handle,
+            "grid/rows",
+            list(offset = offset, limit = 20L - offset),
+            max_bytes = .interactive_page_bytes
+          )
+        }
+        first <- request(0L)
+        if (!is.null(printed)) {
+          data <- c(data, printed())
+        }
         fits <- function(pages) {
           event <- c(list(kind = kind, handleId = id, descriptor = descriptor, page = pages), data)
           bytes <- nchar(.interactive_event_json("display", event), type = "bytes")
@@ -646,12 +660,15 @@ interactive_cell_preview <- function(value, depth = 0L, budget = new.env(parent 
         pages <- character()
         offset <- 0L
         repeat {
-          next_page <- jdv::jdv_handle_request(
-            handle,
-            "grid/rows",
-            list(offset = offset, limit = 20L - offset),
-            max_bytes = .interactive_page_bytes
-          )
+          # R has printed the value by now: a later page that fails only shortens the preview.
+          next_page <- if (offset == 0L) {
+            first
+          } else {
+            tryCatch(request(offset), error = function(e) NULL)
+          }
+          if (is.null(next_page)) {
+            break
+          }
           if (!fits(c(pages, next_page))) {
             break
           }
@@ -748,22 +765,24 @@ handle_jdv_open_viewer <- function(params) {
 .interactive_rich_value <- function(value) {
   if (.interactive_jdv_usable() && (is.data.frame(value) || is.matrix(value))) {
     snapshot <- .interactive_table_snapshot(value)
-    printed <- .interactive_table_text(snapshot$value)
-    if (snapshot$truncated && !is.null(printed$printedText)) {
-      printed$printedScope <- sprintf(
-        "Snapshot: first %s of %s rows",
-        format(nrow(snapshot$value), big.mark = ",", scientific = FALSE, trim = TRUE),
-        format(snapshot$source_rows, big.mark = ",", scientific = FALSE, trim = TRUE)
-      )
-      printed$printedText <- paste0(printed$printedText, "\n[", printed$printedScope, "]\n")
+    printed <- function() {
+      printed <- .interactive_table_text(snapshot$value)
+      if (snapshot$truncated && !is.null(printed$printedText)) {
+        printed$printedScope <- sprintf(
+          "Snapshot: first %s of %s rows",
+          format(nrow(snapshot$value), big.mark = ",", scientific = FALSE, trim = TRUE),
+          format(snapshot$source_rows, big.mark = ",", scientific = FALSE, trim = TRUE)
+        )
+        printed$printedText <- paste0(printed$printedText, "\n[", printed$printedScope, "]\n")
+      }
+      printed
     }
-    preview <- if (is.data.frame(value) || is.matrix(value)) {
-      .interactive_handle_preview(
-        value,
-        "table",
-        c(list(sourceRows = snapshot$source_rows), printed)
-      )
-    }
+    preview <- .interactive_handle_preview(
+      value,
+      "table",
+      list(sourceRows = snapshot$source_rows),
+      printed
+    )
     if (!is.null(preview)) {
       .interactive_event("display", c(list(kind = "table"), preview))
       return(TRUE)

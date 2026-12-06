@@ -399,3 +399,19 @@ local({
   on.exit(set_min_version(supported_version))
   expect_null(preview(data.frame(a = 1), "table"))
 })
+
+# When jdv rejects the preview, R's printer has not run: the caller's fallback
+# print is the only one.
+local({
+  printed <- 0L
+  registerS3method("print", "sess_print_counter", function(x, ...) {
+    printed <<- printed + 1L
+    invisible(x)
+  })
+  large <- structure(
+    data.frame(a = strrep("x", 300000L)),
+    class = c("sess_print_counter", "data.frame")
+  )
+  expect_false(ns$.interactive_rich_value(large))
+  expect_identical(printed, 0L)
+})
