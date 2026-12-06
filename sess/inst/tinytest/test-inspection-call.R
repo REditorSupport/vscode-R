@@ -5,7 +5,9 @@ local({
   call <- sess:::inspection_call
   prefix <- "sess_inspection_call_"
   methods <- c("workspace", "workspace_children", "workspace_view", "hover", "completion")
-  json <- function(...) as.character(jsonlite::toJSON(list(...), auto_unbox = TRUE))
+  json <- function(...) {
+    as.character(jsonlite::toJSON(list(...), auto_unbox = TRUE))
+  }
   invalid <- function(method, args) {
     condition <- tryCatch(call(method, args), error = function(e) e)
     inherits(condition, "sess_inspection_invalid")

@@ -1,9 +1,10 @@
 # View() uses jdv over a persistent connection to the viewer host when jdv is installed.
 local({
   show <- sess:::.jdv_show
-  environment(show) <- list2env(list(
-    requireNamespace = function(package, quietly = FALSE) FALSE
-  ), parent = environment(show))
+  environment(show) <- list2env(
+    list(requireNamespace = function(package, quietly = FALSE) FALSE),
+    parent = environment(show)
+  )
   expect_error(
     show(structure(list(), class = "ArrowTabular"), "Arrow data"),
     "Install nanoarrow in a library visible to this R session"

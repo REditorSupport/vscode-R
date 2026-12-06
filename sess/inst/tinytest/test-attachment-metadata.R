@@ -14,15 +14,12 @@ local({
     "pending_responses",
     "read_buffer"
   )
-  saved <- lapply(
-    fields,
-    function(name) {
-      list(
-        exists = exists(name, envir = state, inherits = FALSE),
-        value = if (exists(name, envir = state, inherits = FALSE)) get(name, state) else NULL
-      )
-    }
-  )
+  saved <- lapply(fields, function(name) {
+    list(
+      exists = exists(name, envir = state, inherits = FALSE),
+      value = if (exists(name, envir = state, inherits = FALSE)) get(name, state) else NULL
+    )
+  })
   names(saved) <- fields
   original_discovery <- Sys.getenv("SESS_DISCOVERY_FILE", unset = NA_character_)
   original_endpoint <- Sys.getenv("SESS_ENDPOINT", unset = NA_character_)

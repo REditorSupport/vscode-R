@@ -581,7 +581,9 @@ interactive_cell_preview <- function(value, depth = 0L, budget = new.env(parent 
 # Leave 512 KiB for adapter normalization and agent event metadata.
 .interactive_preview_bytes <- 1536L * 1024L
 
-.interactive_jdv_usable <- function() .jdv_supported()
+.interactive_jdv_usable <- function() {
+  .jdv_supported()
+}
 
 .interactive_handle_store <- function() {
   if (is.null(.sess_env$interactive_handles)) {

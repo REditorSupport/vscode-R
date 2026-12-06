@@ -404,7 +404,9 @@ get_workspace_children <- function(name, path = list(), start = 1L) {
   )
 }
 
-handle_hover <- function(expr_str) tryCatch(inspection_hover(expr_str), error = function(e) NULL)
+handle_hover <- function(expr_str) {
+  tryCatch(inspection_hover(expr_str), error = function(e) NULL)
+}
 
 handle_complete <- function(expr_str, trigger = NULL) {
   tryCatch(inspection_completion(expr_str, trigger), error = function(e) NULL)
@@ -514,7 +516,9 @@ handle_plot_latest <- function(params) {
   }
 }
 
-`%||%` <- function(x, y) if (is.null(x)) y else x
+`%||%` <- function(x, y) {
+  if (is.null(x)) y else x
+}
 
 .jdv_arrow_classes <- c(
   "ArrowTabular",
