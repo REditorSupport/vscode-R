@@ -5,6 +5,11 @@ import { isToolPackageName } from './toolVersions';
  * `always` asks on every request; `once` asks at most once per host session for each package
  * and honors a remembered "Don't ask again".
  */
+/** Hide user information, such as a token, in URLs quoted by a prompt or an error. */
+export function redactUrlCredentials(text: string): string {
+    return text.replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, '$1***@');
+}
+
 export type ToolConsentPolicy = 'always' | 'once';
 export type ToolConsentChoice = 'install' | 'notNow' | 'dontAskAgain' | 'dismiss';
 

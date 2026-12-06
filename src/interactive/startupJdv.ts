@@ -8,7 +8,7 @@ import { randomUUID } from 'crypto';
 import { promisify } from 'util';
 import { canPromptForStartupJdv, confirmStartupJdv } from '../toolConsentAdapter';
 import { TOOL_MINIMUM_VERSIONS } from '../toolVersions';
-import type { ToolPackagePlan } from '../toolConsent';
+import { redactUrlCredentials, type ToolPackagePlan } from '../toolConsent';
 import { localEndpoint, listenLocal } from './transport';
 import type { AgentConfig } from './protocol';
 import { launchAgent } from './launcher';
@@ -77,11 +77,6 @@ function runToCompletion(
             }
         });
     });
-}
-
-/** Hide user information, such as a token, in URLs quoted by an error. */
-export function redactUrlCredentials(text: string): string {
-    return text.replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, '$1***@');
 }
 
 /**
@@ -233,7 +228,6 @@ export async function launchWithStartupJdv(
                         packages: [
                             {
                                 ...plan,
-                                repository: redactUrlCredentials(plan.repository),
                                 name: 'jdv',
                                 minimumVersion,
                             },
