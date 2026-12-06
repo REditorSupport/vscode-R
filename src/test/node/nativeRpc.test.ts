@@ -142,7 +142,9 @@ suite('Native sess RPC lifecycle', () => {
             sent.push(JSON.parse(text) as Record<string, unknown>);
             return true;
         };
+        // An Error, so that a caller showing error.message does not show [object Object].
         const failed = assert.rejects(rpc.request({ method: 'hover' }), {
+            name: 'RpcResponseError',
             code: -32603,
             message: 'R handler failed',
         });

@@ -23,6 +23,28 @@ export class RpcTimeoutError extends Error {
     }
 }
 
+/** A JSON-RPC error reply from R, kept as an Error so callers can show its message. */
+export class RpcResponseError extends Error {
+    readonly code?: number;
+    readonly data?: unknown;
+    constructor(error: unknown) {
+        const fields =
+            typeof error === 'object' && error !== null ? (error as Record<string, unknown>) : {};
+        super(
+            typeof fields.message === 'string' && fields.message
+                ? fields.message
+                : 'The R session reported an error',
+        );
+        this.name = 'RpcResponseError';
+        if (typeof fields.code === 'number') {
+            this.code = fields.code;
+        }
+        if ('data' in fields) {
+            this.data = fields.data;
+        }
+    }
+}
+
 function cancelledRequest(): Error {
     const error = new Error('Request cancelled');
     error.name = 'AbortError';
@@ -119,7 +141,7 @@ export class NativeRpcConnection {
             return;
         }
         if (message.error) {
-            pending.reject(message.error);
+            pending.reject(new RpcResponseError(message.error));
         } else {
             pending.resolve(message.result);
         }
