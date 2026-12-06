@@ -33,6 +33,12 @@ suite('Saved Interactive output migration', () => {
                                 children: [{ label: '<name>', str: 'List of 2' }],
                             }),
                             output({ kind: 'list', listView: 'text', printedText: 'R output' }),
+                            output({
+                                kind: 'table',
+                                tableView: 'text',
+                                printedText:
+                                    '  a\n1 1\n[Snapshot: first 1,000 of 2,000 rows. Open Data viewer for the full table.]\n',
+                            }),
                             output({ kind: 'table', viewId: 'missing' }),
                             output({ kind: 'table', handleId: 'modern', rows: [] }),
                         ],
@@ -47,8 +53,12 @@ suite('Saved Interactive output migration', () => {
         assert.match(read(0), /&lt;Column&gt;[\s\S]*<td>1\.20<\/td>/);
         assert.match(read(1), /<li>&lt;name&gt; List of 2<\/li>/);
         assert.strictEqual(read(2), 'R output');
-        assert.match(read(3), /Run this cell again/);
-        assert.deepStrictEqual(JSON.parse(read(4)) as unknown, {
+        assert.strictEqual(
+            read(3),
+            '  a\n1 1\n[Snapshot: first 1,000 of 2,000 rows. Run this cell again to browse the full table.]\n',
+        );
+        assert.match(read(4), /Run this cell again/);
+        assert.deepStrictEqual(JSON.parse(read(5)) as unknown, {
             kind: 'table',
             handleId: 'modern',
             rows: [],
