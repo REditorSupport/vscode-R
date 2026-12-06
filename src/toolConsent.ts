@@ -121,7 +121,8 @@ export class ToolConsentService {
             intervalMs: options.intervalMs,
             isEnabled: options.isEnabled,
             parseRequest: parseToolConsentRequest,
-            processRequest: (request, respond) => this.processRequest(request, respond),
+            processRequest: (request, respond, isCurrent) =>
+                this.processRequest(request, respond, isCurrent),
         });
     }
 
@@ -155,6 +156,7 @@ export class ToolConsentService {
     private async processRequest(
         request: ToolConsentRequest,
         respond: (response: ConsentResponse) => Promise<void>,
+        isCurrent: () => boolean,
     ): Promise<void> {
         const names = request.packages.map((item) => item.name);
         const once = request.policy === 'once';
@@ -178,6 +180,12 @@ export class ToolConsentService {
             return;
         }
         if (once && choice === 'dontAskAgain') {
+            // An answer to a notification left open after R stopped waiting,
+            // for example on expiry, must not suppress later offers.
+            if (!isCurrent()) {
+                await respond('decline');
+                return;
+            }
             try {
                 for (const name of names) {
                     await this.options.rememberPromptDismissal(name);
