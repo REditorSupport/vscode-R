@@ -79,8 +79,9 @@ local({
   unlockBinding(".jdv_show", ns)
   assign(
     ".jdv_show",
-    function(...) {
-      shown[[length(shown) + 1L]] <<- list(...)
+    function(x, title_key, binding = NULL, address = NULL) {
+      # The destination comes from the session's route, never from the request.
+      shown[[length(shown) + 1L]] <<- list(x, title_key, address)
       TRUE
     },
     envir = ns
@@ -124,7 +125,7 @@ local({
   expect_identical(calls, 0L)
 
   expect_true(view(first, 2, "current"))
-  expect_identical(shown[[1L]], list("A", paste0(name, "$values$first")))
+  expect_identical(shown[[1L]], list("A", paste0(name, "$values$first"), NULL))
   object$values <- object$values[2:1]
   expect_match(view(first), "Refresh the Workspace view")
   expect_identical(length(shown), 1L)
