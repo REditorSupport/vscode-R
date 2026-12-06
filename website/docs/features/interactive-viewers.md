@@ -42,6 +42,12 @@ the required environment variables for the extension host, or let vscode-R
 install jdv from an R terminal that can reach your repository, using the same R
 version and platform, then restart R Interactive.
 
+When arf asks you to approve code sent to it, R Interactive's jdv check needs
+approval in the arf terminal within a minute; without it, vscode-R skips the
+offer. Starting the session may then ask for approval again. A jdv that takes
+too long to load can make R Interactive fail to start; restart it after
+removing or updating that copy.
+
 The table and list viewers stay the same; jdv reads the pages, sorts and
 filters in R.
 

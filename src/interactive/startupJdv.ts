@@ -188,9 +188,11 @@ export async function launchWithStartupJdv(
             // uses. A missing directory empties .Library.site, so that the worker
             // does not add a site library the session excluded. On any R version.
             //
-            // Known limitation: the worker inherits the extension host's
-            // environment, not the session's. Proxy and certificate variables set
-            // only by the session's .Renviron or .Rprofile do not reach it.
+            // TODO: The worker inherits the extension host's environment, not
+            // the session's, so proxy and certificate variables set only by the
+            // session's .Renviron or .Rprofile do not reach it. Pass the ones
+            // that repository access needs, as part of reviewing every helper
+            // R process that vscode-R starts.
             const workerEnv = {
                 ...process.env,
                 R_LIBS_SITE: path.join(directory, 'no-site-library'),
