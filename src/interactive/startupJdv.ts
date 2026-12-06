@@ -178,8 +178,20 @@ export async function launchWithStartupJdv(
                 libraryHelper,
                 path.join(directory, 'plan.rds'),
             ];
+            // The session's library order already includes any site library it
+            // uses. A missing directory empties .Library.site, so that the worker
+            // does not add a site library the session excluded. On any R version.
+            //
+            // Known limitation: the worker inherits the extension host's
+            // environment, not the session's. Proxy and certificate variables set
+            // only by the session's .Renviron or .Rprofile do not reach it.
+            const workerEnv = {
+                ...process.env,
+                R_LIBS_SITE: path.join(directory, 'no-site-library'),
+            };
             const { stdout } = await run(r, workerArgs('plan'), {
                 cwd: config.directory,
+                env: workerEnv,
                 signal: controller.signal,
                 timeout: PLAN_TIMEOUT,
             });
@@ -246,7 +258,7 @@ export async function launchWithStartupJdv(
             // Startup waits for it only up to INSTALL_TIMEOUT.
             installing = runToCompletion(r, workerArgs('install'), {
                 cwd: config.directory,
-                env: { ...process.env, _R_INSTALL_PACKAGES_ELAPSED_TIMEOUT_: '240s' },
+                env: { ...workerEnv, _R_INSTALL_PACKAGES_ELAPSED_TIMEOUT_: '240s' },
             }).then(
                 () => true,
                 (error: unknown) => {

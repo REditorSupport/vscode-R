@@ -341,7 +341,22 @@ local({
   )
   unconfigured <- run_worker("plan", unconfigured_file)
   stopifnot(unconfigured$status != 0L, any(grepl("placeholder", unconfigured$output, fixed = TRUE)))
-  planned <- run_worker("plan")
+  # A site library that the session excluded must not satisfy the plan. The
+  # extension points R_LIBS_SITE at a missing directory to leave it out.
+  site_library <- file.path(root, "site-library")
+  dir.create(site_library)
+  utils::install.packages("jdv", lib = site_library, repos = repo, type = "source", quiet = TRUE)
+  with_site_library <- function(value, code) {
+    previous <- Sys.getenv("R_LIBS_SITE", unset = NA_character_)
+    Sys.setenv(R_LIBS_SITE = value)
+    on.exit(
+      if (is.na(previous)) Sys.unsetenv("R_LIBS_SITE") else Sys.setenv(R_LIBS_SITE = previous)
+    )
+    code
+  }
+  with_site <- with_site_library(site_library, run_worker("plan"))
+  stopifnot(identical(with_site$status, 0L), !any(grepl("^version=", with_site$output)))
+  planned <- with_site_library(file.path(root, "no-site-library"), run_worker("plan"))
   stopifnot(identical(planned$status, 0L))
   planned <- planned$output
   version <- utils::URLdecode(sub("^version=", "", grep("^version=", planned, value = TRUE)))
