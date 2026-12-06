@@ -3594,6 +3594,8 @@ cat("\n")`;
         const table = JSON.parse(Buffer.from(custom.data).toString()) as Record<string, unknown>;
         assert.strictEqual(table.totalRows, 832976871);
         assert.strictEqual(table.sourceRows, 832976871);
+        // The saved preview keeps raw cell values; the live grid returns display strings.
+        assert.strictEqual((table.rows as Record<string, unknown>[])[0]['1'], 1);
         assert.ok(typeof table.handleId === 'string');
         const file = path.join(root, 'large-preview.html');
         const saved = sinon.stub(vscode.window, 'showSaveDialog').resolves(vscode.Uri.file(file));
@@ -3630,13 +3632,13 @@ cat("\n")`;
                 });
                 const response = replies.lastCall.args[0] as {
                     requestId: number;
-                    result: { startRow: number; live: boolean; rows: Record<string, number>[] };
+                    result: { startRow: number; live: boolean; rows: Record<string, string>[] };
                     error?: string;
                 };
                 assert.strictEqual(response.error, undefined);
                 assert.strictEqual(response.requestId, 77);
                 assert.strictEqual(response.result.live, true);
-                assert.strictEqual(response.result.rows[10]['1'], 832976871);
+                assert.strictEqual(response.result.rows[10]['1'], '832976871');
                 assert.strictEqual(
                     notebook
                         .cellAt(index)

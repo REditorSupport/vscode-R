@@ -316,11 +316,20 @@ suite('Workspace Viewer', () => {
     test('Workspace explains why neither root nor nested items can open without jdv', async () => {
         session.updateSessionWorkspace(first, data('nested'));
         const request = sandbox.stub().resolves({
-            children: [{ str: '$ table', viewable: true, selector: { kind: 'index', value: 1 } }],
+            children: [
+                {
+                    str: '$ table',
+                    type: 'list',
+                    has_children: false,
+                    viewable: true,
+                    selector: { kind: 'index', value: 1 },
+                },
+            ],
         });
         first.requester = request;
         const node = (await envNodes())[0];
         const [child] = await provider.getChildren(node);
+        assert.ok(child);
         request.resetHistory();
         const warning = sandbox.stub(vscode.window, 'showWarningMessage').resolves(undefined);
         await workspace.viewItem(node);
