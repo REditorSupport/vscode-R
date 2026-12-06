@@ -3,7 +3,7 @@ import { tableDisplayValue } from './tableFormatting';
 const rerun =
     'This output was saved in an older format. Run this cell again to display it in the current data viewer.';
 
-export function escape(value: string): string {
+function escape(value: string): string {
     return value.replace(/[&<>"']/g, (character) => {
         switch (character) {
             case '&':
@@ -89,7 +89,12 @@ export function migrateSavedViewerOutput(
                     (child) =>
                         `<li>${escape(child.label)}${typeof child.str === 'string' ? ' ' + escape(child.str) : ''}</li>`,
                 )
-                .join('')}</ul>`;
+                .join('')}</ul>${
+                // Older versions saved one page of entries and where the next one starts.
+                typeof display.next_start === 'number'
+                    ? `<p>Saved preview: first ${children.length} entries. Run this cell again to see the rest.</p>`
+                    : ''
+            }`;
         }
     }
     if (html && printed !== undefined) {

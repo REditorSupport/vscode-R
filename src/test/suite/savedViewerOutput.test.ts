@@ -70,7 +70,7 @@ suite('Saved Interactive output migration', () => {
             saved,
         );
     });
-    test('keeps saved values and the original plain-text fallback across a resave', () => {
+    test('keeps saved values and every original representation across a resave', () => {
         const serializer = new InteractiveSerializer();
         const encode = (text: string) => Buffer.from(text).toString('base64');
         const output = (custom: string, text: string) => ({
@@ -79,6 +79,14 @@ suite('Saved Interactive output migration', () => {
                 { mime: 'text/plain', data: encode(text) },
             ],
         });
+        const table = JSON.stringify({
+            kind: 'table',
+            columns: [{ field: 'x', headerName: 'x' }],
+            formattedColumns: { x: ['3.142'] },
+            rows: [{ x: 3.14159265358979 }],
+        });
+        const html = { mime: 'text/html', data: encode('<b>original</b>') };
+        const plain = { mime: 'text/plain', data: encode('fallback') };
         const stale =
             '  x\n1 3.142\n[Snapshot: first 1 of 2 rows. Open Data viewer for the full table.]\n';
         const input = Buffer.from(
@@ -113,6 +121,17 @@ suite('Saved Interactive output migration', () => {
                                 JSON.stringify({ kind: 'list', printedText: 'R printed <list>' }),
                                 'Different fallback',
                             ),
+                            // An existing HTML alternative, before or after the legacy item.
+                            { items: [{ mime: DISPLAY_MIME, data: encode(table) }, html, plain] },
+                            { items: [html, { mime: DISPLAY_MIME, data: encode(table) }, plain] },
+                            output(
+                                JSON.stringify({
+                                    kind: 'list',
+                                    children: [{ label: 'a' }],
+                                    next_start: 2,
+                                }),
+                                'list fallback',
+                            ),
                         ],
                     },
                 ],
@@ -121,29 +140,58 @@ suite('Saved Interactive output migration', () => {
         const resaved = serializer.deserializeNotebook(
             serializer.serializeNotebook(serializer.deserializeNotebook(input)),
         );
-        const texts = (index: number) =>
-            resaved.cells[0].outputs![index].items.map((item) => ({
-                mime: item.mime,
-                text: Buffer.from(item.data).toString(),
-            }));
-        assert.match(texts(0)[0].text, /<td data-raw-value="3.14159265358979">3\.142<\/td>/);
-        assert.deepStrictEqual(texts(0)[1], {
-            mime: 'text/plain',
-            text: '1 rows\n[{"x": 3.14159265358979}]',
-        });
-        assert.deepStrictEqual(texts(1), [{ mime: 'text/plain', text: 'R output that survived' }]);
-        assert.deepStrictEqual(
-            texts(2).filter((item) => item.mime === 'text/plain'),
-            [
-                {
-                    mime: 'text/plain',
-                    text: '  x\n1 3.142\n[Snapshot: first 1 of 2 rows. Run this cell again to browse the full table.]\n',
-                },
-            ],
+        const outputs = resaved.cells[0].outputs!.map((output) =>
+            output.items.map((item) => [item.mime, Buffer.from(item.data).toString()]),
         );
-        assert.deepStrictEqual(texts(3), [
-            { mime: 'text/html', text: '<pre>R printed &lt;list&gt;</pre>' },
-            { mime: 'text/plain', text: 'Different fallback' },
+        const preview = 'Saved data preview. Run the cell again to explore the data.';
+        const converted = outputs[0][0][1];
+        assert.match(converted, /<td data-raw-value="3.14159265358979">3\.142<\/td>/);
+        assert.deepStrictEqual(outputs, [
+            [
+                ['text/html', converted],
+                ['text/plain', preview],
+            ],
+            [['text/plain', '1 rows\n[{"x": 3.14159265358979}]']],
+            [
+                [
+                    'text/plain',
+                    'This saved output could not be read. Run this cell again to recreate it.',
+                ],
+            ],
+            [['text/plain', 'R output that survived']],
+            // The printout replaces only the identical original fallback.
+            [
+                [
+                    'text/plain',
+                    '  x\n1 3.142\n[Snapshot: first 1 of 2 rows. Run this cell again to browse the full table.]\n',
+                ],
+            ],
+            [['text/plain', 'R printed <list>']],
+            [['text/plain', 'Different fallback']],
+            [
+                ['text/html', converted],
+                ['text/plain', preview],
+            ],
+            [
+                ['text/html', '<b>original</b>'],
+                ['text/plain', 'fallback'],
+            ],
+            [
+                ['text/html', converted],
+                ['text/plain', preview],
+            ],
+            [
+                ['text/html', '<b>original</b>'],
+                ['text/plain', 'fallback'],
+            ],
+            [
+                [
+                    'text/html',
+                    '<ul><li>a</li></ul><p>Saved preview: first 1 entries. Run this cell again to see the rest.</p>',
+                ],
+                ['text/plain', preview],
+            ],
+            [['text/plain', 'list fallback']],
         ]);
     });
 });
