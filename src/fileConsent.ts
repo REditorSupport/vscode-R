@@ -136,6 +136,11 @@ export class FileConsentService<Request> {
     /**
      * Whether the service still runs and R still waits for this exact request.
      * R removes the request file when it stops waiting, for example on expiry.
+     *
+     * TODO: An R process killed by a signal (for example SIGHUP when its
+     * terminal closes) leaves the file behind, so an answer to its prompt can
+     * still save Don't ask again. Tie a request to its R process, or decide
+     * that Don't ask again is a vscode-R preference independent of the request.
      */
     private isCurrent(id: string, expectedContent: string): boolean {
         if (this.stopped || !this.options.isEnabled()) {
