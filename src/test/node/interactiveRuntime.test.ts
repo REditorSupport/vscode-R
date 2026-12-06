@@ -204,7 +204,8 @@ suite('Interactive real R runtime', function () {
 
     test('prepares optional jdv before worker bootstrap', () => {
         assert.ok(startupJdvEnvironment);
-        const lines = startupJdvEnvironment.split('\n');
+        // R writes text files with CRLF line endings on Windows.
+        const lines = startupJdvEnvironment.split(/\r?\n/);
         assert.ok(lines.includes(`pid=${manifest.rPid}`));
         assert.ok(lines.some((line) => line.startsWith('libraries=')));
     });
