@@ -1078,6 +1078,27 @@ export class InteractiveManager
         }</body></html>`;
     }
 
+    /** The table or list view chosen for a saved output, or the configured default. */
+    private outputView(
+        view: InteractiveView,
+        generation: unknown,
+        data: Record<string, unknown>,
+    ): { listView?: unknown; tableView?: unknown } {
+        const preference = this.outputViews.get(
+            `${view.client.manifest.id}:${String(generation)}:${String(data.displayId)}`,
+        );
+        if (data.kind === 'list') {
+            return { listView: preference?.listView ?? 'list' };
+        }
+        if (data.kind === 'table') {
+            return {
+                tableView:
+                    preference?.tableView ?? util.config().get('interactive.tableView', 'table'),
+            };
+        }
+        return {};
+    }
+
     private defaultExportUri(view: InteractiveView, suffix: string): vscode.Uri {
         const name =
             view.client.manifest.label
@@ -2386,17 +2407,7 @@ export class InteractiveManager
                     connected: view.client.connected,
                     running: !['exited', 'stopping'].includes(view.client.manifest.status),
                 };
-                const preference = this.outputViews.get(
-                    `${view.client.manifest.id}:${cell.generation}:${String(data.displayId)}`,
-                );
-                if (data.kind === 'list') {
-                    display.listView = preference?.listView ?? 'list';
-                }
-                if (data.kind === 'table') {
-                    display.tableView =
-                        preference?.tableView ??
-                        util.config().get('interactive.tableView', 'table');
-                }
+                Object.assign(display, this.outputView(view, cell.generation, data));
                 const migrated = savedViewerItems(display);
                 if (migrated) {
                     outputs.push(new vscode.NotebookCellOutput(migrated));
@@ -3620,7 +3631,11 @@ export class InteractiveManager
                 sections.push(`<section><pre><code>${escapeXml(cell.record.code)}</code></pre>`);
                 for (const output of cell.outputs) {
                     const data = output.data;
-                    const migrated = migrateSavedViewerOutput(data);
+                    // The same view the restored cell shows.
+                    const migrated = migrateSavedViewerOutput({
+                        ...data,
+                        ...this.outputView(view, cell.generation, data),
+                    });
                     if (migrated) {
                         sections.push(migrated.html ?? `<pre>${escapeXml(migrated.text)}</pre>`);
                     } else if (data.svg || data.asset) {
