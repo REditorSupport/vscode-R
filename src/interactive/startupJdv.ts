@@ -3,7 +3,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as http from 'http';
-import { execFile } from 'child_process';
+import { execFile, spawn } from 'child_process';
 import { randomUUID } from 'crypto';
 import { promisify } from 'util';
 import { canPromptForStartupJdv, confirmStartupJdv } from '../toolConsentAdapter';
@@ -18,6 +18,34 @@ const PLAN_TIMEOUT = 30_000;
 const CONSENT_TIMEOUT = 180_000;
 const INSTALL_TIMEOUT = 300_000;
 export const STARTUP_WITH_JDV_TIMEOUT = PLAN_TIMEOUT + CONSENT_TIMEOUT + INSTALL_TIMEOUT + 90_000;
+
+/**
+ * Run a process to completion without a buffer limit that could kill it: an
+ * installer may hold the shared tool library lock. Only the end of stderr is
+ * kept for the error message.
+ */
+function runToCompletion(
+    command: string,
+    args: string[],
+    options: { cwd?: string; env: NodeJS.ProcessEnv },
+): Promise<void> {
+    return new Promise((resolve, reject) => {
+        const child = spawn(command, args, { ...options, stdio: ['ignore', 'ignore', 'pipe'] });
+        let stderr = '';
+        child.stderr.setEncoding('utf8');
+        child.stderr.on('data', (chunk: string) => {
+            stderr = (stderr + chunk).slice(-8192);
+        });
+        child.once('error', reject);
+        child.once('close', (code, signal) => {
+            if (code === 0) {
+                resolve();
+            } else {
+                reject(new Error(`R exited with ${signal ?? `status ${code}`}: ${stderr.trim()}`));
+            }
+        });
+    });
+}
 
 /** Hide user information, such as a token, in URLs quoted by an error. */
 export function redactUrlCredentials(text: string): string {
@@ -161,7 +189,15 @@ export async function launchWithStartupJdv(
                         id: 'startup',
                         runtime: runtime.runtime,
                         policy: 'once',
-                        packages: [{ ...plan, name: 'jdv', minimumVersion }],
+                        // The installer keeps the planned URL; the prompt hides credentials.
+                        packages: [
+                            {
+                                ...plan,
+                                repository: redactUrlCredentials(plan.repository),
+                                name: 'jdv',
+                                minimumVersion,
+                            },
+                        ],
                     },
                     context.globalState,
                     consent,
@@ -180,7 +216,7 @@ export async function launchWithStartupJdv(
             // Once approved, the installer is never killed: it holds the shared
             // tool library lock, and R's elapsed-time limit ends a stalled build.
             // Startup waits for it only up to INSTALL_TIMEOUT.
-            installing = run(r, workerArgs('install'), {
+            installing = runToCompletion(r, workerArgs('install'), {
                 cwd: config.directory,
                 env: { ...process.env, _R_INSTALL_PACKAGES_ELAPSED_TIMEOUT_: '240s' },
             }).then(
