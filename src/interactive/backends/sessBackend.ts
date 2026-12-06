@@ -82,6 +82,9 @@ export class SessBackend implements SessionBackend {
             inspectionDeadline: options.ownership === 'managed',
             interrupt: true,
             jgd: false,
+            // Settled when R is ready. Always reported, so that clients can
+            // tell an agent from an earlier release, which omits it.
+            jdv: false,
             plotResize: false,
             restart: options.ownership === 'managed',
         };

@@ -135,7 +135,11 @@ export class Session {
     }
     public label?: string;
     public workspaceUnavailable?: string;
-    public jdv = false;
+    /**
+     * Whether R loaded a compatible jdv; undefined for an R Interactive
+     * session whose agent predates this capability.
+     */
+    public jdv: boolean | undefined = false;
     public execute?: (code: string) => Promise<void>;
     public rPath?: string;
     public libraryPaths?: string[];

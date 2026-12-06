@@ -1826,7 +1826,7 @@ export class InteractiveManager
         target.processExited = manifest.status === 'exited';
         target.rPath = manifest.rPath;
         target.libraryPaths = manifest.libraryPaths;
-        target.jdv = manifest.capabilities.jdv === true;
+        target.jdv = manifest.capabilities.jdv;
         target.label = manifest.label;
         target.execute = async (code) => {
             const view = [...this.views.values()].find((item) => item.target === target);
@@ -1929,7 +1929,7 @@ export class InteractiveManager
         view.target.processExited = snapshot.manifest.status === 'exited';
         view.target.rPath = snapshot.manifest.rPath;
         view.target.libraryPaths = snapshot.manifest.libraryPaths;
-        view.target.jdv = snapshot.manifest.capabilities.jdv === true;
+        view.target.jdv = snapshot.manifest.capabilities.jdv;
         view.base = snapshot.manifest.assetBase
             ? (
                   await vscode.env.asExternalUri(vscode.Uri.parse(snapshot.manifest.assetBase))
@@ -2179,7 +2179,7 @@ export class InteractiveManager
                     string,
                     boolean
                 >;
-                view.target.jdv = view.client.manifest.capabilities.jdv === true;
+                view.target.jdv = view.client.manifest.capabilities.jdv;
             }
             if (typeof event.data.rPath === 'string') {
                 view.client.manifest.rPath = event.data.rPath;
@@ -3472,7 +3472,7 @@ export class InteractiveManager
             target.processExited = snapshot.manifest.status === 'exited';
             target.rPath = snapshot.manifest.rPath;
             target.libraryPaths = snapshot.manifest.libraryPaths;
-            target.jdv = snapshot.manifest.capabilities.jdv === true;
+            target.jdv = snapshot.manifest.capabilities.jdv;
             view.prompts.clear();
             if (snapshot.workspace) {
                 target.workspaceData = snapshot.workspace as unknown as session.WorkspaceData;

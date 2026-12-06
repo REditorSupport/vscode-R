@@ -331,6 +331,15 @@ suite('Workspace Viewer', () => {
         sinon.assert.alwaysCalledWithMatch(warning, sinon.match(/compatible jdv is unavailable/));
     });
 
+    test('Workspace asks to restart an Interactive session whose agent predates jdv', async () => {
+        first.jdv = undefined;
+        session.updateSessionWorkspace(first, data('table'));
+        const warning = sandbox.stub(vscode.window, 'showWarningMessage').resolves(undefined);
+        await workspace.viewItem((await envNodes())[0]);
+        sinon.assert.notCalled(first.execute as sinon.SinonStub);
+        sinon.assert.calledOnceWithMatch(warning, sinon.match(/earlier version of vscode-R/));
+    });
+
     test('nested View keeps the originating session after focus changes', async () => {
         first.jdv = true;
         session.updateSessionWorkspace(first, data('nested'));
