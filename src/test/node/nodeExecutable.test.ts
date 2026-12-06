@@ -101,11 +101,11 @@ suite('Interactive Node runtime', () => {
         const runtime = { executable, electron: true };
         const script = (version: string): string =>
             `#!/bin/sh\n[ "$ELECTRON_RUN_AS_NODE" = 1 ] && [ "$1" = -p ] && [ "$2" = process.versions.node ] || exit 1\nprintf '${version}\\n'\n`;
-        fs.writeFileSync(executable, script('24.0.0'), { mode: 0o700 });
+        fs.writeFileSync(executable, script('22.0.0'), { mode: 0o700 });
         assert.deepStrictEqual(await prepareNodeRuntime(root, runtime), runtime);
-        for (const version of ['16.0.0', 'not node']) {
+        for (const version of ['20.19.0', 'not node']) {
             fs.writeFileSync(executable, script(version));
-            await assert.rejects(prepareNodeRuntime(root, runtime), /requires Node.js 18 or newer/);
+            await assert.rejects(prepareNodeRuntime(root, runtime), /requires Node.js 22 or newer/);
         }
     });
     test('validates explicit standalone Node without Electron mode and reports how to repair an override', async function () {
@@ -121,11 +121,11 @@ suite('Interactive Node runtime', () => {
             executable,
             electron: false,
         });
-        for (const version of ['16.0.0', 'not node']) {
+        for (const version of ['20.19.0', 'not node']) {
             fs.writeFileSync(executable, script(version));
             await assert.rejects(
                 prepareNodeRuntime(root, runtime),
-                /requires Node.js 18 or newer.*r\.interactive\.nodePath/,
+                /requires Node.js 22 or newer.*r\.interactive\.nodePath/,
             );
         }
         fs.unlinkSync(executable);

@@ -84,7 +84,7 @@ async function main() {
         bundle: true,
         format: 'cjs',
         platform: 'node',
-        target: 'node18',
+        target: 'node22',
         outfile: 'dist/interactive-agent.js',
         sourcemap: !production,
         logLevel: 'info',
