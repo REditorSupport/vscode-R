@@ -1,0 +1,62 @@
+import * as assert from 'assert';
+import { DISPLAY_MIME, InteractiveSerializer } from '../../interactive/notebook';
+
+suite('Saved Interactive output migration', () => {
+    test('converts legacy previews item by item and saves the migrated output', () => {
+        const serializer = new InteractiveSerializer();
+        const output = (data: unknown) => ({
+            items: [
+                { mime: DISPLAY_MIME, data: Buffer.from(JSON.stringify(data)).toString('base64') },
+            ],
+        });
+        const input = Buffer.from(
+            JSON.stringify({
+                version: 1,
+                cells: [
+                    {
+                        kind: 2,
+                        value: 'x',
+                        language: 'r',
+                        metadata: {},
+                        outputs: [
+                            output({
+                                kind: 'table',
+                                viewId: 'old-table',
+                                sourceRows: 100,
+                                columns: [{ field: 'a', headerName: '<Column>' }],
+                                formattedColumns: { a: ['1.20'] },
+                                rows: [{ a: 1.2 }],
+                            }),
+                            output({
+                                kind: 'list',
+                                viewId: 'old-list',
+                                children: [{ label: '<name>', str: 'List of 2' }],
+                            }),
+                            output({ kind: 'list', listView: 'text', printedText: 'R output' }),
+                            output({ kind: 'table', viewId: 'missing' }),
+                            output({ kind: 'table', handleId: 'modern', rows: [] }),
+                        ],
+                    },
+                ],
+            }),
+        );
+        const migrated = serializer.deserializeNotebook(input);
+        const read = (index: number) =>
+            Buffer.from(migrated.cells[0].outputs![index].items[0].data).toString();
+        assert.match(read(0), /first 1 of 100 rows/);
+        assert.match(read(0), /&lt;Column&gt;[\s\S]*<td>1\.20<\/td>/);
+        assert.match(read(1), /<li>&lt;name&gt; List of 2<\/li>/);
+        assert.strictEqual(read(2), 'R output');
+        assert.match(read(3), /Run this cell again/);
+        assert.deepStrictEqual(JSON.parse(read(4)) as unknown, {
+            kind: 'table',
+            handleId: 'modern',
+            rows: [],
+        });
+        const saved = serializer.serializeNotebook(migrated);
+        assert.deepStrictEqual(
+            serializer.serializeNotebook(serializer.deserializeNotebook(saved)),
+            saved,
+        );
+    });
+});

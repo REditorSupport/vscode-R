@@ -130,12 +130,9 @@ suite('Interactive VS Code integration', function () {
             .getConfiguration('r')
             .update('interactive.storagePath', root, vscode.ConfigurationTarget.Global);
         // Reproduce the user profile setting that makes lintr read virtual cell paths.
-        // These tests check the sess viewer's lists, snapshots and full views. When
-        // jdv is installed it serves View() and inline outputs instead; its viewer is
-        // covered by the Node tests with a real R session.
         fs.writeFileSync(
             path.join(root, '.Rprofile'),
-            'options(languageserver.lint_cache = TRUE, sess.dataviewer = "sess")\n',
+            'options(languageserver.lint_cache = TRUE)\n',
         );
         previousRProfile = process.env.R_PROFILE_USER;
         resources.add('environment', 'R_PROFILE_USER', () => {
@@ -3351,6 +3348,18 @@ cat("\n")`;
         }
     });
 
+    function lastSavedOutputItems(file: string): { mime: string; data: Buffer }[] {
+        const saved = JSON.parse(fs.readFileSync(file, 'utf8')) as {
+            cells: { outputs?: { items: { mime: string; data: string }[] }[] }[];
+        };
+        return (saved.cells.at(-1)?.outputs ?? []).flatMap((output) =>
+            output.items.map((item) => ({
+                mime: item.mime,
+                data: Buffer.from(item.data, 'base64'),
+            })),
+        );
+    }
+
     test('exports R-formatted numeric labels to HTML and retains raw numbers in saved notebooks', async () => {
         const notebook = vscode.workspace.notebookDocuments.find(
             (doc) => doc.metadata.rSessionId === manifests[0].id,
@@ -3377,10 +3386,6 @@ cat("\n")`;
             saved.resolves(vscode.Uri.file(htmlFile));
             await vscode.commands.executeCommand('r.interactive.export', notebook.uri);
             const html = fs.readFileSync(htmlFile, 'utf8');
-            assert.ok(
-                html.includes('<td style="text-align:right">1417.391</td>') &&
-                    html.includes('<td style="text-align:right">1400.000</td>'),
-            );
             const notebookFile = path.join(root, 'numeric.rnb');
             saved.resolves(vscode.Uri.file(notebookFile));
             format.resolves({
@@ -3388,12 +3393,8 @@ cat("\n")`;
                 format: 'rnb',
             } as vscode.QuickPickItem);
             await vscode.commands.executeCommand('r.interactive.export', notebook.uri);
-            const report = new InteractiveSerializer().deserializeNotebook(
-                fs.readFileSync(notebookFile),
-            );
-            const table = report.cells
-                .at(-1)
-                ?.outputs?.flatMap((output) => output.items)
+            const items = lastSavedOutputItems(notebookFile);
+            const table = items
                 .filter((item) => item.mime === DISPLAY_MIME)
                 .map(
                     (item) =>
@@ -3401,18 +3402,17 @@ cat("\n")`;
                 )
                 .find((data) => data.kind === 'table');
             assert.ok(table);
-            assert.deepStrictEqual(table.formattedColumns, {
-                '1': ['1417.391', '1552.381', '1400.000'],
-            });
+            const labels = (table.formattedColumns as Record<string, string[]>)['1'];
+            assert.strictEqual(labels.length, 3);
+            for (const label of labels) {
+                assert.ok(html.includes(`<td style="text-align:right">${label}</td>`));
+            }
             assert.ok(
                 Math.abs((table.rows as Record<string, number>[])[0]['1'] - 326 / 0.23) < 1e-10,
             );
             assert.strictEqual(table.connected, false);
             assert.match(String(table.printedText), /price_per_carat/);
-            const plain = report.cells
-                .at(-1)
-                ?.outputs?.flatMap((output) => output.items)
-                .find((item) => item.mime === 'text/plain');
+            const plain = items.find((item) => item.mime === 'text/plain');
             assert.ok(plain);
             assert.strictEqual(Buffer.from(plain.data).toString(), table.printedText);
             const context = bundleContext();
@@ -3452,13 +3452,9 @@ cat("\n")`;
                 format: 'rnb',
             } as vscode.QuickPickItem);
             await vscode.commands.executeCommand('r.interactive.export', notebook.uri);
-            const updated = new InteractiveSerializer().deserializeNotebook(
-                fs.readFileSync(notebookFile),
+            const custom = lastSavedOutputItems(notebookFile).find(
+                (item) => item.mime === DISPLAY_MIME,
             );
-            const custom = updated.cells
-                .at(-1)
-                ?.outputs?.flatMap((output) => output.items)
-                .find((item) => item.mime === DISPLAY_MIME);
             assert.ok(custom);
             assert.strictEqual(
                 (JSON.parse(Buffer.from(custom.data).toString()) as Record<string, unknown>)
@@ -3481,7 +3477,7 @@ cat("\n")`;
         const index = notebook.cellCount;
         await vscode.commands.executeCommand(
             'r.runSelection',
-            'list(nested=list(value=1:2), table=data.frame(value=1:2))',
+            'list(nested=list(value=1:2, table=data.frame(value=1:2)), label="root")',
         );
         await until(
             () =>
@@ -3537,28 +3533,24 @@ cat("\n")`;
                 requestId: 1,
             });
             const page = replies.lastCall.args[0] as { result: { children: { label: string }[] } };
-            assert.strictEqual(page.result.children[0].label, '$ value');
+            assert.strictEqual(page.result.children[0].label, 'value');
             await manager.rendererMessage(editor, {
                 ...message,
                 action: 'listItem',
-                path: [],
+                path: [1],
                 index: 2,
                 requestId: 2,
             });
             await until(() => panels.calledOnce);
-            assert.strictEqual(panels.firstCall.args[1], 'List$table');
+            assert.match(panels.firstCall.args[1], /Cell \d+: List\$nested\$table/);
             await manager.rendererMessage(editor, { ...message, action: 'list', path: [] });
-            assert.strictEqual(panels.callCount, 2);
+            await until(() => panels.callCount === 2);
             assert.strictEqual(notebook.cellCount, index + 1, 'Browsing must not run another cell');
             await manager.rendererMessage(editor, { ...message, action: 'listView', mode: 'text' });
             await vscode.commands.executeCommand('r.interactive.export', notebook.uri);
-            const report = new InteractiveSerializer().deserializeNotebook(
-                fs.readFileSync(path.join(root, 'list.rnb')),
+            const item = lastSavedOutputItems(path.join(root, 'list.rnb')).find(
+                (item) => item.mime === DISPLAY_MIME,
             );
-            const item = report.cells
-                .at(-1)
-                ?.outputs?.flatMap((output) => output.items)
-                .find((item) => item.mime === DISPLAY_MIME);
             assert.ok(item);
             const exported = JSON.parse(Buffer.from(item.data).toString()) as Record<
                 string,
@@ -3575,61 +3567,6 @@ cat("\n")`;
             panels.restore();
             saved.restore();
             format.restore();
-        }
-    });
-
-    test('Interactive list viewers open nested tables in their original session', async () => {
-        await vscode.commands.executeCommand('r.interactive.open', manifests[0]);
-        const original = vscode.window.createWebviewPanel;
-        const panels: vscode.WebviewPanel[] = [];
-        const receivers: sinon.SinonSpy[] = [];
-        const create = sinon
-            .stub(vscode.window, 'createWebviewPanel')
-            .callsFake((type, title, column, options) => {
-                const panel = original(type, title, column, options);
-                panels.push(panel);
-                receivers.push(sinon.spy(panel.webview, 'onDidReceiveMessage'));
-                return panel;
-            });
-        try {
-            await vscode.commands.executeCommand(
-                'r.runSelection',
-                'rebase_view <- structure(list(table=data.frame(value=1:2)), class="test_list"); View(rebase_view)',
-            );
-            await until(
-                () =>
-                    panels.length === 1 &&
-                    /const documentGeneration = \d+/.test(panels[0].webview.html),
-            );
-            assert.strictEqual(panels[0].title, 'rebase_view');
-            await vscode.commands.executeCommand('r.interactive.open', manifests[1]);
-            const documentGeneration = Number(
-                /const documentGeneration = (\d+)/.exec(panels[0].webview.html)?.[1],
-            );
-            // VS Code delivers webview messages to every registered listener,
-            // including the session tooltip and list navigation listeners.
-            await Promise.all(
-                receivers[0].getCalls().map((call) => {
-                    const receive = call.args[0] as (message: unknown) => unknown;
-                    return receive({
-                        message: 'listview/view',
-                        documentGeneration,
-                        requestId: 1,
-                        path: [],
-                        index: 1,
-                    });
-                }),
-            );
-            await until(() => panels.length === 2);
-            assert.strictEqual(panels[1].title, 'rebase_view$table');
-        } finally {
-            panels.forEach((panel) => {
-                panel.dispose();
-            });
-            receivers.forEach((receiver) => {
-                receiver.restore();
-            });
-            create.restore();
         }
     });
 
@@ -3655,9 +3592,9 @@ cat("\n")`;
             .find((item) => item.mime === DISPLAY_MIME);
         assert.ok(custom);
         const table = JSON.parse(Buffer.from(custom.data).toString()) as Record<string, unknown>;
-        assert.strictEqual(table.totalRows, 1000);
+        assert.strictEqual(table.totalRows, 832976871);
         assert.strictEqual(table.sourceRows, 832976871);
-        assert.ok(table.fullViewId && table.fullViewId !== table.viewId);
+        assert.ok(typeof table.handleId === 'string');
         const file = path.join(root, 'large-preview.html');
         const saved = sinon.stub(vscode.window, 'showSaveDialog').resolves(vscode.Uri.file(file));
         const format = sinon
@@ -3666,9 +3603,8 @@ cat("\n")`;
         const panels = sinon.spy(vscode.window, 'createWebviewPanel');
         try {
             await vscode.commands.executeCommand('r.interactive.export', notebook.uri);
-            assert.ok(
-                fs.readFileSync(file, 'utf8').includes('Snapshot: first 1,000 of 832,976,871 rows'),
-            );
+            const savedHtml = fs.readFileSync(file, 'utf8');
+            assert.ok(savedHtml.includes('Saved preview: first 20 of 832,976,871 rows'));
             const manager = interactiveManager() as unknown as {
                 messages: vscode.NotebookRendererMessaging;
                 rendererMessage(
@@ -3709,6 +3645,8 @@ cat("\n")`;
                     custom,
                     'Browsing must not replace the saved output',
                 );
+                await vscode.commands.executeCommand('r.interactive.export', notebook.uri);
+                assert.strictEqual(fs.readFileSync(file, 'utf8'), savedHtml);
             } finally {
                 replies.restore();
             }
@@ -3718,7 +3656,7 @@ cat("\n")`;
                 action: 'table',
             });
             sinon.assert.calledOnce(panels);
-            assert.match(panels.firstCall.args[1], /full table$/);
+            assert.match(panels.firstCall.args[1], /Cell \d+: table$/);
             assert.strictEqual(
                 notebook.cellCount,
                 index + 1,

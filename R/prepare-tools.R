@@ -183,6 +183,6 @@ vscode_r_prepare_jdv <- function(
     can_prompt,
     minimum_version,
     support = "jdv data viewer",
-    fallback = "using the existing data viewer"
+    fallback = "using R’s standard View function if jdv is unavailable"
   )
 }

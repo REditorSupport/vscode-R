@@ -65,7 +65,7 @@ export function createInlineTable(
     let error = '';
     const available =
         original.connected !== false && original.archived !== true && original.running !== false;
-    const hasFull = !!original.fullViewId || !!original.handleId;
+    const hasFull = typeof original.handleId === 'string';
     const columns = (): TableColumn[] => (state.data.columns ?? []) as TableColumn[];
     const count = (): number =>
         !state.live && hasFull && !state.sort.length && !Object.keys(state.filters).length
@@ -118,7 +118,7 @@ export function createInlineTable(
         const live =
             hasFull &&
             (state.live ||
-                start + pageSize > Number(original.totalRows) ||
+                start + pageSize > (Array.isArray(original.rows) ? original.rows.length : 0) ||
                 sort.length > 0 ||
                 Object.keys(filters).length > 0);
         const offset = changedQuery ? 0 : tablePage(count(), start, pageSize).start;
@@ -483,7 +483,7 @@ export function createInlineTable(
                 ? `Rows ${state.start + 1}–${state.start + shown} of ${count().toLocaleString('en-US')}`
                 : 'No matching rows';
         if (textMode) {
-            label = [label, tableSnapshotSummary(original)].filter(Boolean).join(' · ');
+            label = [label, original.printedScope].filter(Boolean).join(' · ');
         } else {
             label = [
                 label,

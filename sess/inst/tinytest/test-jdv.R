@@ -1,4 +1,15 @@
 # View() uses jdv over a persistent connection to the viewer host when jdv is installed.
+local({
+  show <- sess:::.jdv_show
+  environment(show) <- list2env(list(
+    requireNamespace = function(package, quietly = FALSE) FALSE
+  ), parent = environment(show))
+  expect_error(
+    show(structure(list(), class = "ArrowTabular"), "Arrow data"),
+    "Install nanoarrow in a library visible to this R session"
+  )
+})
+
 if (!requireNamespace("jdv", quietly = TRUE)) {
   exit_file("jdv is not installed")
 }
@@ -44,7 +55,6 @@ local({
   if (is.null(runtime$latest_plot_path)) {
     runtime$latest_plot_path <- tempfile(fileext = ".png")
   }
-  options(sess.dataviewer = NULL)
   sess:::runtime_start(use_rstudioapi = FALSE, plot_backend = "standard")
 
   set_address <- function(address) {
@@ -55,10 +65,6 @@ local({
     messages <- strsplit(processx::conn_read_chars(peer), "\n", fixed = TRUE)[[1L]]
     lapply(messages[nzchar(messages)], jsonlite::fromJSON, simplifyVector = FALSE)
   }
-  used_sess_viewer <- function(messages = read_messages()) {
-    any(vapply(messages, function(message) identical(message$method, "dataview"), logical(1L)))
-  }
-
   sample <- data.frame(x = c(2, 1, NA), y = c("b", "a", "c"))
 
   # Only sources with an inexpensive, known row count get a hint. Readers and
@@ -98,14 +104,6 @@ local({
     expect_null(sess:::.jdv_arrow_nrow(nanoarrow::as_nanoarrow_array_stream(sample)))
   }
 
-  # The opt-out keeps the sess data viewer.
-  options(sess.dataviewer = "sess")
-  set_address("tcp://127.0.0.1:1")
-  expect_false(sess:::.jdv_connect())
-  utils::View(sample)
-  expect_true(used_sess_viewer())
-  options(sess.dataviewer = NULL)
-
   # Without a transport, or with an unreachable one, View() falls back and leaves jdv alone.
   set_address(NULL)
   expect_false(sess:::.jdv_connect())
@@ -113,16 +111,14 @@ local({
   expect_false(sess:::.jdv_connect())
   expect_identical(jdv::jdv_connection()$state, "disconnected")
   expect_null(runtime$jdv_address)
-  utils::View(sample)
-  expect_true(used_sess_viewer())
+  expect_error(utils::View(sample), "jdv viewer")
 
   # An embedded session of another jdv user is never taken over.
   jdv::jdv_register(sample)
   expect_identical(jdv::jdv_connection()$state, "embedded")
   set_address("tcp://127.0.0.1:1")
   expect_false(sess:::.jdv_connect())
-  utils::View(sample)
-  expect_true(used_sess_viewer())
+  expect_error(utils::View(sample), "embedded viewer")
   expect_identical(jdv::jdv_connection()$state, "embedded")
   jdv::jdv_disconnect()
 
@@ -216,8 +212,7 @@ local({
     set_min_version("999.0.0")
     on.exit(set_min_version(supported_version))
     expect_false(sess:::.jdv_connect())
-    utils::View(sample)
-    expect_true(used_sess_viewer())
+    expect_error(utils::View(sample), "compatible jdv")
     expect_identical(jdv::jdv_connection()$state, "disconnected")
     expect_null(runtime$jdv_address)
   })
@@ -241,7 +236,6 @@ local({
     }
     expect_identical(length(reply), 1L)
     expect_true(isTRUE(reply[[1L]]$result))
-    expect_false(used_sess_viewer(messages))
   }
   # The first workspace view uses the address from attach.
   workspace_name <- basename(tempfile("jdv_workspace_"))
@@ -252,21 +246,16 @@ local({
   host_messages(2L)
   expect_identical(opens()[[1L]]$params$title, workspace_name)
 
-  # Navigating a legacy list to its table uses the same attach address.
-  options(sess.dataviewer = "sess")
-  legacy_list <- list(df = sample)
-  utils::View(legacy_list)
-  options(sess.dataviewer = NULL)
-  legacy_view <- Filter(function(message) identical(message$method, "dataview"), read_messages())
+  workspace_list <- paste0(workspace_name, "_list")
+  assign(workspace_list, list(df = sample), envir = .GlobalEnv)
+  on.exit(rm(list = workspace_list, envir = .GlobalEnv), add = TRUE)
   request_view(
-    "listview_navigate",
-    list(view_id = legacy_view[[1L]]$params$view_id, path = list(1L))
+    "workspace_view",
+    list(name = workspace_list, path = list(list(kind = "index", value = 1L, name = "df")))
   )
   host_messages(3L)
-  expect_identical(opens()[[2L]]$params$kind, "grid")
-
+  expect_identical(opens()[[2L]]$params$title, paste0(workspace_list, "$df"))
   utils::View(sample)
-  expect_false(used_sess_viewer())
   messages <- host_messages(4L)
   expect_identical(messages[[1L]]$method, "hello")
   expect_identical(messages[[1L]]$params$producer$name, "jdv")
@@ -330,7 +319,6 @@ local({
   tree <- opens()[[5L]]$params
   expect_identical(tree$kind, "tree")
   expect_identical(tree$title, "nested")
-  expect_false(used_sess_viewer())
 
   # Arrow data is a forward-only stream on the same connection.
   if (requireNamespace("nanoarrow", quietly = TRUE)) {

@@ -21,9 +21,7 @@ on.exit({
   env$interactive_handles <- previous$handles
   env$interactive_handle_order <- previous$order
   env$interactive_handle_seq <- previous$seq
-  options(sess.dataviewer = NULL)
 })
-options(sess.dataviewer = NULL)
 preview <- ns$.interactive_handle_preview
 request <- function(id, method, params = list()) {
   jsonlite::fromJSON(
@@ -337,19 +335,25 @@ local({
   )))
   expect_false(identical(untitled[[1L]]$view, untitled[[2L]]$view))
 
-  expect_false(ns$handle_jdv_open_viewer(list(
-    handle_id = review_preview$handleId,
-    path = list(list(type = "index", index = 99L)),
-    title = "invalid path"
-  )))
+  expect_error(
+    ns$handle_jdv_open_viewer(list(
+      handle_id = review_preview$handleId,
+      path = list(list(type = "index", index = 99L)),
+      title = "invalid path"
+    )),
+    "path"
+  )
   unlockBinding(".jdv_connect", ns)
   assign(".jdv_connect", function(address = NULL) FALSE, envir = ns)
   lockBinding(".jdv_connect", ns)
-  expect_false(ns$handle_jdv_open_viewer(list(
-    handle_id = review_preview$handleId,
-    path = list(),
-    title = "disconnected"
-  )))
+  expect_error(
+    ns$handle_jdv_open_viewer(list(
+      handle_id = review_preview$handleId,
+      path = list(),
+      title = "disconnected"
+    )),
+    "jdv viewer"
+  )
   expect_true(ns$handle_jdv_handle_close(list(handle_id = review_preview$handleId)))
   rows_after_handle_close <- request(
     "grid/rows",
@@ -380,7 +384,7 @@ expect_identical(length(env$interactive_handle_order), ns$.interactive_handle_li
 expect_error(request(ids[[1L]], "object/children"), "no longer available")
 expect_silent(request(ids[[length(ids)]], "object/children", list(path = list())))
 
-# Values jdv cannot represent, or an opt-out, leave the dataview registry in charge.
+# Values jdv cannot represent are printed by the caller.
 expect_null(preview(quote(x), "list"))
 expect_null(preview(data.frame(text = strrep("a", 300000)), "table"))
 local({
@@ -395,5 +399,3 @@ local({
   on.exit(set_min_version(supported_version))
   expect_null(preview(data.frame(a = 1), "table"))
 })
-options(sess.dataviewer = "sess")
-expect_null(preview(data.frame(a = 1), "table"))

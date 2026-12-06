@@ -1,3 +1,4 @@
+import { migrateSavedViewerOutput } from './savedViewerOutput';
 import * as vscode from 'vscode';
 
 interface SavedCell {
@@ -10,6 +11,54 @@ interface SavedCell {
 }
 
 export const DISPLAY_MIME = 'application/vnd.vscode-r.display+json';
+
+export function savedViewerItems(
+    display: Record<string, unknown>,
+): vscode.NotebookCellOutputItem[] | undefined {
+    const migrated = migrateSavedViewerOutput(display);
+    if (!migrated) {
+        return undefined;
+    }
+    const text = vscode.NotebookCellOutputItem.text(migrated.text);
+    return migrated.html
+        ? [vscode.NotebookCellOutputItem.text(migrated.html, 'text/html'), text]
+        : [text];
+}
+
+function deserializeOutputItems(
+    items: SavedCell['outputs'][number]['items'],
+): vscode.NotebookCellOutputItem[] {
+    let migrated = false;
+    const output = items.flatMap((item) => {
+        const bytes = Buffer.from(item.data, 'base64');
+        if (item.mime === DISPLAY_MIME) {
+            try {
+                const display = JSON.parse(bytes.toString()) as Record<string, unknown>;
+                const replacement = savedViewerItems(display);
+                if (replacement) {
+                    migrated = true;
+                    return replacement;
+                }
+            } catch {
+                migrated = true;
+                return [
+                    vscode.NotebookCellOutputItem.text(
+                        'This saved output could not be read. Run this cell again to recreate it.',
+                    ),
+                ];
+            }
+        }
+        return [new vscode.NotebookCellOutputItem(bytes, item.mime)];
+    });
+    // The legacy renderer added a duplicate text/plain fallback to its custom item.
+    return migrated
+        ? output.filter(
+              (item, index) =>
+                  item.mime !== 'text/plain' ||
+                  output.findIndex((entry) => entry.mime === 'text/plain') === index,
+          )
+        : output;
+}
 
 /** Native Interactive uses the IPython serializer, which retains only metadata.metadata. */
 export function persistentCellMetadata(
@@ -177,13 +226,7 @@ export class InteractiveSerializer implements vscode.NotebookSerializer {
             data.outputs = cell.outputs.map(
                 (output) =>
                     new vscode.NotebookCellOutput(
-                        output.items.map(
-                            (item) =>
-                                new vscode.NotebookCellOutputItem(
-                                    Buffer.from(item.data, 'base64'),
-                                    item.mime,
-                                ),
-                        ),
+                        deserializeOutputItems(output.items),
                         output.metadata,
                     ),
             );

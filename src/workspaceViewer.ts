@@ -578,6 +578,12 @@ export async function loadWorkspace(): Promise<void> {
 
 export async function viewItem(node: GlobalEnvItem): Promise<void> {
     if (node.owner && !node.owner.workspaceUnavailable && node.rootName) {
+        if (!node.owner.jdv) {
+            void window.showWarningMessage(
+                'R Workspace: A compatible jdv is unavailable in this R session. Restart or attach the session to prepare jdv.',
+            );
+            return;
+        }
         if (!node.objectPath.length) {
             await runWorkspaceCode(
                 `View(get(${JSON.stringify(node.rootName)}, envir = .GlobalEnv, inherits = FALSE), title = ${JSON.stringify(node.rootName)})`,

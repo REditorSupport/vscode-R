@@ -67,10 +67,6 @@ connect <- function(
   .sess_env$con <- NULL
   .sess_env$pending_responses <- list()
   .sess_env$read_buffer <- ""
-  .sess_env$dataviews <- list()
-  if (is.null(.sess_env$dataview_registry)) {
-    .sess_env$dataview_registry <- new.env(parent = emptyenv())
-  }
 
   .sess_env$tempdir <- file.path(tempdir(), "sess")
   dir.create(.sess_env$tempdir, showWarnings = FALSE, recursive = TRUE)
@@ -395,10 +391,12 @@ connect <- function(
   if (is.null(host) || is.na(host)) {
     host <- ""
   }
+  .jdv_load_available()
   metadata <- list(
     protocol_version = 3L,
     interactive_token = .sess_env$interactive_token,
     sess_version = as.character(utils::packageVersion("sess")),
+    jdv = .jdv_supported(),
     session_id = .session_id(),
     host = unname(host),
     version = sprintf("%s.%s", R.version$major, R.version$minor),

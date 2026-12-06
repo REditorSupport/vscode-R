@@ -13,13 +13,8 @@ export const INSPECTION_METHODS = [
     'workspace',
     'workspace_children',
     'workspace_view',
-    'listview_navigate',
-    'listview_view',
     'hover',
     'completion',
-    'dataview_init',
-    'dataview_page',
-    'dataview_dispose',
 ] as const;
 /** Inspection methods that are not published to arf and always use the sess socket. */
 export const SOCKET_INSPECTION_METHODS = [
@@ -33,8 +28,6 @@ export type InspectionMethod =
 /** Inspections that can open a jdv viewer at R's current route. */
 export const VIEWER_OPENING_METHODS: ReadonlySet<InspectionMethod> = new Set([
     'workspace_view',
-    'listview_view',
-    'listview_navigate',
     'jdv_open_viewer',
 ]);
 export interface InspectionRequest {
@@ -76,7 +69,7 @@ export type BackendEvent = (
     | { type: 'stream'; text: string; channel: string; external?: boolean }
     | { type: 'condition' | 'input' | 'display'; data: Record<string, unknown> }
     | { type: 'workspaceChanged' }
-    | { type: 'notification' | 'viewer'; method: string; params: Record<string, unknown> }
+    | { type: 'notification'; method: string; params: Record<string, unknown> }
     | { type: 'clientRequest'; id: string; method: string; params: unknown }
     | { type: 'clientRequestExpired'; id: string }
     | { type: 'external'; code: string; success: boolean }

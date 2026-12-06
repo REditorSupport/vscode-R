@@ -1,3 +1,4 @@
+import { migrateSavedViewerOutput } from './savedViewerOutput';
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -47,6 +48,7 @@ import { prepareSupervisor } from './supervisor';
 import { Transcript, TranscriptCell } from './transcript';
 import {
     DISPLAY_MIME,
+    savedViewerItems,
     InteractiveSerializer,
     persistentCellMetadata,
     persistentNotebookMetadata,
@@ -56,10 +58,8 @@ import { setInteractiveExecutor } from './executionTarget';
 import * as session from '../session';
 import { applyJdvRowCount, disposeJdvHost, getJdvAddress } from '../jdvViewer';
 import * as util from '../util';
-import type { ListViewNavigation } from '../listViewer';
 import { escapeXml } from './plotSvg';
 import { ensureWorkspaceViewer } from '../extension';
-import { queryTablePage } from './tableQuery';
 import { tableColumnAlignment, tableDisplayValue, tableSnapshotSummary } from './tableFormatting';
 import { HistoryPage, searchHistory } from './history';
 import { readExecutionRecordsAsync, readPreviousJournalAsync } from './journal';
@@ -1826,6 +1826,7 @@ export class InteractiveManager
         target.processExited = manifest.status === 'exited';
         target.rPath = manifest.rPath;
         target.libraryPaths = manifest.libraryPaths;
+        target.jdv = manifest.capabilities.jdv === true;
         target.label = manifest.label;
         target.execute = async (code) => {
             const view = [...this.views.values()].find((item) => item.target === target);
@@ -1928,6 +1929,7 @@ export class InteractiveManager
         view.target.processExited = snapshot.manifest.status === 'exited';
         view.target.rPath = snapshot.manifest.rPath;
         view.target.libraryPaths = snapshot.manifest.libraryPaths;
+        view.target.jdv = snapshot.manifest.capabilities.jdv === true;
         view.base = snapshot.manifest.assetBase
             ? (
                   await vscode.env.asExternalUri(vscode.Uri.parse(snapshot.manifest.assetBase))
@@ -2177,6 +2179,7 @@ export class InteractiveManager
                     string,
                     boolean
                 >;
+                view.target.jdv = view.client.manifest.capabilities.jdv === true;
             }
             if (typeof event.data.rPath === 'string') {
                 view.client.manifest.rPath = event.data.rPath;
@@ -2219,46 +2222,6 @@ export class InteractiveManager
             void this.prompt(view, event.data);
         } else if (event.type === 'clientRequest' && view.client.control) {
             void this.clientRequest(view, event.data);
-        } else if (event.type === 'viewer' && event.data.method === 'dataview') {
-            const params = object(event.data.params ?? {});
-            const title =
-                typeof params.title === 'string'
-                    ? params.title
-                    : Array.isArray(params.title) &&
-                        params.title.every((line: unknown) => typeof line === 'string')
-                      ? params.title.join(',')
-                      : undefined;
-            const viewer =
-                util.config().get<Record<string, string>>('session.viewers.viewColumn')?.view ??
-                'Two';
-            if (
-                viewer !== 'Disable' &&
-                typeof params.source === 'string' &&
-                params.source &&
-                typeof params.type === 'string' &&
-                params.type &&
-                title &&
-                (params.file === undefined ||
-                    params.file === null ||
-                    typeof params.file === 'string') &&
-                (params.view_id === undefined ||
-                    params.view_id === null ||
-                    typeof params.view_id === 'string')
-            ) {
-                await session.showDataView(
-                    params.source,
-                    params.type,
-                    title,
-                    params.file ?? '',
-                    viewer,
-                    params.view_id || undefined,
-                    params.navigation as ListViewNavigation | undefined,
-                    view.target.sessionId,
-                    typeof params.state_generation === 'number'
-                        ? params.state_generation
-                        : undefined,
-                );
-            }
         } else if (event.type === 'notification') {
             const params = object(event.data.params ?? {});
             // An agent from before live hints still journals the row count.
@@ -2433,6 +2396,11 @@ export class InteractiveManager
                     display.tableView =
                         preference?.tableView ??
                         util.config().get('interactive.tableView', 'table');
+                }
+                const migrated = savedViewerItems(display);
+                if (migrated) {
+                    outputs.push(new vscode.NotebookCellOutput(migrated));
+                    continue;
                 }
                 if (data.svg || data.asset) {
                     display.url =
@@ -2894,38 +2862,24 @@ export class InteractiveManager
             }
             let result: unknown;
             switch (message.action) {
-                case 'table':
+                case 'table': {
                     if (data.kind !== 'table') {
                         return;
                     }
-                    if (isJdvOutput(data)) {
-                        await this.openHandleViewer(
-                            view,
-                            data,
-                            [],
-                            `Cell ${owner.record.order}: table`,
-                        );
-                        break;
-                    }
-                    await session.showDataView(
-                        'table',
-                        'json',
-                        `${view.client.manifest.label}: ${data.fullViewId ? 'full table' : 'table'}`,
-                        '',
-                        'Beside',
-                        String(data.fullViewId ?? data.viewId),
-                        undefined,
-                        view.target?.sessionId ?? null,
+                    await this.openHandleViewer(
+                        view,
+                        data,
+                        [],
+                        `Cell ${owner.record.order}: table`,
                     );
                     break;
+                }
                 case 'page': {
                     if (data.kind !== 'table') {
                         return;
                     }
-                    result = await (isJdvOutput(data) ? queryJdvTablePage : queryTablePage)(
-                        data,
-                        message,
-                        (request) => view.client.request('inspect', request),
+                    result = await queryJdvTablePage(data, message, (request) =>
+                        view.client.request('inspect', request),
                     );
                     break;
                 }
@@ -2943,76 +2897,22 @@ export class InteractiveManager
                     ) {
                         throw new Error('Invalid list path');
                     }
-                    if (isJdvOutput(data)) {
-                        const adapter = await this.listAdapter(view, data);
-                        const outcome = await listRequest(
-                            adapter,
+                    const adapter = await this.listAdapter(view, data);
+                    const outcome = await listRequest(
+                        adapter,
+                        data,
+                        { ...message, path: listPath },
+                        (request) => view.client.request('inspect', request),
+                    );
+                    if (outcome.open) {
+                        await this.openHandleViewer(
+                            view,
                             data,
-                            { ...message, path: listPath },
-                            (request) => view.client.request('inspect', request),
+                            outcome.open.path,
+                            `Cell ${owner.record.order}: ${outcome.open.title}`,
                         );
-                        if (outcome.open) {
-                            await this.openHandleViewer(
-                                view,
-                                data,
-                                outcome.open.path,
-                                `Cell ${owner.record.order}: ${outcome.open.title}`,
-                            );
-                        }
-                        result = outcome.result;
-                        break;
                     }
-                    const params = { view_id: data.viewId, path: listPath };
-                    if (message.action === 'listPage') {
-                        if (!Number.isSafeInteger(message.start) || Number(message.start) < 1) {
-                            throw new Error('Invalid list page');
-                        }
-                        result = await view.client.request('inspect', {
-                            method: 'workspace_children',
-                            params: { ...params, start: message.start },
-                        });
-                    } else {
-                        if (
-                            message.action === 'listItem' &&
-                            (!Number.isSafeInteger(message.index) || Number(message.index) < 1)
-                        ) {
-                            throw new Error('Invalid list index');
-                        }
-                        const navigation = await view.client.request<ListViewNavigation | boolean>(
-                            'inspect',
-                            {
-                                method:
-                                    message.action === 'listItem'
-                                        ? 'listview_view'
-                                        : 'listview_navigate',
-                                params: { ...params, index: message.index },
-                            },
-                        );
-                        if (!navigation) {
-                            throw new Error(
-                                'Unable to open this item. Check the R session and try again.',
-                            );
-                        }
-                        if (
-                            typeof navigation === 'object' &&
-                            Array.isArray(navigation.breadcrumbs)
-                        ) {
-                            if (message.action === 'list') {
-                                await session.showDataView(
-                                    'list',
-                                    'json',
-                                    `${view.client.manifest.label}: ${navigation.title}`,
-                                    '',
-                                    'Beside',
-                                    String(data.viewId),
-                                    navigation,
-                                    view.target.sessionId,
-                                );
-                            } else {
-                                result = { navigation };
-                            }
-                        }
-                    }
+                    result = outcome.result;
                     break;
                 }
                 case 'resize':
@@ -3572,6 +3472,7 @@ export class InteractiveManager
             target.processExited = snapshot.manifest.status === 'exited';
             target.rPath = snapshot.manifest.rPath;
             target.libraryPaths = snapshot.manifest.libraryPaths;
+            target.jdv = snapshot.manifest.capabilities.jdv === true;
             view.prompts.clear();
             if (snapshot.workspace) {
                 target.workspaceData = snapshot.workspace as unknown as session.WorkspaceData;
@@ -3719,7 +3620,10 @@ export class InteractiveManager
                 sections.push(`<section><pre><code>${escapeXml(cell.record.code)}</code></pre>`);
                 for (const output of cell.outputs) {
                     const data = output.data;
-                    if (data.svg || data.asset) {
+                    const migrated = migrateSavedViewerOutput(data);
+                    if (migrated) {
+                        sections.push(migrated.html ?? `<pre>${escapeXml(migrated.text)}</pre>`);
+                    } else if (data.svg || data.asset) {
                         const url = `${encodeURIComponent(path.basename(assetFolder))}/${exportedAssetName(String(data.svg ?? data.asset))}`;
                         sections.push(
                             data.svg || data.kind === 'image'

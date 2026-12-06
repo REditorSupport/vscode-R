@@ -436,7 +436,7 @@ vscode_r_with_jdv <- function(
   can_prompt = identical(Sys.getenv("VSCODE_R_JDV_CAN_PROMPT"), "TRUE"),
   minimum_version = Sys.getenv("VSCODE_R_JDV_MINIMUM_VERSION", unset = "")
 ) {
-  if (!nzchar(minimum_version) || identical(getOption("sess.dataviewer"), "sess")) {
+  if (!nzchar(minimum_version)) {
     return(invisible(FALSE))
   }
   setup <- vscode_r_load_prepare_helper(tool_prepare_helper, "jdv")

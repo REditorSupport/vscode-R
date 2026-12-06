@@ -147,6 +147,7 @@
 #' @param managed Whether the agent owns the arf process and its output pipes.
 #' @keywords internal
 interactive_start <- function(config, managed = FALSE) {
+  .jdv_load_available()
   if (isTRUE(.sess_env$interactive_connected)) {
     stop("This R process already belongs to an Interactive agent")
   }
@@ -261,7 +262,8 @@ interactive_start <- function(config, managed = FALSE) {
       rPath = file.path(R.home("bin"), "R"),
       libraryPaths = as.list(.libPaths()),
       sessionId = .session_id(),
-      nativeConsole = FALSE
+      nativeConsole = FALSE,
+      jdv = .jdv_supported()
     )
   )
   invisible(NULL)
@@ -301,9 +303,6 @@ interactive_execute <- function(id, code, source = NULL, jdv_revision = NULL) {
   .sess_env$interactive_plot_groups <- integer()
   on.exit(
     {
-      # Live full-table viewers must discard cached filter/sort indices after code
-      # may have edited their data by reference (including failed executions).
-      .sess_env$dataview_revision <- (.sess_env$dataview_revision %||% 0) + 1
       .sess_env$interactive_id <- NULL
       .sess_env$interactive_jdv_revision <- NULL
       .interactive_plot_context()
@@ -490,6 +489,60 @@ interactive_execute <- function(id, code, source = NULL, jdv_revision = NULL) {
   )
 }
 
+interactive_preview_text <- function(value) {
+  prefix <- substr(value, 1L, 1001L)
+  long <- !is.na(prefix) & nchar(prefix) > 1000L
+  prefix[long] <- paste0(substr(prefix[long], 1L, 1000L), "… [truncated]")
+  prefix
+}
+
+interactive_cell_preview <- function(value, depth = 0L, budget = new.env(parent = emptyenv())) {
+  if (is.null(budget$remaining)) {
+    budget$remaining <- 100L
+  }
+  size <- if (is.null(dim(value))) length(value) else prod(dim(value))
+  if (
+    size > budget$remaining ||
+      depth >= 3L ||
+      is.environment(value) ||
+      isS4(value) ||
+      is.function(value) ||
+      (is.list(value) && is.object(value) && !is.data.frame(value) && !inherits(value, "POSIXlt"))
+  ) {
+    shape <- if (is.null(dim(value))) length(value) else dim(value)
+    return(sprintf("<%s [%s]>", class(value)[[1L]], paste(shape, collapse = " x ")))
+  }
+  budget$remaining <- budget$remaining - max(1L, size)
+  if (is.data.frame(value)) {
+    value <- value[seq_len(nrow(value)), , drop = FALSE]
+    for (i in seq_len(ncol(value))) {
+      if (is.list(value[[i]]) && is.null(dim(value[[i]])) && !inherits(value[[i]], "POSIXlt")) {
+        value[[i]] <- lapply(
+          value[[i]],
+          interactive_cell_preview,
+          depth = depth + 1L,
+          budget = budget
+        )
+      } else if (is.character(value[[i]])) {
+        value[[i]] <- interactive_preview_text(value[[i]])
+      }
+    }
+    return(value)
+  }
+  if (is.list(value) && !is.object(value)) {
+    return(lapply(value, interactive_cell_preview, depth = depth + 1L, budget = budget))
+  }
+  if (is.character(value)) {
+    return(interactive_preview_text(value))
+  }
+  if (is.complex(value)) {
+    formatted <- format(value, trim = TRUE, justify = "none")
+    formatted[is.na(value)] <- NA_character_
+    return(formatted)
+  }
+  value
+}
+
 .interactive_table_snapshot <- function(value) {
   source_rows <- nrow(value)
   # Bound work before copying or invoking a class printer. Bounding the printed
@@ -498,18 +551,18 @@ interactive_execute <- function(id, code, source = NULL, jdv_revision = NULL) {
   truncated <- source_rows > limit
   # Row subsetting already allocates independent data.table columns. Calling
   # copy() afterwards also duplicates attributes and objects inside list cells.
-  snapshot <- dataview_slice(value, seq_len(min(source_rows, limit)))
+  snapshot <- value[seq_len(min(source_rows, limit)), , drop = FALSE]
   if (is.data.frame(snapshot)) {
     for (position in seq_len(ncol(snapshot))) {
       column <- snapshot[[position]]
       if (is.list(column) && is.null(dim(column)) && !inherits(column, "POSIXlt")) {
-        snapshot[[position]] <- lapply(column, dataview_cell_preview)
+        snapshot[[position]] <- lapply(column, interactive_cell_preview)
       } else if (is.character(column)) {
-        snapshot[[position]] <- dataview_preview_text(column)
+        snapshot[[position]] <- interactive_preview_text(column)
       }
     }
   } else if (is.character(snapshot)) {
-    snapshot[] <- dataview_preview_text(snapshot)
+    snapshot[] <- interactive_preview_text(snapshot)
   }
   list(value = snapshot, source_rows = source_rows, truncated = truncated)
 }
@@ -521,18 +574,14 @@ interactive_execute <- function(id, code, source = NULL, jdv_revision = NULL) {
 # extension, which pages, sorts, filters and explores through `jdv_handle_request`
 # inspections. Handles are closed when the output is cleared, the registry
 # exceeds its bound, or the Interactive bridge stops; jdv also closes
-# unreachable handles. Without a supported jdv (or with
-# options(sess.dataviewer = "sess")) the previous dataview registry serves the
-# same outputs.
+# unreachable handles. Without a supported jdv, R prints the value.
 
 .interactive_handle_limit <- 64L
 .interactive_page_bytes <- 256L * 1024L
 # Leave 512 KiB for adapter normalization and agent event metadata.
 .interactive_preview_bytes <- 1536L * 1024L
 
-.interactive_jdv_usable <- function() {
-  !identical(getOption("sess.dataviewer", "auto"), "sess") && .jdv_supported()
-}
+.interactive_jdv_usable <- function() .jdv_supported()
 
 .interactive_handle_store <- function() {
   if (is.null(.sess_env$interactive_handles)) {
@@ -570,8 +619,7 @@ interactive_execute <- function(id, code, source = NULL, jdv_revision = NULL) {
 }
 
 # Capture `value` and read its descriptor and preview pages. Returns NULL, leaving no
-# handle behind, when jdv cannot represent the value; the caller then uses the
-# dataview registry.
+# handle behind, when jdv cannot represent the value; the caller prints it.
 .interactive_handle_preview <- function(value, kind, data = list()) {
   if (!.interactive_jdv_usable()) {
     return(NULL)
@@ -682,8 +730,7 @@ handle_jdv_handle_close <- function(params) {
 }
 
 # Show the output's value, or the element at `path`, in the Data Viewer panel by
-# registering it through the stage A jdv connection. Returns FALSE when the panel
-# cannot be opened.
+# registering it through the jdv connection. Open failures reach the caller.
 handle_jdv_open_viewer <- function(params) {
   entry <- .interactive_handle_entry(params$handle_id)
   title <- params$title
@@ -697,16 +744,16 @@ handle_jdv_open_viewer <- function(params) {
 }
 
 .interactive_rich_value <- function(value) {
-  if (dataview_is_table(value)) {
+  if (.interactive_jdv_usable() && (is.data.frame(value) || is.matrix(value))) {
     snapshot <- .interactive_table_snapshot(value)
     printed <- .interactive_table_text(snapshot$value)
     if (snapshot$truncated && !is.null(printed$printedText)) {
-      note <- sprintf(
-        "\n[Snapshot: first %s of %s rows. Open Data viewer for the full table.]\n",
+      printed$printedScope <- sprintf(
+        "Snapshot: first %s of %s rows",
         format(nrow(snapshot$value), big.mark = ",", scientific = FALSE, trim = TRUE),
         format(snapshot$source_rows, big.mark = ",", scientific = FALSE, trim = TRUE)
       )
-      printed$printedText <- paste0(printed$printedText, note)
+      printed$printedText <- paste0(printed$printedText, "\n[", printed$printedScope, "]\n")
     }
     preview <- if (is.data.frame(value) || is.matrix(value)) {
       .interactive_handle_preview(
@@ -719,39 +766,7 @@ handle_jdv_open_viewer <- function(params) {
       .interactive_event("display", c(list(kind = "table"), preview))
       return(TRUE)
     }
-    registration <- dataview_register(snapshot$value)
-    metadata <- handle_dataview_init(list(view_id = registration$view_id))
-    preview <- handle_dataview_page(list(
-      view_id = registration$view_id,
-      startRow = 0L,
-      endRow = 20L,
-      formatNumbers = TRUE,
-      sortModel = list(),
-      filterModel = list()
-    ))
-    full_view <- NULL
-    if (snapshot$truncated) {
-      # Retain the full object without copying it. The cell remains a snapshot;
-      # the expanded viewer can reflect later reference edits to this object.
-      full_view <- dataview_register(value, live = TRUE)$view_id
-    }
-    .interactive_event(
-      "display",
-      c(
-        list(
-          kind = "table",
-          viewId = registration$view_id,
-          fullViewId = full_view,
-          sourceRows = snapshot$source_rows,
-          columns = metadata$columns,
-          rows = preview$rows,
-          formattedColumns = preview$formattedColumns,
-          totalRows = metadata$totalRows
-        ),
-        printed
-      )
-    )
-    return(TRUE)
+    return(FALSE)
   }
   if (is.list(value) && !is.object(value)) {
     preview <- .interactive_handle_preview(value, "list")
@@ -770,24 +785,7 @@ handle_jdv_open_viewer <- function(params) {
       )
       return(TRUE)
     }
-    view_id <- dataview_new_id()
-    # Nested panels reuse the root's owner; separate cell results must stay independent.
-    root <- listview_state(value, "List", paste0("interactive:", view_id))
-    dataview_set_state(view_id, root)
-    preview <- get_workspace_children(view_id = view_id)
-    .interactive_event(
-      "display",
-      c(
-        list(
-          kind = "list",
-          viewId = view_id,
-          navigation = listview_navigation(listview_location(root))
-        ),
-        preview,
-        .interactive_table_text(value)
-      )
-    )
-    return(TRUE)
+    return(FALSE)
   }
   if (inherits(value, "htmlwidget") && requireNamespace("htmlwidgets", quietly = TRUE)) {
     directory <- tempfile("widget-")

@@ -17,18 +17,7 @@
 # list for `--ipc-expose`.
 function(library) {
   namespace <- "vscode-r.inspect.json"
-  methods <- c(
-    "workspace",
-    "workspace_children",
-    "workspace_view",
-    "listview_navigate",
-    "listview_view",
-    "hover",
-    "completion",
-    "dataview_init",
-    "dataview_page",
-    "dataview_dispose"
-  )
+  methods <- c("workspace", "workspace_children", "workspace_view", "hover", "completion")
   expected <- base::file.path(library, "sess")
 
   # The namespace of the sess that Interactive started, or an error.
