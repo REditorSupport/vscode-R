@@ -659,7 +659,11 @@ export async function promptToInstallRPackage(
                     '-e',
                     `local({
                         lib <- .libPaths()[1L]
-                        if (file.access(lib, 2L) != 0L) {
+                        probe <- file.path(lib, paste0('_test_dir_', Sys.getpid()))
+                        unlink(probe, recursive=TRUE)
+                        if (dir.create(probe, showWarnings=FALSE)) {
+                            unlink(probe, recursive=TRUE)
+                        } else {
                             lib <- strsplit(Sys.getenv('R_LIBS_USER'), .Platform$path.sep, fixed=TRUE)[[1L]][1L]
                             if (is.na(lib) || !nzchar(lib) || lib == 'NULL') {
                                 stop('No user R library is configured.')
