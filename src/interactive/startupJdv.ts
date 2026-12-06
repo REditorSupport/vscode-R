@@ -32,16 +32,25 @@ function runToCompletion(
     return new Promise((resolve, reject) => {
         const child = spawn(command, args, { ...options, stdio: ['ignore', 'ignore', 'pipe'] });
         let stderr = '';
+        let truncated = false;
         child.stderr.setEncoding('utf8');
         child.stderr.on('data', (chunk: string) => {
-            stderr = (stderr + chunk).slice(-8192);
+            stderr += chunk;
+            if (stderr.length > 8192) {
+                stderr = stderr.slice(-8192);
+                truncated = true;
+            }
         });
         child.once('error', reject);
         child.once('close', (code, signal) => {
             if (code === 0) {
                 resolve();
             } else {
-                reject(new Error(`R exited with ${signal ?? `status ${code}`}: ${stderr.trim()}`));
+                // Drop a partial first line: a cut inside a URL would hide it from redaction.
+                const tail = truncated
+                    ? stderr.slice(stderr.indexOf('\n') + 1 || stderr.length)
+                    : stderr;
+                reject(new Error(`R exited with ${signal ?? `status ${code}`}: ${tail.trim()}`));
             }
         });
     });
