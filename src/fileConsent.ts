@@ -14,6 +14,7 @@ export interface FileConsentServiceOptions<Request> {
     processRequest: (
         request: Request,
         respond: (response: ConsentResponse) => Promise<void>,
+        isCurrent: () => boolean,
     ) => Promise<void>;
     intervalMs?: number;
 }
@@ -122,9 +123,44 @@ export class FileConsentService<Request> {
             return;
         }
         try {
-            await this.options.processRequest(request, (response) => this.respond(id, response));
+            await this.options.processRequest(
+                request,
+                (response) => this.respond(id, response),
+                () => this.isCurrent(id, content),
+            );
         } catch {
             await this.respond(id, 'decline');
+        }
+    }
+
+    /**
+     * Whether the service still runs and R still waits for this exact request.
+     * R removes the request file when it stops waiting, for example on expiry.
+     *
+     * TODO: An R process killed by a signal (for example SIGHUP when its
+     * terminal closes) leaves the file behind, so an answer to its prompt can
+     * still save Don't ask again. Tie a request to its R process, or decide
+     * that Don't ask again is a vscode-R preference independent of the request.
+     */
+    private isCurrent(id: string, expectedContent: string): boolean {
+        if (this.stopped || !this.options.isEnabled()) {
+            return false;
+        }
+        try {
+            const requestPath = path.join(this.options.directory, `${id}.request`);
+            const descriptor = fsSync.openSync(requestPath, 'r');
+            try {
+                const buffer = Buffer.alloc(this.options.maxBytes + 1);
+                const bytesRead = fsSync.readSync(descriptor, buffer, 0, buffer.length, 0);
+                return (
+                    bytesRead <= this.options.maxBytes &&
+                    buffer.toString('utf8', 0, bytesRead) === expectedContent
+                );
+            } finally {
+                fsSync.closeSync(descriptor);
+            }
+        } catch {
+            return false;
         }
     }
 
@@ -173,17 +209,13 @@ export class FileConsentService<Request> {
                 flag: 'wx',
             });
             await this.setOwnerOnlyPermissions(temporaryPath, 0o600);
-            const requestPath = path.join(this.options.directory, `${id}.request`);
-            let publish =
+            const publish =
                 response === 'decline' ||
-                (!this.stopped && this.options.isEnabled() && fsSync.existsSync(requestPath));
-            if (publish && response === 'approve' && expectedContent !== undefined) {
-                try {
-                    publish = fsSync.readFileSync(requestPath, 'utf8') === expectedContent;
-                } catch {
-                    publish = false;
-                }
-            }
+                (expectedContent === undefined
+                    ? !this.stopped &&
+                      this.options.isEnabled() &&
+                      fsSync.existsSync(path.join(this.options.directory, `${id}.request`))
+                    : this.isCurrent(id, expectedContent));
             if (!publish) {
                 await fs.writeFile(temporaryPath, 'decline\n', { encoding: 'utf8', mode: 0o600 });
                 await this.setOwnerOnlyPermissions(temporaryPath, 0o600);

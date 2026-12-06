@@ -4,7 +4,10 @@ import * as os from 'os';
 import * as path from 'path';
 import * as sinon from 'sinon';
 import * as vscode from 'vscode';
-import { createToolConsentService } from '../../toolConsentAdapter';
+import launcher = require('../../interactive/launcher');
+import type { AgentConfig, SessionManifest } from '../../interactive/protocol';
+import { launchWithStartupJdv } from '../../interactive/startupJdv';
+import { confirmStartupJdv, createToolConsentService } from '../../toolConsentAdapter';
 import { TOOL_MINIMUM_VERSIONS } from '../../toolVersions';
 
 suite('Managed package consent persistence', () => {
@@ -121,7 +124,7 @@ suite('Managed package consent persistence', () => {
                     'rstudioapi',
                     TOOL_MINIMUM_VERSIONS.rstudioapi,
                     '0.17.1',
-                    'https://cloud.r-project.org',
+                    'https://user:pa@ss@packages.example.com',
                     'source',
                     'no',
                     '',
@@ -145,10 +148,93 @@ suite('Managed package consent persistence', () => {
             assert.ok(text.includes('rstudioapi 0.17.1'));
             assert.ok(text.includes('RStudio API emulation is optional'));
             assert.ok(!/plot/i.test(text));
+            // The prompt hides repository credentials; the plan keeps them.
+            assert.ok(text.includes('https://***@packages.example.com'));
+            assert.ok(!text.includes('pa@ss'));
         } finally {
             await broker.stop();
             sandbox.restore();
             await fs.rm(directory, { recursive: true, force: true });
+        }
+    });
+
+    test('skips the Interactive jdv startup check but keeps loading when installation was dismissed', async () => {
+        const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'vscode-r-jdv-dismissed-'));
+        const sandbox = sinon.createSandbox();
+        const log = sandbox.spy();
+        const prompt = sandbox.stub(vscode.window, 'showWarningMessage');
+        const context = {
+            asAbsolutePath: (file: string) => path.join(directory, file),
+            globalStorageUri: { fsPath: directory },
+            globalState: {
+                get: (key: string) =>
+                    key === 'jdvInstallPromptDismissedMinimumVersion'
+                        ? TOOL_MINIMUM_VERSIONS.jdv
+                        : undefined,
+            },
+        } as vscode.ExtensionContext;
+        const launch = sandbox.stub(launcher, 'launchAgent').resolves({} as SessionManifest);
+        try {
+            const config = { directory } as AgentConfig;
+            await launchWithStartupJdv(config, '', undefined, context, log);
+            assert.strictEqual(launch.callCount, 1);
+            // Without an offer, R runs no startup check that arf may ask to approve.
+            assert.deepStrictEqual(config.jdvStartup, {
+                toolRoot: directory,
+                libraryHelper: path.join(directory, 'R/tool-library.R'),
+                minimumVersion: TOOL_MINIMUM_VERSIONS.jdv,
+            });
+            assert.strictEqual(prompt.callCount, 0);
+            assert.deepStrictEqual(log.args, []);
+        } finally {
+            sandbox.restore();
+            await fs.rm(directory, { recursive: true, force: true });
+        }
+    });
+
+    test('a stale Interactive jdv answer does not save a dismissal and still counts as shown', async () => {
+        const sandbox = sinon.createSandbox();
+        const update = sandbox.stub().resolves();
+        const state: vscode.Memento = {
+            keys: () => [],
+            get: <T>(_key: string, fallback?: T) => fallback,
+            update,
+        };
+        let answer: (value: string) => void = () => assert.fail('Prompt was not shown');
+        const choice = new Promise<string>((resolve) => {
+            answer = resolve;
+        });
+        const prompt = sandbox.stub(vscode.window, 'showWarningMessage').returns(choice as never);
+        const controller = new AbortController();
+        const request = {
+            id: 'startup',
+            runtime: 'linux-x86_64|4.5',
+            policy: 'once' as const,
+            packages: [
+                {
+                    name: 'jdv',
+                    minimumVersion: TOOL_MINIMUM_VERSIONS.jdv,
+                    version: TOOL_MINIMUM_VERSIONS.jdv,
+                    repository: 'https://cloud.r-project.org',
+                    packageType: 'source',
+                    sourceBuild: true,
+                },
+            ],
+        };
+        try {
+            const result = confirmStartupJdv(request, state, controller.signal, () => true);
+            assert.strictEqual(prompt.callCount, 1);
+            controller.abort();
+            answer("Don't ask again");
+            assert.strictEqual(await result, false);
+            assert.strictEqual(update.callCount, 0);
+            assert.strictEqual(
+                await confirmStartupJdv(request, state, new AbortController().signal, () => true),
+                false,
+            );
+            assert.strictEqual(prompt.callCount, 1);
+        } finally {
+            sandbox.restore();
         }
     });
 });

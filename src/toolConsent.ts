@@ -5,6 +5,12 @@ import { isToolPackageName } from './toolVersions';
  * `always` asks on every request; `once` asks at most once per host session for each package
  * and honors a remembered "Don't ask again".
  */
+/** Hide user information, such as a token, in URLs quoted by a prompt or an error. */
+export function redactUrlCredentials(text: string): string {
+    // Up to the last @ before the path: a password may itself contain @.
+    return text.replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/?#]*@/gi, '$1***@');
+}
+
 export type ToolConsentPolicy = 'always' | 'once';
 export type ToolConsentChoice = 'install' | 'notNow' | 'dontAskAgain' | 'dismiss';
 
@@ -116,7 +122,8 @@ export class ToolConsentService {
             intervalMs: options.intervalMs,
             isEnabled: options.isEnabled,
             parseRequest: parseToolConsentRequest,
-            processRequest: (request, respond) => this.processRequest(request, respond),
+            processRequest: (request, respond, isCurrent) =>
+                this.processRequest(request, respond, isCurrent),
         });
     }
 
@@ -150,6 +157,7 @@ export class ToolConsentService {
     private async processRequest(
         request: ToolConsentRequest,
         respond: (response: ConsentResponse) => Promise<void>,
+        isCurrent: () => boolean,
     ): Promise<void> {
         const names = request.packages.map((item) => item.name);
         const once = request.policy === 'once';
@@ -173,6 +181,12 @@ export class ToolConsentService {
             return;
         }
         if (once && choice === 'dontAskAgain') {
+            // An answer to a notification left open after R stopped waiting,
+            // for example on expiry, must not suppress later offers.
+            if (!isCurrent()) {
+                await respond('decline');
+                return;
+            }
             try {
                 for (const name of names) {
                     await this.options.rememberPromptDismissal(name);

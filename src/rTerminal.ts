@@ -20,6 +20,7 @@ import {
     getSessConsentDirectory,
     getToolConsentDirectory,
     canPromptForJgdInstall,
+    canPromptForJdvInstall,
     canPromptForRStudioApiInstall,
     isTerminalClosed,
     removeTerminalDiscoveryFile,
@@ -354,6 +355,8 @@ export async function makeTerminalOptions(resource?: vscode.Uri): Promise<vscode
                 VSCODE_R_TOOL_PREPARE_HELPER: extensionContext.asAbsolutePath(
                     path.join('R', 'prepare-tools.R'),
                 ),
+                VSCODE_R_JDV_MINIMUM_VERSION: TOOL_MINIMUM_VERSIONS.jdv,
+                VSCODE_R_JDV_CAN_PROMPT: canPromptForJdvInstall() ? 'TRUE' : 'FALSE',
                 VSCODE_R_JGD_MINIMUM_VERSION: TOOL_MINIMUM_VERSIONS.jgd,
                 VSCODE_R_JGD_CAN_PROMPT: jgdCanPrompt ? 'TRUE' : 'FALSE',
                 VSCODE_R_RSTUDIOAPI_MINIMUM_VERSION: TOOL_MINIMUM_VERSIONS.rstudioapi,

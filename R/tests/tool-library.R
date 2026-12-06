@@ -121,7 +121,7 @@ local({
     tryCatch(tool_library_check("arbitrary", "1.0.0", root_path), error = identity),
     "error"
   ))
-  stopifnot(identical(unname(.vscode_r_tool_packages), c("jgd", "rstudioapi")))
+  stopifnot(identical(unname(.vscode_r_tool_packages), c("jdv", "jgd", "rstudioapi")))
   stopifnot(isTRUE(.tool_validate_request("rstudioapi", "0.4.0")))
   for (invalid in c("", "1.foo", "https://example.com/pkg")) {
     stopifnot(inherits(
@@ -295,6 +295,74 @@ local({
   child_rejection <- tryCatch(.tool_verify_child("jgd", "2.0.0", managed), error = identity)
   stopifnot(inherits(child_rejection, "error"))
   stopifnot(identical(.libPaths(), managed_paths))
+
+  # Exercise the Interactive worker's two subprocesses with a frozen local plan.
+  write_package("jdv", "999.0.0")
+  tools::write_PACKAGES(file.path(root, "repo", "src", "contrib"), type = "source")
+  # Values are URL-encoded so that a literal "%2F" in a path survives the round trip.
+  environment_file <- file.path(root, "startup-environment")
+  encode <- function(value) {
+    vapply(value, utils::URLencode, "", reserved = TRUE, repeated = TRUE, USE.NAMES = FALSE)
+  }
+  writeLines(
+    c(
+      paste0("libraries=", encode(managed_paths)),
+      paste0("repos=", encode(repo)),
+      "packageType=source"
+    ),
+    environment_file
+  )
+  run_worker <- function(action, environment = environment_file) {
+    output <- suppressWarnings(system2(
+      file.path(R.home("bin"), "Rscript"),
+      c(
+        "--vanilla",
+        shQuote("R/install-startup-jdv.R"),
+        shQuote(environment),
+        action,
+        "999.0.0",
+        shQuote(root_path),
+        shQuote(normalizePath("R/tool-library.R", winslash = "/")),
+        shQuote(file.path(root, "startup-plan.rds"))
+      ),
+      stdout = TRUE,
+      stderr = TRUE
+    ))
+    status <- attr(output, "status")
+    attr(output, "status") <- NULL
+    list(status = if (is.null(status)) 0L else status, output = output)
+  }
+  # Without a usable repository the worker declines like the terminal does,
+  # rather than substituting one the session did not configure.
+  unconfigured_file <- file.path(root, "startup-environment-unconfigured")
+  writeLines(
+    c(paste0("libraries=", encode(managed_paths)), "repos=%40CRAN%40", "packageType=source"),
+    unconfigured_file
+  )
+  unconfigured <- run_worker("plan", unconfigured_file)
+  stopifnot(unconfigured$status != 0L, any(grepl("placeholder", unconfigured$output, fixed = TRUE)))
+  # A site library that the session excluded must not satisfy the plan. The
+  # extension points R_LIBS_SITE at a missing directory to leave it out.
+  site_library <- file.path(root, "site-library")
+  dir.create(site_library)
+  utils::install.packages("jdv", lib = site_library, repos = repo, type = "source", quiet = TRUE)
+  with_site_library <- function(value, code) {
+    previous <- Sys.getenv("R_LIBS_SITE", unset = NA_character_)
+    Sys.setenv(R_LIBS_SITE = value)
+    on.exit(
+      if (is.na(previous)) Sys.unsetenv("R_LIBS_SITE") else Sys.setenv(R_LIBS_SITE = previous)
+    )
+    code
+  }
+  with_site <- with_site_library(site_library, run_worker("plan"))
+  stopifnot(identical(with_site$status, 0L), !any(grepl("^version=", with_site$output)))
+  planned <- with_site_library(file.path(root, "no-site-library"), run_worker("plan"))
+  stopifnot(identical(planned$status, 0L))
+  planned <- planned$output
+  version <- utils::URLdecode(sub("^version=", "", grep("^version=", planned, value = TRUE)))
+  stopifnot(identical(version, "999.0.0"), !dir.exists(file.path(managed, "jdv")))
+  stopifnot(identical(run_worker("install")$status, 0L))
+  stopifnot(identical(as.character(utils::packageVersion("jdv", lib.loc = managed)), version))
 
   cat("managed tool library tests passed\n")
 })

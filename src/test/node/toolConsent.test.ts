@@ -337,6 +337,30 @@ suite('managed package consent bridge', () => {
         assert.strictEqual(dismissals, 0);
     });
 
+    test("Don't ask again on a request R stopped waiting for is not remembered", async () => {
+        let finishPrompt!: (value: ToolConsentChoice) => void;
+        let promptStarted!: () => void;
+        const started = new Promise<void>((resolve) => {
+            promptStarted = resolve;
+        });
+        const broker = service(() => {
+            promptStarted();
+            return new Promise((resolve) => {
+                finishPrompt = resolve;
+            });
+        });
+        await broker.start();
+        const id = 'e'.repeat(32);
+        const request = await writeRequest(id, 'once');
+        await started;
+        // R removes its request when it stops waiting, for example on expiry.
+        await fs.rm(request);
+        finishPrompt('dontAskAgain');
+        assert.strictEqual(await waitForFile(path.join(directory, `${id}.response`)), 'decline\n');
+        assert.deepStrictEqual([...dismissed], []);
+        assert.strictEqual(prompts.length, 1);
+    });
+
     async function answerFor(
         id: string,
         policy: Policy,

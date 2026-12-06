@@ -1261,7 +1261,7 @@ suite('Interactive backend contract', function () {
         const observer = new AgentClient(client.manifest);
         await observer.connect();
         try {
-            for (const method of ['jdv_open_viewer', 'jdv_handle_close']) {
+            for (const method of ['jdv_open_viewer', 'jdv_handle_close', 'workspace_view']) {
                 await assert.rejects(
                     observer.request('inspect', { method, params: { handle_id: 'h1' } }),
                     /observing/,
@@ -1780,6 +1780,24 @@ suite('Interactive backend contract', function () {
         };
     }
 
+    test('a jdv startup check stops applying once arf replaces the session', async () => {
+        const session = await adopt({}, undefined, (method) =>
+            method === 'evaluate' ? { result: { status: 'ok', stdout: 'TRUE' } } : undefined,
+        );
+        try {
+            const { install, detached } = await session.adapter.startupCheck('check()');
+            assert.strictEqual(install, true);
+            assert.strictEqual(detached.aborted, false);
+            // arf :restart keeps the PID, replaces the session and closes the attach connection.
+            session.arf.replace('restarted arf');
+            await new Promise<void>((resolve) =>
+                detached.addEventListener('abort', () => resolve(), { once: true }),
+            );
+        } finally {
+            await session.close();
+        }
+    });
+
     test('reads the active R environment after an adopted arf becomes available', async () => {
         let requests = 0;
         const session = await adopt({}, () =>
@@ -2122,6 +2140,7 @@ suite('Interactive backend contract', function () {
         internals.bridge = {
             pendingJdvRoute: () => route?.promise,
             jdvRouteApplied: () => route === undefined && routeAccepted,
+            workspaceJdvRoute: () => ({ revision: 7, address: 'viewer-address' }),
             request: (method: InspectionRequest['method']) => {
                 requests.push({ method, params: {} });
                 return Promise.resolve('opened');
@@ -2155,6 +2174,12 @@ suite('Interactive backend contract', function () {
                 assert.strictEqual(await opened, 'opened');
                 const sent = requests.pop()!;
                 assert.strictEqual(sent.method, method);
+                if (method === 'workspace_view') {
+                    assert.deepStrictEqual(sent.params, {
+                        jdv_revision: 7,
+                        jdv_address: 'viewer-address',
+                    });
+                }
                 if (method !== 'jdv_open_viewer') {
                     // arf gets only what is left of the start deadline.
                     assert.ok(sent.startBy !== undefined && sent.startBy - Date.now() < 1000);

@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import {
+    redactUrlCredentials,
     ToolConsentChoice,
     ToolConsentRequest,
     ToolConsentService,
@@ -15,6 +16,7 @@ function dismissedMinimumVersionKey(packageName: string): string {
 const hostSessionState: ToolConsentSessionState = { promptedPackages: new Set() };
 
 const OPTIONAL_NOTICES: Record<ToolPackageName, string> = {
+    jdv: 'jdv is optional. The existing data viewer is available if you decline.',
     jgd: 'Automatic plot backend setup is optional; declining uses the available fallback.',
     rstudioapi: 'RStudio API emulation is optional; declining skips installing rstudioapi.',
 };
@@ -33,7 +35,7 @@ function formatPlan(request: ToolConsentRequest): string {
     const [platform, version] = request.runtime.split('|');
     const rows = request.packages.map(
         (item) =>
-            `• ${item.name} ${item.version} (${item.packageType === 'source' ? 'source' : 'binary'}; minimum ${item.minimumVersion})\n  Repository: ${item.repository}`,
+            `• ${item.name} ${item.version} (${item.packageType === 'source' ? 'source' : 'binary'}; minimum ${item.minimumVersion})\n  Repository: ${redactUrlCredentials(item.repository)}`,
     );
     const buildNotice = request.packages.some((item) => item.sourceBuild)
         ? '\n\nA source build may be required and may need system build tools.'
@@ -65,29 +67,60 @@ export function createToolConsentService(
             );
         },
         intervalMs,
-        prompt: async (request): Promise<ToolConsentChoice> => {
-            const install = 'Install package';
-            const notNow = 'Not now';
-            const dontAskAgain = "Don't ask again";
-            const choice =
-                request.policy === 'once'
-                    ? await vscode.window.showWarningMessage(
-                          formatPlan(request),
-                          install,
-                          notNow,
-                          dontAskAgain,
-                      )
-                    : await vscode.window.showWarningMessage(formatPlan(request), install, notNow);
-            if (choice === install) {
-                return 'install';
-            }
-            if (choice === notNow) {
-                return 'notNow';
-            }
-            if (choice === dontAskAgain) {
-                return 'dontAskAgain';
-            }
-            return 'dismiss';
-        },
+        prompt: promptToolInstall,
     });
+}
+
+async function promptToolInstall(request: ToolConsentRequest): Promise<ToolConsentChoice> {
+    const install = 'Install package';
+    const notNow = 'Not now';
+    const dontAskAgain = "Don't ask again";
+    const choice =
+        request.policy === 'once'
+            ? await vscode.window.showWarningMessage(
+                  formatPlan(request),
+                  install,
+                  notNow,
+                  dontAskAgain,
+              )
+            : await vscode.window.showWarningMessage(formatPlan(request), install, notNow);
+    if (choice === install) {
+        return 'install';
+    }
+    if (choice === notNow) {
+        return 'notNow';
+    }
+    if (choice === dontAskAgain) {
+        return 'dontAskAgain';
+    }
+    return 'dismiss';
+}
+
+export function canPromptForStartupJdv(globalState: vscode.Memento): boolean {
+    return (
+        globalState.get(dismissedMinimumVersionKey('jdv')) !== TOOL_MINIMUM_VERSIONS.jdv &&
+        !hostSessionState.promptedPackages.has('jdv')
+    );
+}
+
+export async function confirmStartupJdv(
+    request: ToolConsentRequest,
+    globalState: vscode.Memento,
+    signal: AbortSignal,
+    isLive: () => boolean,
+): Promise<boolean> {
+    const key = dismissedMinimumVersionKey('jdv');
+    const minimum = TOOL_MINIMUM_VERSIONS.jdv;
+    if (signal.aborted || !isLive() || !canPromptForStartupJdv(globalState)) {
+        return false;
+    }
+    hostSessionState.promptedPackages.add('jdv');
+    const choice = await promptToolInstall(request);
+    if (signal.aborted || !isLive()) {
+        return false;
+    }
+    if (choice === 'dontAskAgain') {
+        await globalState.update(key, minimum);
+    }
+    return choice === 'install';
 }

@@ -1706,6 +1706,7 @@ function buildAttachSessionScript(
     const backend = resolveBackend();
     const jgdSocket = getSessionJgdSocket();
     const jgdCanPrompt = toolConsentDirectory.length > 0 && canPromptForJgdInstall(backend);
+    const jdvCanPrompt = toolConsentDirectory.length > 0 && canPromptForJdvInstall();
     const rstudioapiCanPrompt = toolConsentDirectory.length > 0 && canPromptForRStudioApiInstall();
     return [
         'local({',
@@ -1735,7 +1736,7 @@ function buildAttachSessionScript(
               ]),
         '  source(startup_helper, local = TRUE)',
         '  source(attach_helper, local = TRUE)',
-        `  vscode_r_attach_sess(endpoint, sess_src, managed_root, consent_dir, source_helper, installer_helper, ${asRStringLiteral(backend)}, tool_root = tool_root, tool_consent_directory = tool_consent_dir, tool_library_helper = tool_library_helper, tool_consent_helper = tool_consent_helper, tool_prepare_helper = tool_prepare_helper, jgd_can_prompt = jgd_can_prompt, jgd_minimum_version = ${asRStringLiteral(TOOL_MINIMUM_VERSIONS.jgd)}, rstudioapi_can_prompt = rstudioapi_can_prompt, rstudioapi_minimum_version = ${asRStringLiteral(TOOL_MINIMUM_VERSIONS.rstudioapi)}, use_rstudioapi = ${config().get<boolean>('session.emulateRStudioAPI') ? 'TRUE' : 'FALSE'}, track_variables = ${trackVariablesSetting() ? 'TRUE' : 'FALSE'}${attachment ? `, attachment_id = ${asRStringLiteral(attachment.attachmentId)}, auto_activate = ${attachment.autoActivate ? 'TRUE' : 'FALSE'}` : ''})`,
+        `  vscode_r_attach_sess(endpoint, sess_src, managed_root, consent_dir, source_helper, installer_helper, ${asRStringLiteral(backend)}, tool_root = tool_root, tool_consent_directory = tool_consent_dir, tool_library_helper = tool_library_helper, tool_consent_helper = tool_consent_helper, tool_prepare_helper = tool_prepare_helper, jgd_can_prompt = jgd_can_prompt, jgd_minimum_version = ${asRStringLiteral(TOOL_MINIMUM_VERSIONS.jgd)}, jdv_can_prompt = ${jdvCanPrompt ? 'TRUE' : 'FALSE'}, jdv_minimum_version = ${asRStringLiteral(TOOL_MINIMUM_VERSIONS.jdv)}, rstudioapi_can_prompt = rstudioapi_can_prompt, rstudioapi_minimum_version = ${asRStringLiteral(TOOL_MINIMUM_VERSIONS.rstudioapi)}, use_rstudioapi = ${config().get<boolean>('session.emulateRStudioAPI') ? 'TRUE' : 'FALSE'}, track_variables = ${trackVariablesSetting() ? 'TRUE' : 'FALSE'}${attachment ? `, attachment_id = ${asRStringLiteral(attachment.attachmentId)}, auto_activate = ${attachment.autoActivate ? 'TRUE' : 'FALSE'}` : ''})`,
         '    })',
         '    invisible(isTRUE(attached))',
         '  }, error = function(error) {',
@@ -1915,6 +1916,11 @@ export async function getToolConsentDirectory(): Promise<string> {
 export function canPromptForJgdInstall(backend: string): boolean {
     const policy = backend === 'jgd' ? 'always' : backend === 'auto' ? 'once' : undefined;
     return policy !== undefined && attachToolConsentService?.canPrompt(['jgd'], policy) === true;
+}
+
+/** Whether the running consent service may offer to install jdv. */
+export function canPromptForJdvInstall(): boolean {
+    return attachToolConsentService?.canPrompt(['jdv'], 'once') === true;
 }
 
 /** Whether the running consent service may offer to install rstudioapi. */
@@ -4671,7 +4677,7 @@ export async function cleanupSession(sessionId: string, closingSocket?: IpcSocke
 export async function sessionRequest(
     data: Record<string, unknown>,
     target: Session | string | null | undefined = activeSession,
-    options: RpcRequestOptions = {},
+    options: RpcRequestOptions & { throwOnError?: boolean } = {},
 ): Promise<unknown> {
     try {
         const owner = typeof target === 'string' ? sessions.get(target) : target;
@@ -4687,6 +4693,9 @@ export async function sessionRequest(
         }
         return await rpc.request(data, options);
     } catch (error) {
+        if (options.throwOnError) {
+            throw error;
+        }
         if (error instanceof Error && error.name === 'AbortError') {
             return undefined;
         }

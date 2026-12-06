@@ -18,9 +18,36 @@ display tabular data, graphics, [htmlwidgets](http://www.htmlwidgets.org/) and
 
 ### jdv
 
-When the [jdv](https://cran.r-project.org/package=jdv) package is installed in
-the library that the R session uses (`install.packages("jdv")`), `View()` on a
-data frame, matrix, list or Arrow data is served by jdv when it can be used.
+::: info New in vscode-R 3.6.0
+The jdv data viewer and its preparation at session startup are new in vscode-R 3.6.0.
+:::
+
+The [jdv](https://cran.r-project.org/package=jdv) package can serve `View()` for
+data frames, matrices, lists and Arrow data. vscode-R checks for a compatible
+copy when it starts or attaches a terminal session, starts R Interactive, or
+explicitly adopts an existing arf session. If it needs to install jdv, it asks
+during setup and installs into a vscode-R-managed library. User and project
+libraries are left alone. A source build may need system build tools.
+
+If you decline or preparation fails, the existing viewer remains available.
+vscode-R does not ask again during `View()` or when reconnecting to an
+Interactive session. If an incompatible jdv is already loaded, restart R
+before using a newer copy. For Arrow data, install nanoarrow separately
+in a library visible to the R session.
+
+R Interactive installs jdv in a separate R process that inherits the vscode-R
+extension host's environment. Proxy and certificate settings made only in the
+R session through `.Renviron` or `.Rprofile` do not reach the installer. Set
+the required environment variables for the extension host, or let vscode-R
+install jdv from an R terminal that can reach your repository, using the same R
+version and platform, then restart R Interactive.
+
+When arf asks you to approve code sent to it, R Interactive's jdv check needs
+approval in the arf terminal within a minute; without it, vscode-R skips the
+offer. Starting the session may then ask for approval again. A jdv that takes
+too long to load can make R Interactive fail to start; restart it after
+removing or updating that copy.
+
 The table and list viewers stay the same; jdv reads the pages, sorts and
 filters in R.
 

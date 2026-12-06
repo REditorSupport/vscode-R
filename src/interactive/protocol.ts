@@ -84,10 +84,28 @@ export interface AgentSnapshot {
     truncated?: string[];
 }
 
+/**
+ * How long the jdv startup check may wait when arf asks the user to approve it.
+ * Without approval it is skipped, and bootstrap may ask again.
+ */
+export const STARTUP_CHECK_APPROVAL_TIMEOUT = 60_000;
+
 export interface AgentSettings extends SessionIdentity {
     /** Completed processes whose transcripts precede this generation in the same window. */
     previousGenerations?: string[];
     label: string;
+    /** Loads a compatible jdv during bootstrap. */
+    jdvStartup?: {
+        toolRoot: string;
+        libraryHelper: string;
+        minimumVersion: string;
+        /** Present only when the extension can offer to install jdv. */
+        offer?: {
+            endpoint: string;
+            token: string;
+            environmentFile: string;
+        };
+    };
     directory: string;
     storage: string;
     provider: ProviderKind;

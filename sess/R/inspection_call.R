@@ -48,7 +48,9 @@ inspection_handlers <- function() {
   list(
     workspace = function(p) get_workspace_data(p$revision),
     workspace_children = function(p) get_workspace_children(p$name, p$path, p$start, p$view_id),
-    workspace_view = function(p) handle_workspace_view(p$name, p$path),
+    workspace_view = function(p) {
+      handle_workspace_view(p$name, p$path, p$jdv_revision, p$jdv_address)
+    },
     listview_navigate = function(p) handle_listview_navigate(p$view_id, p$path),
     listview_view = function(p) handle_listview_view(p$view_id, p$index, p$path),
     dataview_init = function(p) handle_dataview_init(p),
@@ -217,7 +219,9 @@ inspection_validate <- function(method, params) {
     },
     workspace_view = fields(
       name = one("name", string, required = TRUE),
-      path = one("path", inspection_check_selector_path, default = list())
+      path = one("path", inspection_check_selector_path, default = list()),
+      jdv_revision = one("jdv_revision", index),
+      jdv_address = one("jdv_address", string)
     ),
     listview_navigate = fields(
       view_id = one("view_id", string, required = TRUE),
