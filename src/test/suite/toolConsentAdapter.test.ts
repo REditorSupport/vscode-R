@@ -124,7 +124,7 @@ suite('Managed package consent persistence', () => {
                     'rstudioapi',
                     TOOL_MINIMUM_VERSIONS.rstudioapi,
                     '0.17.1',
-                    'https://user:token@packages.example.com',
+                    'https://user:pa@ss@packages.example.com',
                     'source',
                     'no',
                     '',
@@ -150,7 +150,7 @@ suite('Managed package consent persistence', () => {
             assert.ok(!/plot/i.test(text));
             // The prompt hides repository credentials; the plan keeps them.
             assert.ok(text.includes('https://***@packages.example.com'));
-            assert.ok(!text.includes('token'));
+            assert.ok(!text.includes('pa@ss'));
         } finally {
             await broker.stop();
             sandbox.restore();

@@ -7,7 +7,8 @@ import { isToolPackageName } from './toolVersions';
  */
 /** Hide user information, such as a token, in URLs quoted by a prompt or an error. */
 export function redactUrlCredentials(text: string): string {
-    return text.replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, '$1***@');
+    // Up to the last @ before the path: a password may itself contain @.
+    return text.replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/?#]*@/gi, '$1***@');
 }
 
 export type ToolConsentPolicy = 'always' | 'once';
