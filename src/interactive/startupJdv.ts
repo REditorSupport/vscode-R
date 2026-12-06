@@ -18,6 +18,29 @@ const PLAN_TIMEOUT = 30_000;
 const CONSENT_TIMEOUT = 180_000;
 const INSTALL_TIMEOUT = 300_000;
 export const STARTUP_WITH_JDV_TIMEOUT = PLAN_TIMEOUT + CONSENT_TIMEOUT + INSTALL_TIMEOUT + 90_000;
+const MAX_ENVIRONMENT_BYTES = 65536;
+
+/** Read a UTF-8 file, failing without reading past `limit` bytes. */
+export function readLimited(file: string, limit: number): string {
+    const descriptor = fs.openSync(file, 'r');
+    try {
+        const buffer = Buffer.alloc(limit + 1);
+        let length = 0;
+        while (length < buffer.length) {
+            const read = fs.readSync(descriptor, buffer, length, buffer.length - length, null);
+            if (read === 0) {
+                break;
+            }
+            length += read;
+        }
+        if (length > limit) {
+            throw new Error(`${path.basename(file)} is larger than ${limit} bytes`);
+        }
+        return buffer.toString('utf8', 0, length);
+    } finally {
+        fs.closeSync(descriptor);
+    }
+}
 
 /**
  * Run a process to completion without a buffer limit that could kill it: an
@@ -131,11 +154,7 @@ export async function launchWithStartupJdv(
             }
             // R writes its environment here rather than printing it: repository
             // URLs can carry credentials, and an adopted session shows its output.
-            const environment = fs.readFileSync(environmentFile, 'utf8');
-            if (Buffer.byteLength(environment) > 65536) {
-                throw new Error('R startup environment is too large');
-            }
-            const values = parseKeyValues(environment);
+            const values = parseKeyValues(readLimited(environmentFile, MAX_ENVIRONMENT_BYTES));
             const runtime = {
                 pid: Number(single(values, 'pid')),
                 rHome: single(values, 'rHome'),
