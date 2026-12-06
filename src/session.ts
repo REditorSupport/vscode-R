@@ -2529,9 +2529,10 @@ export function getTableHtml(
     sessionId: string | null = null,
     refreshable = false,
     tracking?: JdvTracking,
+    resources = resDir,
 ): string {
     const sessionHtml = getViewerSessionHtml(sessionId);
-    const codicons = webview.asWebviewUri(Uri.file(path.join(resDir, 'codicon.css'))).toString();
+    const codicons = webview.asWebviewUri(Uri.file(path.join(resources, 'codicon.css'))).toString();
     const pageSize = config().get<number>('session.data.pageSize', 500);
     const documentGeneration = ++documentGenerationRevision;
     documentGenerations.set(webview, documentGeneration);
@@ -2710,7 +2711,7 @@ export function getTableHtml(
     ${getDataViewerColumnPanelStyle()}
     ${getDataViewerStyle()}
     </style>
-    <script src="${String(webview.asWebviewUri(Uri.file(path.join(resDir, 'ag-grid-community.min.noStyle.js'))))}"></script>
+    <script src="${String(webview.asWebviewUri(Uri.file(path.join(resources, 'ag-grid-community.min.noStyle.js'))))}"></script>
     <script>
     const vscode = typeof acquireVsCodeApi === 'function' ? acquireVsCodeApi() : { postMessage: () => {} };
     const documentGeneration = ${documentGeneration};
@@ -3174,10 +3175,11 @@ export function getListHtml(
     sessionId: string | null = null,
     refreshable = false,
     tracking?: JdvTracking,
+    resources = resDir,
 ): string {
     const documentGeneration = ++documentGenerationRevision;
     documentGenerations.set(webview, documentGeneration);
-    const codicons = webview.asWebviewUri(Uri.file(path.join(resDir, 'codicon.css'))).toString();
+    const codicons = webview.asWebviewUri(Uri.file(path.join(resources, 'codicon.css'))).toString();
 
     return `
 <!doctype HTML>

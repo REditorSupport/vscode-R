@@ -336,7 +336,7 @@ function openJdvView(
         return;
     }
 
-    const resDir = path.join(extensionContext.extensionPath, 'dist', 'resources');
+    const resDir = resourceDirectory();
     const panel = window.createWebviewPanel(
         'dataview',
         title,
@@ -384,12 +384,24 @@ function openJdvView(
     webview.html = renderPanel(state);
 }
 
+// The session watcher's resource directory is unset when R Interactive runs without it.
+function resourceDirectory(): string {
+    return path.join(extensionContext.extensionPath, 'dist', 'resources');
+}
+
 function renderPanel(state: JdvPanel): string {
     const webview = state.panel.webview;
     const refreshable = canRefresh(state.descriptor);
     const tracking = state.descriptor.tracking;
     if (state.descriptor.kind === 'grid') {
-        return session.getTableHtml(webview, state.title, state.sessionId, refreshable, tracking);
+        return session.getTableHtml(
+            webview,
+            state.title,
+            state.sessionId,
+            refreshable,
+            tracking,
+            resourceDirectory(),
+        );
     }
     return session.getListHtml(
         webview,
@@ -398,6 +410,7 @@ function renderPanel(state: JdvPanel): string {
         state.sessionId,
         refreshable,
         tracking,
+        resourceDirectory(),
     );
 }
 
