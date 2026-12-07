@@ -140,8 +140,45 @@ suite('Generated file overwrite prompts', () => {
         assert.deepStrictEqual(fs.readdirSync(directory), ['.vscode']);
     });
 
-    for (const hasInstInclude of [true, false]) {
-        test(`compiler configuration ${hasInstInclude ? 'includes' : 'omits'} the package's inst/include when it ${hasInstInclude ? 'exists' : 'is missing'}`, async () => {
+    const instIncludeCases = [
+        {
+            name: "appends the package's inst/include after the compiler and LinkingTo paths",
+            hasInstInclude: true,
+            flags: '-Ivendor -I"/usr/share/R/include"',
+            expected: [
+                '${workspaceFolder}/src',
+                `\${workspaceFolder}/${path.join('src', 'vendor')}`,
+                '/usr/share/R/include',
+                '/library/Rcpp/include',
+                '${workspaceFolder}/inst/include',
+            ],
+        },
+        {
+            name: "keeps the position of the package's inst/include when the compiler reports it",
+            hasInstInclude: true,
+            flags: '-I../inst/include -Ivendor -I"/usr/share/R/include"',
+            expected: [
+                '${workspaceFolder}/src',
+                `\${workspaceFolder}/${path.join('inst', 'include')}`,
+                `\${workspaceFolder}/${path.join('src', 'vendor')}`,
+                '/usr/share/R/include',
+                '/library/Rcpp/include',
+            ],
+        },
+        {
+            name: "omits the package's inst/include when it is missing",
+            hasInstInclude: false,
+            flags: '-Ivendor -I"/usr/share/R/include"',
+            expected: [
+                '${workspaceFolder}/src',
+                `\${workspaceFolder}/${path.join('src', 'vendor')}`,
+                '/usr/share/R/include',
+                '/library/Rcpp/include',
+            ],
+        },
+    ];
+    for (const { name, hasInstInclude, flags, expected } of instIncludeCases) {
+        test(`compiler configuration ${name}`, async () => {
             (util.getRpath as sinon.SinonStub).resolves('/R path/R');
             sandbox.stub(util, 'spawnAsync').resolves({
                 pid: 1,
@@ -149,9 +186,15 @@ suite('Generated file overwrite prompts', () => {
                 stderr: '',
                 status: 0,
                 signal: null,
-                stdout: 'R CMD SHLIB\ng++ -I"/usr/share/R/include" -std=gnu++17\n',
+                stdout: `R CMD SHLIB\ng++ ${flags} -std=gnu++17\n`,
             });
-            sandbox.stub(util, 'executeRCommand').resolves('');
+            // Only the DESCRIPTION script reports LinkingTo include directories.
+            sandbox
+                .stub(util, 'executeRCommand')
+                .callsFake((command) =>
+                    Promise.resolve(command.startsWith('source(') ? '/library/Rcpp/include' : ''),
+                );
+            fs.writeFileSync(path.join(directory, 'DESCRIPTION'), 'LinkingTo: Rcpp\n');
             if (hasInstInclude) {
                 fs.mkdirSync(path.join(directory, 'inst', 'include'), { recursive: true });
             }
@@ -159,16 +202,7 @@ suite('Generated file overwrite prompts', () => {
             const settings = JSON.parse(
                 fs.readFileSync(path.join(directory, '.vscode', 'c_cpp_properties.json'), 'utf8'),
             ) as { configurations: Array<{ includePath: string[] }> };
-            assert.deepStrictEqual(
-                settings.configurations[0].includePath,
-                hasInstInclude
-                    ? [
-                          '${workspaceFolder}/src',
-                          '${workspaceFolder}/inst/include',
-                          '/usr/share/R/include',
-                      ]
-                    : ['${workspaceFolder}/src', '/usr/share/R/include'],
-            );
+            assert.deepStrictEqual(settings.configurations[0].includePath, expected);
         });
     }
 

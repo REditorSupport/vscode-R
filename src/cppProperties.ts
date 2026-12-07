@@ -100,16 +100,21 @@ async function generateCppPropertiesProc(workspaceFolder: string) {
 
     // Combine information
     const envIncludes: string[] = ['${workspaceFolder}/src'];
-    // Headers the package exports to other packages are also visible to its own sources
-    if (fs.existsSync(path.join(workspaceFolder, 'inst', 'include'))) {
-        envIncludes.push('${workspaceFolder}/inst/include');
-    }
     envIncludes.push(
         ...compileInfo.compIncludes.map((v) =>
             path.isAbsolute(v) ? v : `\${workspaceFolder}/${path.join('src', v)}`,
         ),
     );
     envIncludes.push(...linkingToIncludes);
+    // The package's own exported headers come last, so that they never shadow a header
+    // the compiler finds earlier. Keep the position of an entry the compiler already reports.
+    const instInclude = path.join(workspaceFolder, 'inst', 'include');
+    const compilerReportsInstInclude = compileInfo.compIncludes.some(
+        (v) => path.resolve(workspaceFolder, 'src', v) === instInclude,
+    );
+    if (!compilerReportsInstInclude && fs.existsSync(instInclude)) {
+        envIncludes.push('${workspaceFolder}/inst/include');
+    }
 
     const envDefines = compileInfo.compDefines;
 
