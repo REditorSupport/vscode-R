@@ -140,6 +140,38 @@ suite('Generated file overwrite prompts', () => {
         assert.deepStrictEqual(fs.readdirSync(directory), ['.vscode']);
     });
 
+    for (const hasInstInclude of [true, false]) {
+        test(`compiler configuration ${hasInstInclude ? 'includes' : 'omits'} the package's inst/include when it ${hasInstInclude ? 'exists' : 'is missing'}`, async () => {
+            (util.getRpath as sinon.SinonStub).resolves('/R path/R');
+            sandbox.stub(util, 'spawnAsync').resolves({
+                pid: 1,
+                output: [],
+                stderr: '',
+                status: 0,
+                signal: null,
+                stdout: 'R CMD SHLIB\ng++ -I"/usr/share/R/include" -std=gnu++17\n',
+            });
+            sandbox.stub(util, 'executeRCommand').resolves('');
+            if (hasInstInclude) {
+                fs.mkdirSync(path.join(directory, 'inst', 'include'), { recursive: true });
+            }
+            await generateCppProperties();
+            const settings = JSON.parse(
+                fs.readFileSync(path.join(directory, '.vscode', 'c_cpp_properties.json'), 'utf8'),
+            ) as { configurations: Array<{ includePath: string[] }> };
+            assert.deepStrictEqual(
+                settings.configurations[0].includePath,
+                hasInstInclude
+                    ? [
+                          '${workspaceFolder}/src',
+                          '${workspaceFolder}/inst/include',
+                          '/usr/share/R/include',
+                      ]
+                    : ['${workspaceFolder}/src', '/usr/share/R/include'],
+            );
+        });
+    }
+
     test('unavailable R preserves the existing lint configuration after confirming overwrite', async () => {
         sandbox
             .stub(vscode.window, 'showWarningMessage')

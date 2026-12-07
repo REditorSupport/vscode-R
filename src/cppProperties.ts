@@ -100,6 +100,10 @@ async function generateCppPropertiesProc(workspaceFolder: string) {
 
     // Combine information
     const envIncludes: string[] = ['${workspaceFolder}/src'];
+    // Headers the package exports to other packages are also visible to its own sources
+    if (fs.existsSync(path.join(workspaceFolder, 'inst', 'include'))) {
+        envIncludes.push('${workspaceFolder}/inst/include');
+    }
     envIncludes.push(
         ...compileInfo.compIncludes.map((v) =>
             path.isAbsolute(v) ? v : `\${workspaceFolder}/${path.join('src', v)}`,
