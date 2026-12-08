@@ -7,6 +7,7 @@ import { withRpcCancellation } from './nativeRpc';
 import { globalRHelp } from './extension';
 import { config } from './util';
 import { getChunks } from './rmarkdown';
+import { getRmdCompletionRange } from './completionRange';
 import { CompletionItemKind } from 'vscode-languageclient';
 
 // Get with names(roxygen2:::default_tags())
@@ -311,6 +312,7 @@ export class LiveCompletionItemProvider implements vscode.CompletionItemProvider
     ): Promise<vscode.CompletionItem[]> {
         const items: vscode.CompletionItem[] = [];
         const version = document.version;
+        const range = getRmdCompletionRange(document, position);
         const activeSession = session.sessionForDocument(document.uri);
         if (token.isCancellationRequested || !activeSession?.workspaceData?.globalenv) {
             return items;
@@ -435,6 +437,9 @@ export class LiveCompletionItemProvider implements vscode.CompletionItemProvider
             );
         }
 
+        for (const item of items) {
+            item.range = range;
+        }
         return token.isCancellationRequested ||
             document.version !== version ||
             session.sessionForDocument(document.uri) !== activeSession
