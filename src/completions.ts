@@ -7,7 +7,7 @@ import { withRpcCancellation } from './nativeRpc';
 import { globalRHelp } from './extension';
 import { config } from './util';
 import { getChunks } from './rmarkdown';
-import { getRmdCompletionRange, setDefaultCompletionRange } from './completionRange';
+import { getRmdCompletionRange } from './completionRange';
 import { CompletionItemKind } from 'vscode-languageclient';
 
 // Get with names(roxygen2:::default_tags())
@@ -437,7 +437,9 @@ export class LiveCompletionItemProvider implements vscode.CompletionItemProvider
             );
         }
 
-        setDefaultCompletionRange(items, range);
+        for (const item of items) {
+            item.range = range;
+        }
         return token.isCancellationRequested ||
             document.version !== version ||
             session.sessionForDocument(document.uri) !== activeSession

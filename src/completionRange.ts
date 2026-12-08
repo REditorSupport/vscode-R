@@ -1,4 +1,4 @@
-import type { CompletionItem, Position, Range, TextDocument } from 'vscode';
+import type { Position, Range, TextDocument } from 'vscode';
 
 // VS Code's default word separators, except for the dot.
 const dottedWord = /[^\s`~!@#$%^&*()\-=+[{\]}\\|;:'",<>/?]+/;
@@ -23,17 +23,4 @@ export function getRmdCompletionRange(
         return undefined;
     }
     return { inserting: replacing.with({ end: position }), replacing };
-}
-
-/** Set the range of completion items that do not already have one. */
-export function setDefaultCompletionRange(
-    items: readonly CompletionItem[],
-    range: CompletionItem['range'],
-): void {
-    if (!range) {
-        return;
-    }
-    for (const item of items) {
-        item.range ??= range;
-    }
 }

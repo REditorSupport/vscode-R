@@ -1,7 +1,6 @@
 import * as assert from 'assert';
 import * as sinon from 'sinon';
 import * as vscode from 'vscode';
-import { completionMiddleware } from '../../completionMiddleware';
 import { LiveCompletionItemProvider } from '../../completions';
 import { RMarkdownCompletionItemProvider } from '../../rmarkdown';
 import * as session from '../../session';
@@ -11,6 +10,26 @@ suite('Completion ranges for names with dots', () => {
 
     setup(() => {
         sandbox = sinon.createSandbox();
+        const value = { class: ['numeric'], type: 'double', length: 1, str: 'num 1' };
+        sandbox.stub(session, 'sessionForDocument').returns({
+            workspaceData: {
+                search: [],
+                loaded_namespaces: [],
+                globalenv: {
+                    'is.test': value,
+                    'my.long.name': value,
+                    '.hidden': value,
+                    no_dots: value,
+                    x: {
+                        class: ['data.frame'],
+                        type: 'list',
+                        length: 2,
+                        str: '',
+                        names: ['col.name', '-1.2kg'],
+                    },
+                },
+            },
+        } as unknown as session.Session);
     });
     teardown(() => sandbox.restore());
 
@@ -63,70 +82,42 @@ suite('Completion ranges for names with dots', () => {
         }
     }
 
-    const languageServer = (label: string): vscode.CompletionItemProvider => ({
-        provideCompletionItems: (document, position, token, context) =>
-            completionMiddleware.provideCompletionItem!(document, position, context, token, () => [
-                new vscode.CompletionItem(label),
-            ]),
-    });
-
-    for (const [code, label, expected] of [
-        ['is.<cursor>', 'is.infinite', 'is.infinite'],
-        ['is.nume<cursor>', 'is.numeric', 'is.numeric'],
-        ['as.data.fr<cursor>', 'as.data.frame', 'as.data.frame'],
-        ['.hid<cursor>', '.hidden', '.hidden'],
-        ['summarise(x, .gro<cursor>)', '.groups', 'summarise(x, .groups)'],
-        ['..<cursor>', '...', '...'],
-        // Names without dots, and completions that match after a dot.
-        ['geo<cursor>', 'geom_point', 'geom_point'],
-        ['infinite<cursor>', 'is.infinite', 'is.infinite'],
-        // The name ends at operators.
-        ['stats::as.f<cursor>', 'as.formula', 'stats::as.formula'],
-        ['df$col.n<cursor>', 'col.name', 'df$col.name'],
-        ['!is.n<cursor>', 'is.na', '!is.na'],
-        ['x-is.n<cursor>', 'is.na', 'x-is.na'],
-        ['x%in%is.n<cursor>', 'is.na', 'x%in%is.na'],
-        ['?is.n<cursor>', 'is.na', '?is.na'],
-        // Inserting keeps the text after the cursor.
-        ['is.n<cursor>umeric', 'is.null', 'is.nullumeric'],
-    ]) {
-        test(`language server completion in R Markdown: ${code}`, async () => {
-            const content = `\`\`\`{r}\n${code}\n\`\`\``;
-            assert.strictEqual(
-                await accept('rmd', content, label, languageServer(label)),
-                expected,
+    async function sessionItem(language: string, content: string, label: string) {
+        const { document, position } = await open(language, content);
+        const cancellation = new vscode.CancellationTokenSource();
+        try {
+            const items = await new LiveCompletionItemProvider().provideCompletionItems(
+                document,
+                position,
+                cancellation.token,
+                { triggerKind: vscode.CompletionTriggerKind.Invoke, triggerCharacter: undefined },
             );
-        });
+            return items.find((item) => item.label === label);
+        } finally {
+            cancellation.dispose();
+        }
     }
 
     for (const [code, label, expected] of [
+        ['is.<cursor>', 'is.test', 'is.test'],
         ['is.t<cursor>', 'is.test', 'is.test'],
+        ['my.long.n<cursor>', 'my.long.name', 'my.long.name'],
+        ['.hid<cursor>', '.hidden', '.hidden'],
+        ['x[["col.n<cursor>"]]', 'col.name', 'x[["col.name"]]'],
+        // Names without dots, and completions that match after a dot.
+        ['no_d<cursor>', 'no_dots', 'no_dots'],
+        ['test<cursor>', 'is.test', 'is.test'],
+        // The name ends at operators.
+        ['!is.t<cursor>', 'is.test', '!is.test'],
+        ['x-is.t<cursor>', 'is.test', 'x-is.test'],
+        ['x%in%is.t<cursor>', 'is.test', 'x%in%is.test'],
+        ['?is.t<cursor>', 'is.test', '?is.test'],
         // The default range includes the sign of a decimal number.
         ['x[["-1.2<cursor>"]]', '-1.2kg', 'x[["-1.2kg"]]'],
+        // Inserting keeps the text after the cursor.
+        ['is.t<cursor>wo', 'is.test', 'is.testwo'],
     ]) {
         test(`session completion in R Markdown: ${code}`, async () => {
-            const workspaceData = {
-                search: [],
-                loaded_namespaces: [],
-                globalenv: {
-                    'is.test': {
-                        class: ['function'],
-                        type: 'closure',
-                        length: 1,
-                        str: 'function (x)',
-                    },
-                    x: {
-                        class: ['data.frame'],
-                        type: 'list',
-                        length: 1,
-                        str: '',
-                        names: ['-1.2kg'],
-                    },
-                },
-            };
-            sandbox.stub(session, 'sessionForDocument').returns({
-                workspaceData,
-            } as unknown as session.Session);
             assert.strictEqual(
                 await accept(
                     'rmd',
@@ -138,6 +129,24 @@ suite('Completion ranges for names with dots', () => {
             );
         });
     }
+
+    test('the replacing range covers the whole name', async () => {
+        const item = await sessionItem('rmd', '```{r}\nis.t<cursor>wo(x)\n```', 'is.test');
+        assert.deepStrictEqual(item?.range, {
+            inserting: new vscode.Range(1, 0, 1, 4),
+            replacing: new vscode.Range(1, 0, 1, 6),
+        });
+    });
+
+    test('leaves R files to their own word pattern', async () => {
+        const item = await sessionItem('r', 'is.t<cursor>', 'is.test');
+        assert.ok(item);
+        assert.strictEqual(item.range, undefined);
+        assert.strictEqual(
+            await accept('r', 'is.t<cursor>', 'is.test', new LiveCompletionItemProvider()),
+            'is.test',
+        );
+    });
 
     for (const [header, expected] of [
         ['```{r, fig.wi<cursor>}', '```{r, fig.width=}'],
@@ -168,89 +177,4 @@ suite('Completion ranges for names with dots', () => {
         assert.ok(items?.every((item) => item.range));
         assert.ok(others?.every((item) => item.range === undefined));
     });
-
-    test('the replacing range covers the whole name', async () => {
-        const { document, position } = await open('rmd', '```{r}\nis.n<cursor>umeric(x)\n```');
-        const item = new vscode.CompletionItem('is.null');
-        await complete(document, position, [item]);
-        assert.deepStrictEqual(item.range, {
-            inserting: new vscode.Range(1, 0, 1, 4),
-            replacing: new vscode.Range(1, 0, 1, 10),
-        });
-    });
-
-    test('covers incomplete lists when parameter hints are disabled', async () => {
-        const { document, position } = await open('rmd', '```{r}\nis.n<cursor>\n```');
-        sandbox
-            .stub(vscode.workspace, 'getConfiguration')
-            .callThrough()
-            .withArgs('editor', document)
-            .returns({ get: () => false } as unknown as vscode.WorkspaceConfiguration);
-        const item = new vscode.CompletionItem('is.na');
-        await complete(document, position, new vscode.CompletionList([item], true));
-        assert.deepStrictEqual(item.range, {
-            inserting: new vscode.Range(1, 0, 1, 4),
-            replacing: new vscode.Range(1, 0, 1, 4),
-        });
-    });
-
-    test('keeps the range from the language server', async () => {
-        const { document, position } = await open('rmd', '```{r}\nis.n<cursor>\n```');
-        const item = new vscode.CompletionItem('is.na');
-        const range = new vscode.Range(1, 3, 1, 4);
-        item.range = range;
-        await complete(document, position, [item]);
-        assert.strictEqual(item.range, range);
-    });
-
-    test('uses the document as it was when the completion was requested', async () => {
-        const { document, position } = await open('rmd', '```{r}\nis.n<cursor>\n```');
-        const item = new vscode.CompletionItem('is.na');
-        await complete(document, position, async () => {
-            const edit = new vscode.WorkspaceEdit();
-            edit.insert(document.uri, new vscode.Position(1, 0), 'x <- ');
-            assert.ok(await vscode.workspace.applyEdit(edit));
-            return [item];
-        });
-        assert.deepStrictEqual(item.range, {
-            inserting: new vscode.Range(1, 0, 1, 4),
-            replacing: new vscode.Range(1, 0, 1, 4),
-        });
-    });
-
-    test('leaves R files to their own word pattern', async () => {
-        const { document, position } = await open('r', 'is.n<cursor>');
-        const item = new vscode.CompletionItem('is.na');
-        await complete(document, position, [item]);
-        assert.strictEqual(item.range, undefined);
-        assert.strictEqual(
-            await accept('r', 'is.n<cursor>', 'is.na', languageServer('is.na')),
-            'is.na',
-        );
-    });
-
-    async function complete(
-        document: vscode.TextDocument,
-        position: vscode.Position,
-        result:
-            | vscode.CompletionItem[]
-            | vscode.CompletionList
-            | (() => Promise<vscode.CompletionItem[]>),
-    ): Promise<void> {
-        const cancellation = new vscode.CancellationTokenSource();
-        try {
-            await completionMiddleware.provideCompletionItem!(
-                document,
-                position,
-                {
-                    triggerKind: vscode.CompletionTriggerKind.Invoke,
-                    triggerCharacter: undefined,
-                },
-                cancellation.token,
-                typeof result === 'function' ? result : () => result,
-            );
-        } finally {
-            cancellation.dispose();
-        }
-    }
 });

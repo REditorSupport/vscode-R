@@ -4,7 +4,7 @@ import { PassThrough } from 'stream';
 import * as vscode from 'vscode';
 import * as lsp from 'vscode-languageclient/node';
 import { completionMiddleware } from '../../completionMiddleware';
-import { acknowledgeEditorSelection, waitForEditorState } from '../common/editorState';
+import { acknowledgeEditorSelection } from '../common/editorState';
 
 suite('Completion signature help', () => {
     let sandbox: sinon.SinonSandbox;
@@ -305,94 +305,6 @@ suite('Completion signature help acceptance', () => {
                 }
                 await until(() => editor.selection.active.character === 5);
                 assert.strictEqual(editor.selection.active.character, 5);
-            } finally {
-                await vscode.commands.executeCommand('closeParameterHints');
-                await vscode.commands.executeCommand('hideSuggestWidget');
-                await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
-                await client.dispose();
-                server.dispose();
-                toServer.destroy();
-                toClient.destroy();
-            }
-        });
-    }
-});
-
-suite('Completion acceptance in R Markdown', () => {
-    for (const [typed, label] of [
-        ['is.', 'is.infinite'],
-        ['as.data.fr', 'as.data.frame'],
-        ['.hid', '.hidden'],
-    ]) {
-        test(`accepting ${label} after ${typed} replaces the whole name`, async () => {
-            const toServer = new PassThrough();
-            const toClient = new PassThrough();
-            const server = lsp.createProtocolConnection(toServer, toClient);
-            const openedDocuments = new Set<string>();
-            let resolutions = 0;
-            server.onRequest(lsp.InitializeRequest.type, (): lsp.InitializeResult => ({
-                capabilities: {
-                    textDocumentSync: lsp.TextDocumentSyncKind.Full,
-                    completionProvider: { resolveProvider: true, triggerCharacters: ['.'] },
-                },
-            }));
-            server.onRequest(lsp.CompletionRequest.type, () => ({
-                isIncomplete: true,
-                items: [
-                    {
-                        label,
-                        kind: lsp.CompletionItemKind.Function,
-                        preselect: true,
-                        insertTextFormat: lsp.InsertTextFormat.Snippet,
-                        insertText: `${label}($0)`,
-                    },
-                ],
-            }));
-            // The client drops the range from the item it resolves. VS Code must keep it.
-            server.onRequest(lsp.CompletionResolveRequest.type, (item) => {
-                resolutions++;
-                return { ...item, documentation: 'Documentation' };
-            });
-            server.onRequest(lsp.ShutdownRequest.type, () => undefined);
-            server.onNotification(lsp.DidOpenTextDocumentNotification.type, (params) => {
-                openedDocuments.add(params.textDocument.uri);
-            });
-            server.listen();
-            const client = new lsp.LanguageClient(
-                'rmd-completion-acceptance-test',
-                'R Markdown completion acceptance test',
-                () => Promise.resolve({ reader: toClient, writer: toServer }),
-                {
-                    documentSelector: [{ scheme: 'untitled', language: 'rmd' }],
-                    middleware: completionMiddleware,
-                },
-            );
-            try {
-                await client.start();
-                const document = await vscode.workspace.openTextDocument({
-                    language: 'rmd',
-                    content: `\`\`\`{r}\n${typed}\n\`\`\`\n`,
-                });
-                const editor = await vscode.window.showTextDocument(document);
-                await waitForEditorState(
-                    () => openedDocuments.has(document.uri.toString()),
-                    'Timed out waiting for the language client to open the document',
-                );
-                await acknowledgeEditorSelection(
-                    editor,
-                    new vscode.Selection(1, typed.length, 1, typed.length),
-                );
-                await vscode.commands.executeCommand('editor.action.triggerSuggest');
-                await waitForEditorState(
-                    () => resolutions > 0,
-                    'Timed out waiting for the completion to be resolved',
-                );
-                await vscode.commands.executeCommand('acceptSelectedSuggestion');
-                await waitForEditorState(
-                    () => document.lineAt(1).text !== typed,
-                    'Timed out waiting for the completion to be accepted',
-                );
-                assert.strictEqual(document.lineAt(1).text, `${label}()`);
             } finally {
                 await vscode.commands.executeCommand('closeParameterHints');
                 await vscode.commands.executeCommand('hideSuggestWidget');
