@@ -99,27 +99,45 @@ suite('Completion ranges for names with dots', () => {
         });
     }
 
-    test('session completion in R Markdown', async () => {
-        const workspaceData = {
-            search: [],
-            loaded_namespaces: [],
-            globalenv: {
-                'is.test': { class: ['function'], type: 'closure', length: 1, str: 'function (x)' },
-            },
-        };
-        sandbox.stub(session, 'sessionForDocument').returns({
-            workspaceData,
-        } as unknown as session.Session);
-        assert.strictEqual(
-            await accept(
-                'rmd',
-                '```{r}\nis.t<cursor>\n```',
-                'is.test',
-                new LiveCompletionItemProvider(),
-            ),
-            'is.test',
-        );
-    });
+    for (const [code, label, expected] of [
+        ['is.t<cursor>', 'is.test', 'is.test'],
+        // The default range includes the sign of a decimal number.
+        ['x[["-1.2<cursor>"]]', '-1.2kg', 'x[["-1.2kg"]]'],
+    ]) {
+        test(`session completion in R Markdown: ${code}`, async () => {
+            const workspaceData = {
+                search: [],
+                loaded_namespaces: [],
+                globalenv: {
+                    'is.test': {
+                        class: ['function'],
+                        type: 'closure',
+                        length: 1,
+                        str: 'function (x)',
+                    },
+                    x: {
+                        class: ['data.frame'],
+                        type: 'list',
+                        length: 1,
+                        str: '',
+                        names: ['-1.2kg'],
+                    },
+                },
+            };
+            sandbox.stub(session, 'sessionForDocument').returns({
+                workspaceData,
+            } as unknown as session.Session);
+            assert.strictEqual(
+                await accept(
+                    'rmd',
+                    `\`\`\`{r}\n${code}\n\`\`\``,
+                    label,
+                    new LiveCompletionItemProvider(),
+                ),
+                expected,
+            );
+        });
+    }
 
     for (const [header, expected] of [
         ['```{r, fig.wi<cursor>}', '```{r, fig.width=}'],

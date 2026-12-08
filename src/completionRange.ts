@@ -18,7 +18,11 @@ export function getRmdCompletionRange(
         return undefined;
     }
     const replacing = document.getWordRangeAtPosition(position, dottedWord);
-    return replacing && { inserting: replacing.with({ end: position }), replacing };
+    // The default range can start earlier: it includes the sign of a decimal number.
+    if (!replacing || document.getWordRangeAtPosition(position)?.start.isBefore(replacing.start)) {
+        return undefined;
+    }
+    return { inserting: replacing.with({ end: position }), replacing };
 }
 
 /** Set the range of completion items that do not already have one. */
