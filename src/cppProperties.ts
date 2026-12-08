@@ -10,6 +10,7 @@ import {
     createTempDir,
     spawnAsync,
     ToRStringLiteral,
+    isDirSafe,
 } from './util';
 import { extensionContext } from './extension';
 
@@ -112,7 +113,7 @@ async function generateCppPropertiesProc(workspaceFolder: string) {
     const compilerReportsInstInclude = compileInfo.compIncludes.some(
         (v) => path.resolve(workspaceFolder, 'src', v) === instInclude,
     );
-    if (!compilerReportsInstInclude && fs.existsSync(instInclude)) {
+    if (!compilerReportsInstInclude && isDirSafe(instInclude)) {
         envIncludes.push('${workspaceFolder}/inst/include');
     }
 

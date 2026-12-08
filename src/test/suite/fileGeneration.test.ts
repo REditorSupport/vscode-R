@@ -143,7 +143,7 @@ suite('Generated file overwrite prompts', () => {
     const instIncludeCases = [
         {
             name: "appends the package's inst/include after the compiler and LinkingTo paths",
-            hasInstInclude: true,
+            instInclude: 'directory',
             flags: '-Ivendor -I"/usr/share/R/include"',
             expected: [
                 '${workspaceFolder}/src',
@@ -155,7 +155,7 @@ suite('Generated file overwrite prompts', () => {
         },
         {
             name: "keeps the position of the package's inst/include when the compiler reports it",
-            hasInstInclude: true,
+            instInclude: 'directory',
             flags: '-I../inst/include -Ivendor -I"/usr/share/R/include"',
             expected: [
                 '${workspaceFolder}/src',
@@ -167,7 +167,18 @@ suite('Generated file overwrite prompts', () => {
         },
         {
             name: "omits the package's inst/include when it is missing",
-            hasInstInclude: false,
+            instInclude: 'missing',
+            flags: '-Ivendor -I"/usr/share/R/include"',
+            expected: [
+                '${workspaceFolder}/src',
+                `\${workspaceFolder}/${path.join('src', 'vendor')}`,
+                '/usr/share/R/include',
+                '/library/Rcpp/include',
+            ],
+        },
+        {
+            name: "omits the package's inst/include when it is a regular file",
+            instInclude: 'file',
             flags: '-Ivendor -I"/usr/share/R/include"',
             expected: [
                 '${workspaceFolder}/src',
@@ -177,7 +188,7 @@ suite('Generated file overwrite prompts', () => {
             ],
         },
     ];
-    for (const { name, hasInstInclude, flags, expected } of instIncludeCases) {
+    for (const { name, instInclude, flags, expected } of instIncludeCases) {
         test(`compiler configuration ${name}`, async () => {
             (util.getRpath as sinon.SinonStub).resolves('/R path/R');
             sandbox.stub(util, 'spawnAsync').resolves({
@@ -195,8 +206,11 @@ suite('Generated file overwrite prompts', () => {
                     Promise.resolve(command.startsWith('source(') ? '/library/Rcpp/include' : ''),
                 );
             fs.writeFileSync(path.join(directory, 'DESCRIPTION'), 'LinkingTo: Rcpp\n');
-            if (hasInstInclude) {
+            if (instInclude === 'directory') {
                 fs.mkdirSync(path.join(directory, 'inst', 'include'), { recursive: true });
+            } else if (instInclude === 'file') {
+                fs.mkdirSync(path.join(directory, 'inst'));
+                fs.writeFileSync(path.join(directory, 'inst', 'include'), '');
             }
             await generateCppProperties();
             const settings = JSON.parse(
