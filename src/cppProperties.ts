@@ -10,6 +10,7 @@ import {
     createTempDir,
     spawnAsync,
     ToRStringLiteral,
+    isDirSafe,
 } from './util';
 import { extensionContext } from './extension';
 
@@ -106,6 +107,15 @@ async function generateCppPropertiesProc(workspaceFolder: string) {
         ),
     );
     envIncludes.push(...linkingToIncludes);
+    // The package's own exported headers come last, so that they never shadow a header
+    // the compiler finds earlier. Keep the position of an entry the compiler already reports.
+    const instInclude = path.join(workspaceFolder, 'inst', 'include');
+    const compilerReportsInstInclude = compileInfo.compIncludes.some(
+        (v) => path.resolve(workspaceFolder, 'src', v) === instInclude,
+    );
+    if (!compilerReportsInstInclude && isDirSafe(instInclude)) {
+        envIncludes.push('${workspaceFolder}/inst/include');
+    }
 
     const envDefines = compileInfo.compDefines;
 
