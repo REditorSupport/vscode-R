@@ -76,8 +76,9 @@ longer forces the standard viewer: if that was your 2.x configuration, set
 
 ## Data viewer Settings
 
-- `r.session.data.pageSize`: the number of rows requested per page in the data
-  viewer. `0` disables pagination.
+- `r.session.data.pageSize`: the number of rows per page in the data viewer.
+  The default, `0`, enables continuous scrolling. Set a positive value to
+  enable pagination.
 - `r.session.viewers.trackVariables`: with [jdv](../features/interactive-viewers.md#jdv)
   and R >= 4.6, update the data viewer when the variable passed to `View()` is
   reassigned. Applies to R terminals started or attached after the setting is
