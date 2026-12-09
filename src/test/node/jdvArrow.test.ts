@@ -352,7 +352,7 @@ function helloParams(limits: Record<string, number> = {}): JsonObject {
         protocol: 1,
         session: 'producer-1',
         wake: true,
-        producer: { name: 'jdv', version: '0.1.0', runtime: { name: 'R', version: '4.5.2' } },
+        producer: { name: 'jdv', version: '0.1.1', runtime: { name: 'R', version: '4.5.2' } },
         limits: {
             max_unacked_frames: 264,
             max_unacked_bytes: 1048577,

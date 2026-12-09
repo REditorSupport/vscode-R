@@ -854,89 +854,115 @@ sess::display("display-${cell}", "text/plain"); cat("stderr-${cell}\\n", file=st
         params: Record<string, unknown>;
     }): Promise<Record<string, unknown>> => client.request('inspect', request);
 
-    test('jdv Arrow views send display-only totals for sized sources', async function () {
-        if (!(await jdvAvailable())) {
-            this.skip();
-            return;
-        }
-        const available = (
-            await run('Rscript', [
-                '--vanilla',
-                '-e',
-                "cat(requireNamespace('nanoarrow', quietly=TRUE), requireNamespace('arrow', quietly=TRUE))",
-            ])
-        ).stdout
-            .trim()
-            .split(/\s+/);
-        if (available[0] !== 'TRUE') {
-            this.skip();
-            return;
-        }
-        const sized = available[1] === 'TRUE';
-        const opened: { peer: JdvPeer; params: JsonObject }[] = [];
-        const host = await JdvHost.create({
-            viewOpen: (peer, params) => opened.push({ peer, params }),
-            viewClosed: () => undefined,
-            viewUpdateFailed: () => undefined,
-            viewTracking: () => undefined,
-            disconnected: () => undefined,
-        });
-        const hints: { method: string; params: Record<string, unknown> }[] = [];
-        client.on('hint', (method: string, params: Record<string, unknown>) =>
-            hints.push({ method, params }),
-        );
-        try {
-            assert.strictEqual(await claimControl(client, { jdvAddress: host.address }), true);
-            const source = sized
-                ? 'arrow::Table$create(data.frame(a=1:3))'
-                : 'nanoarrow::as_nanoarrow_array_stream(data.frame(a=1:3))';
-            const id = await submit(`utils::View(${source}, "Arrow count test")`);
-            assert.strictEqual((await finished(id)).state, 'success');
-            await until(() => opened.length > 0);
-            const { peer, params } = opened[0];
-            assert.strictEqual(params.access, 'sequential');
-            assert.strictEqual(params.nrow, null);
-            if (sized) {
-                await until(() => hints.length > 0);
-                assert.deepStrictEqual(hints, [
-                    {
-                        method: 'jdv/rowCount',
-                        params: {
-                            view: params.view,
-                            generation: params.generation,
-                            nrow: 3,
-                            address: host.address,
-                        },
-                    },
-                ]);
-            } else {
-                assert.deepStrictEqual(hints, []);
+    for (const { name, producer, source, sized = false, workspace = false } of [
+        {
+            name: 'Polars DataFrame',
+            producer: 'polars',
+            source: 'polars::pl$DataFrame(a=1:3)',
+            sized: true,
+        },
+        {
+            name: 'Polars LazyFrame from Workspace',
+            producer: 'polars',
+            source: 'polars::pl$DataFrame(a=1:3)$lazy()',
+            workspace: true,
+        },
+        {
+            name: 'nanoarrow stream',
+            producer: 'nanoarrow',
+            source: 'nanoarrow::as_nanoarrow_array_stream(data.frame(a=1:3))',
+        },
+    ]) {
+        test(`jdv streams rows from ${name}`, async function () {
+            if (!(await jdvAvailable())) {
+                this.skip();
+                return;
             }
-            // The hint is live only: neither the delivered events nor the
-            // journal files keep the listener address.
-            assert.ok(!JSON.stringify(events).includes(host.address));
-            const storage = path.join(root, manifest.id, manifest.generation);
-            const journals = fs.readdirSync(storage).filter((file) => file.endsWith('.jsonl'));
-            assert.ok(journals.length > 0);
-            for (const name of journals) {
-                assert.ok(
-                    !fs.readFileSync(path.join(storage, name), 'utf8').includes(host.address),
-                    `${name} contains the jdv listener address`,
-                );
+            const available = await submit(`cat(requireNamespace("${producer}", quietly=TRUE))`);
+            assert.strictEqual((await finished(available)).state, 'success');
+            if (text(available).trim() !== 'TRUE') {
+                this.skip();
+                return;
             }
-            const page = await peer.requestWithBody('stream/next', {
-                view: params.view,
-                generation: params.generation,
-                max_rows: 2,
+            const opened: { peer: JdvPeer; params: JsonObject }[] = [];
+            const host = await JdvHost.create({
+                viewOpen: (peer, params) => opened.push({ peer, params }),
+                viewClosed: () => undefined,
+                viewUpdateFailed: () => undefined,
+                viewTracking: () => undefined,
+                disconnected: () => undefined,
             });
-            assert.strictEqual((page.result as JsonObject).rows_seen, 2);
-            assert.strictEqual((page.result as JsonObject).done, false);
-            assert.ok(page.body);
-        } finally {
-            await claimControl(client).catch(() => undefined);
-            host.dispose();
-        }
-    });
+            const hints: { method: string; params: Record<string, unknown> }[] = [];
+            const onHint = (method: string, params: Record<string, unknown>) => {
+                if (method === 'jdv/rowCount') {
+                    hints.push({ method, params });
+                }
+            };
+            client.on('hint', onHint);
+            try {
+                assert.strictEqual(await claimControl(client, { jdvAddress: host.address }), true);
+                const id = await submit(`source_for_view <- ${source}`);
+                assert.strictEqual((await finished(id)).state, 'success');
+                if (workspace) {
+                    assert.strictEqual(
+                        await inspect({
+                            method: 'workspace_view',
+                            params: { name: 'source_for_view' },
+                        }),
+                        true,
+                    );
+                } else {
+                    const view = await submit('utils::View(source_for_view, "Stream test")');
+                    assert.strictEqual((await finished(view)).state, 'success');
+                }
+                await until(() => opened.length > 0);
+                const { peer, params } = opened[0];
+                assert.strictEqual(params.access, 'sequential');
+                assert.strictEqual(params.nrow, null);
+                assert.strictEqual(params.title, workspace ? 'source_for_view' : 'Stream test');
+                if (sized) {
+                    await until(() => hints.length > 0);
+                    assert.deepStrictEqual(hints, [
+                        {
+                            method: 'jdv/rowCount',
+                            params: {
+                                view: params.view,
+                                generation: params.generation,
+                                nrow: 3,
+                                address: host.address,
+                            },
+                        },
+                    ]);
+                } else {
+                    assert.deepStrictEqual(hints, []);
+                }
+                // The hint is live only: neither the delivered events nor the
+                // journal files keep the listener address.
+                assert.ok(!JSON.stringify(events).includes(host.address));
+                const storage = path.join(root, manifest.id, manifest.generation);
+                const journals = fs.readdirSync(storage).filter((file) => file.endsWith('.jsonl'));
+                assert.ok(journals.length > 0);
+                for (const name of journals) {
+                    assert.ok(
+                        !fs.readFileSync(path.join(storage, name), 'utf8').includes(host.address),
+                        `${name} contains the jdv listener address`,
+                    );
+                }
+                const page = await peer.requestWithBody('stream/next', {
+                    view: params.view,
+                    generation: params.generation,
+                    max_rows: 2,
+                });
+                assert.strictEqual((page.result as JsonObject).rows_seen, 2);
+                assert.strictEqual((page.result as JsonObject).done, false);
+                assert.ok(page.body);
+            } finally {
+                client.off('hint', onHint);
+                await claimControl(client).catch(() => undefined);
+                host.dispose();
+            }
+        });
+    }
 
     test('inline tables page, sort and filter through one jdv handle per output', async function () {
         if (!(await jdvAvailable())) {

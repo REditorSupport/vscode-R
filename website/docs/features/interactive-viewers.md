@@ -17,8 +17,9 @@ When jdv is available, `View()` will open a tab to view the object.
 | Object type | Viewer |
 | --- | --- |
 | `data.frame` or `matrix` | paged table viewer |
-| [Apache Arrow](https://arrow.apache.org/docs/r/) table | paged table viewer |
-| Polars DataFrame | paged table viewer |
+| [Apache Arrow](https://arrow.apache.org/docs/r/) tables, batches, readers, datasets, and dplyr queries | forward-only table viewer |
+| Polars DataFrame, Series, or LazyFrame | forward-only table viewer |
+| nanoarrow array stream | forward-only table viewer |
 | other R objects, including lists | tree viewer |
 
 ### jdv
@@ -29,17 +30,16 @@ The jdv data viewer and its preparation at session startup are new in vscode-R 3
 
 The [jdv](https://cran.r-project.org/package=jdv) package can serve `View()` for
 data frames, matrices, lists and Arrow data. vscode-R checks for a compatible
-copy when it starts or attaches a terminal session, starts R Interactive, or
-explicitly adopts an existing arf session. If it needs to install jdv, it asks
-during setup and installs into a vscode-R-managed library. User and project
-libraries are left alone. A source build may need system build tools.
+copy (0.1.1 or later) when it starts or attaches a terminal session, starts R
+Interactive, or explicitly adopts an existing arf session. If it needs to install
+jdv, it asks during setup and installs into a vscode-R-managed library. User and
+project libraries are left alone. A source build may need system build tools.
 
 If jdv is unavailable, vscode-R leaves the session’s existing `View()` function in place.
 Workspace viewer actions explain why the VS Code viewer is unavailable.
 vscode-R does not ask again during `View()` or when reconnecting to an
 Interactive session. If an incompatible jdv is already loaded, restart R
-before using a newer copy. For Arrow data, install nanoarrow separately
-in a library visible to the R session.
+before using a newer copy.
 
 R Interactive installs jdv in a separate R process that inherits the vscode-R
 extension host's environment. Proxy and certificate settings made only in the
@@ -57,10 +57,10 @@ removing or updating that copy.
 jdv reads the pages, sorts and filters in R.
 
 - Filters offer the operators that jdv defines for each column type.
-- Arrow tables, record batch readers, nanoarrow array streams and Polars data
-  frames are read as forward-only streams without converting them to data
-  frames. This requires the nanoarrow package, and these views cannot be sorted
-  or filtered.
+- Arrow tables, record batches, readers, datasets, and dplyr queries, as well as
+  Polars DataFrames, Series, and LazyFrames, open as forward-only streams.
+  These views cannot be sorted or filtered. Arrow and Polars objects stream
+  directly from their packages. Only nanoarrow array streams require nanoarrow.
 - On R >= 4.6, `View(df)` follows the variable `df`: assigning a new value to it
   updates the open view. **View** on a top-level Workspace item follows its
   variable in the same way; nested items do not. Turn this off with

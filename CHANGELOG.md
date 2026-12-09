@@ -7,6 +7,7 @@
 - Restart R sessions started before updating the extension, or they cannot reconnect. (#2014)
 - Reload VS Code windows still running an older extension version before they take control of an R Interactive session. (#2015)
 - The VS Code data and list viewers now use jdv. If jdv is unavailable, R keeps its standard `View()` function.
+- The data viewer requires jdv 0.1.1 or later. Arrow and Polars objects can be viewed without nanoarrow.
 - Older R Interactive notebooks convert their saved data previews to static output when opened.
 - Workspace **View** no longer types `View()` code into the R console, so a user-defined `View()` is not called.
 - The R Interactive session agent now requires Node.js 22 or newer. If `r.interactive.nodePath` points to an older Node.js, update it or clear the setting to use VS Code's runtime.

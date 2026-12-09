@@ -558,20 +558,23 @@ handle_plot_latest <- function(params) {
   if (is.null(x)) y else x
 }
 
-.jdv_arrow_classes <- c(
+.jdv_sequential_classes <- c(
   "ArrowTabular",
   "RecordBatchReader",
+  "Dataset",
+  "arrow_dplyr_query",
   "nanoarrow_array_stream",
-  "polars_data_frame"
+  "polars_data_frame",
+  "polars_series",
+  "polars_lazy_frame"
 )
 
-.jdv_is_arrow <- function(x) {
-  inherits(x, .jdv_arrow_classes)
-}
-
-# Return a row-count hint when an Arrow source exposes dimensions without reading
-# its data. Forward-only readers and streams return NULL from nrow().
-.jdv_arrow_nrow <- function(x) {
+# Only use dimensions of materialized sources for the row-count hint. Asking
+# a lazy source for its dimensions can run the query before the stream opens.
+.jdv_sequential_nrow <- function(x) {
+  if (!inherits(x, c("ArrowTabular", "polars_data_frame"))) {
+    return(NULL)
+  }
   count <- tryCatch(nrow(x), error = function(e) NULL)
   if (
     is.numeric(count) &&
@@ -586,7 +589,7 @@ handle_plot_latest <- function(params) {
 }
 
 # The oldest jdv release whose handle API and protocol sess implements.
-.jdv_min_version <- "0.1.0"
+.jdv_min_version <- "0.1.1"
 
 # Whether the jdv namespace loads and is a supported version. An older
 # development build can load but lack parts of the API, such as
@@ -723,18 +726,13 @@ handle_plot_latest <- function(params) {
 # Only an embedding host that collects jdv_notifications() must call
 # jdv_rpc(NULL) first.
 .jdv_show <- function(x, title_key, binding = NULL, address = NULL) {
-  if (.jdv_is_arrow(x) && !requireNamespace("nanoarrow", quietly = TRUE)) {
-    stop(
-      "Install nanoarrow in a library visible to this R session to view Arrow data.",
-      call. = FALSE
-    )
-  }
-  row_count <- if (.jdv_is_arrow(x)) .jdv_arrow_nrow(x) else NULL
+  sequential <- inherits(x, .jdv_sequential_classes)
+  row_count <- if (sequential) .jdv_sequential_nrow(x) else NULL
   title <- if (nzchar(title_key)) title_key else NULL
   # Retry with a fixed value if jdv rejects the tracked binding.
   .jdv_show_registered(
     function() {
-      if (!is.null(binding) && !.jdv_is_arrow(x)) {
+      if (!is.null(binding) && !sequential) {
         registered <- tryCatch(
           {
             jdv::jdv_register(x, title = title, mode = "paged", binding = binding)
