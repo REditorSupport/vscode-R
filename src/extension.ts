@@ -20,6 +20,7 @@ import * as apiImplementation from './apiImplementation';
 import * as rHelp from './helpViewer';
 import * as completions from './completions';
 import { SessionSignatureHelpProvider } from './signatureHelp';
+import { reindentR } from './reindent';
 import * as plotViewer from './plotViewer';
 import { PlotManager } from './plotViewer/types';
 import { LanguageService } from './languageService';
@@ -114,6 +115,9 @@ export async function activate(
         'r.runCommandWithEditorPath': rTerminal.runCommandWithEditorPath,
         'r.runCommand': rTerminal.runCommand,
         'r.runSourcewithEcho': rmarkdown.runSourceWithEcho,
+
+        'r.reindentLines': () => reindentR(false),
+        'r.reindentSelectedLines': () => reindentR(true),
 
         // chunk related
         'r.selectCurrentChunk': rmarkdown.selectCurrentChunk,
