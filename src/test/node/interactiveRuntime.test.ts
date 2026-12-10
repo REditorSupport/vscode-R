@@ -856,6 +856,12 @@ sess::display("display-${cell}", "text/plain"); cat("stderr-${cell}\\n", file=st
 
     for (const { name, producer, source, sized = false, workspace = false } of [
         {
+            name: 'Arrow Table',
+            producer: 'arrow',
+            source: 'arrow::Table$create(data.frame(a=1:3))',
+            sized: true,
+        },
+        {
             name: 'Polars DataFrame',
             producer: 'polars',
             source: 'polars::pl$DataFrame(a=1:3)',

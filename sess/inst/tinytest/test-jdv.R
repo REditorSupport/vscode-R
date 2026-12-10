@@ -1,3 +1,25 @@
+local({
+  # The fallback dim() method records calls even if the row-count helper
+  # catches an error. The fixture needs no producer packages.
+  dim_calls <- 0L
+  method <- "dim.sess_test_lazy_source"
+  assign(
+    method,
+    function(x) {
+      dim_calls <<- dim_calls + 1L
+      stop("Dimensions require running the query")
+    },
+    envir = .GlobalEnv
+  )
+  on.exit(rm(list = method, envir = .GlobalEnv))
+
+  for (class_name in c("Dataset", "arrow_dplyr_query", "polars_lazy_frame")) {
+    source <- structure(list(), class = c(class_name, "sess_test_lazy_source"))
+    expect_null(sess:::.jdv_sequential_nrow(source))
+  }
+  expect_identical(dim_calls, 0L)
+})
+
 # View() uses jdv over a persistent connection to the viewer host when jdv is installed.
 if (!requireNamespace("jdv", quietly = TRUE)) {
   exit_file("jdv is not installed")
