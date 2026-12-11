@@ -130,7 +130,6 @@ export class HttpgdManager {
     private histories = new Map<string, HttpgdHistoryState>();
     private selections = new Map<string, HttpgdSelectionState>();
     private historyDirty = true;
-    private selectionDirty = true;
 
     getViewers(): HttpgdViewer[] {
         return this.viewers;
@@ -245,7 +244,7 @@ export class HttpgdManager {
         this.connectionWrites = this.connectionWrites
             .then(() => this.writeConnections())
             .catch((error) => {
-                this.historyDirty = this.selectionDirty = true;
+                this.historyDirty = true;
                 console.warn('[Plot Viewer] Could not save httpgd connections', error);
             });
         return this.connectionWrites;
@@ -253,7 +252,6 @@ export class HttpgdManager {
 
     scheduleSaveConnections(contentChanged = true): void {
         this.historyDirty ||= contentChanged;
-        this.selectionDirty = true;
         if (!this.disposed && !this.saveTimer) {
             this.saveTimer = setTimeout(() => void this.saveConnections(), 250);
         }
@@ -282,20 +280,19 @@ export class HttpgdManager {
             if (!retained.has(id)) {
                 this.histories.delete(id);
                 this.selections.delete(id);
-                this.historyDirty = this.selectionDirty = true;
+                this.historyDirty = true;
             }
         }
         if (this.historyDirty) {
             this.historyDirty = false;
             await this.historyPersistence.writeHttpgd(new Map(this.histories));
         }
-        if (this.selectionDirty) {
-            this.selectionDirty = false;
-            await extensionContext.workspaceState.update(
-                'r.plot.httpgdSelection',
-                Object.fromEntries(this.selections),
-            );
-        }
+        // Navigation can change while a previous save writes the SVGs. Persist the
+        // selection captured by each save, including the final one before shutdown.
+        await extensionContext.workspaceState.update(
+            'r.plot.httpgdSelection',
+            Object.fromEntries(this.selections),
+        );
         if (!connections.size) {
             if (this.secretKey) {
                 await extensionContext.secrets.delete(this.secretKey);
