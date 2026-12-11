@@ -36,7 +36,7 @@ for information on configuring the language server.
 
 ## Features
 
-The R language server contributes the following features.
+vscode-R provides the following editor features.
 
 - [Smart editing](#smart-editing)
   - [Autocompletion while typing](#autocompletion)
@@ -44,6 +44,7 @@ The R language server contributes the following features.
   - [Extended documentation on hover](#hover)
   - [Diagnose potential errors and unreliable code with `lintr`](#diagnostics)
   - [Format with `styler` for clean and consistent code](#formatting)
+  - [Reindent R code](#reindenting-r-code)
   - [Symbol renaming, powered up](#rename-symbol)
 - [Document organization](#document-organization)
   - [Symbol highlighting on cursor focus](#symbol-highlight)
@@ -115,6 +116,13 @@ for configuration.
 ![Formatting](https://user-images.githubusercontent.com/4662568/71432972-70e4df00-2717-11ea-86b4-2da317e1376b.gif)
 
 ![On-type-formatting](https://user-images.githubusercontent.com/4662568/74438354-f0379900-4ea4-11ea-9743-99e8a8950d40.gif)
+
+### Reindenting R code
+
+Run **R: Reindent Lines** or **R: Reindent Selected Lines** from the Command
+Palette in an R file. The commands use the editor’s indentation settings and
+change only leading spaces and tabs outside string literals. They work without
+an R session or language server.
 
 ### Rename symbol
 
