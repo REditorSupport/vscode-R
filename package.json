@@ -2646,7 +2646,7 @@
     "oxfmt": "0.80.0",
     "sinon": "^22.1.0",
     "typescript": "~7.0.2",
-    "oxlint": "^1.94.0",
+    "oxlint": "^1.96.0",
     "oxlint-tsgolint": "~7.0.2009"
   },
   "dependencies": {
