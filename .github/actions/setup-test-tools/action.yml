@@ -9,7 +9,7 @@ runs:
     # checksums. Run before setup-r: on Windows, the Rtools curl it puts on PATH
     # breaks mise-action's packslip download (jdx/mise-action#743).
     - name: Install arf for Interactive tests
-      uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+      uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
       with:
         working_directory: src/test/node
     - uses: r-lib/actions/setup-r@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05 # v2
