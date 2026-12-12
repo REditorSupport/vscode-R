@@ -17,12 +17,14 @@ runs:
         working-directory: sess
         # Keep Suggests for live plot tests. Install lintr/styler explicitly
         # for Interactive tests; they are optional languageserver dependencies.
+        # nanoarrow is only needed to test streams created by that package.
         # renv is exercised by the Interactive library-isolation tests.
         extra-packages: |
           any::remotes
           any::pkgbuild
           any::languageserver
           any::lintr
+          any::nanoarrow
           any::styler
           any::renv
     - run: pnpm run compile

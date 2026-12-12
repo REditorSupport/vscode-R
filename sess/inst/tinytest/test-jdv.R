@@ -1,16 +1,26 @@
-# View() uses jdv over a persistent connection to the viewer host when jdv is installed.
 local({
-  show <- sess:::.jdv_show
-  environment(show) <- list2env(
-    list(requireNamespace = function(package, quietly = FALSE) FALSE),
-    parent = environment(show)
+  # The fallback dim() method records calls even if the row-count helper
+  # catches an error. The fixture needs no producer packages.
+  dim_calls <- 0L
+  method <- "dim.sess_test_lazy_source"
+  assign(
+    method,
+    function(x) {
+      dim_calls <<- dim_calls + 1L
+      stop("Dimensions require running the query")
+    },
+    envir = .GlobalEnv
   )
-  expect_error(
-    show(structure(list(), class = "ArrowTabular"), "Arrow data"),
-    "Install nanoarrow in a library visible to this R session"
-  )
+  on.exit(rm(list = method, envir = .GlobalEnv))
+
+  for (class_name in c("Dataset", "arrow_dplyr_query", "polars_lazy_frame")) {
+    source <- structure(list(), class = c(class_name, "sess_test_lazy_source"))
+    expect_null(sess:::.jdv_sequential_nrow(source))
+  }
+  expect_identical(dim_calls, 0L)
 })
 
+# View() uses jdv over a persistent connection to the viewer host when jdv is installed.
 if (!requireNamespace("jdv", quietly = TRUE)) {
   exit_file("jdv is not installed")
 }
@@ -70,8 +80,8 @@ local({
 
   # Only sources with an inexpensive, known row count get a hint. Readers and
   # malformed counts remain unknown without consuming a stream.
-  table <- structure(sample, class = c("Table", class(sample)))
-  batch <- structure(sample, class = c("RecordBatch", class(sample)))
+  table <- structure(sample, class = c("Table", "ArrowTabular", class(sample)))
+  batch <- structure(sample, class = c("RecordBatch", "ArrowTabular", class(sample)))
   method_name <- "dim.polars_data_frame"
   had_method <- exists(method_name, envir = .GlobalEnv, inherits = FALSE)
   old_method <- if (had_method) get(method_name, envir = .GlobalEnv) else NULL
@@ -86,23 +96,23 @@ local({
     },
     add = TRUE
   )
-  expect_identical(sess:::.jdv_arrow_nrow(table), 3)
-  expect_identical(sess:::.jdv_arrow_nrow(batch), 3)
+  expect_identical(sess:::.jdv_sequential_nrow(table), 3)
+  expect_identical(sess:::.jdv_sequential_nrow(batch), 3)
   polars <- structure(list(height = 4), class = "polars_data_frame")
-  expect_identical(sess:::.jdv_arrow_nrow(polars), 4)
+  expect_identical(sess:::.jdv_sequential_nrow(polars), 4)
   for (invalid in list(NA_real_, Inf, -Inf, -1, 1.5, "3", 1 + 1i)) {
     polars <- structure(list(height = invalid), class = "polars_data_frame")
-    expect_null(sess:::.jdv_arrow_nrow(polars))
+    expect_null(sess:::.jdv_sequential_nrow(polars))
   }
-  expect_null(sess:::.jdv_arrow_nrow(structure(list(), class = "RecordBatchReader")))
+  expect_null(sess:::.jdv_sequential_nrow(structure(list(), class = "RecordBatchReader")))
   if (requireNamespace("arrow", quietly = TRUE)) {
-    expect_identical(sess:::.jdv_arrow_nrow(arrow::arrow_table(x = 1:3)), 3)
+    expect_identical(sess:::.jdv_sequential_nrow(arrow::arrow_table(x = 1:3)), 3)
   }
   if (requireNamespace("polars", quietly = TRUE)) {
-    expect_identical(sess:::.jdv_arrow_nrow(polars::pl$DataFrame(x = 1:3)), 3)
+    expect_identical(sess:::.jdv_sequential_nrow(polars::pl$DataFrame(x = 1:3)), 3)
   }
   if (requireNamespace("nanoarrow", quietly = TRUE)) {
-    expect_null(sess:::.jdv_arrow_nrow(nanoarrow::as_nanoarrow_array_stream(sample)))
+    expect_null(sess:::.jdv_sequential_nrow(nanoarrow::as_nanoarrow_array_stream(sample)))
   }
 
   # Without a transport, or with an unreachable one, View() falls back and leaves jdv alone.
