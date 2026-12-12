@@ -59,13 +59,17 @@ jdv reads the pages, sorts and filters in R.
 - Filters offer the operators that jdv defines for each column type.
 - Arrow tables, record batches, readers, datasets, and dplyr queries, as well as
   Polars DataFrames, Series, and LazyFrames, open as forward-only streams.
-  These views cannot be sorted or filtered. Arrow and Polars objects stream
-  directly from their packages. Only nanoarrow array streams require nanoarrow.
+  These views cannot be sorted or filtered. They stay attached to the stream
+  they opened: assigning a new value to the variable does not update them, and
+  they have no **Follow** button. Arrow and Polars objects stream directly from
+  their packages. Only nanoarrow array streams require nanoarrow.
 - On R >= 4.6, `View(df)` follows the variable `df`: assigning a new value to it
   updates the open view. **View** on a top-level Workspace item follows its
-  variable in the same way; nested items do not. Turn this off with
-  `options(sess.dataviewer.track = FALSE)` in R, or for R terminals with
-  `r.session.viewers.trackVariables`; the R option takes precedence.
+  variable in the same way; nested items and forward-only streams do not. Turn
+  this off with `options(sess.dataviewer.track = FALSE)` in R, or for R
+  terminals with `r.session.viewers.trackVariables`; the R option takes
+  precedence. **Follow** in the viewer toolbar pauses and resumes following; it
+  appears only on views that follow a variable.
 - Workspace **View** opens the item without typing code into the R console, so
   a `View()` function that you define yourself is not called. While an R
   terminal is busy, it reports that R did not respond; the item may still open

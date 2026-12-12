@@ -718,8 +718,9 @@ handle_plot_latest <- function(params) {
 # rebuilds the view as the next generation after the variable is reassigned. jdv
 # rejects the binding with a jdv_error if it does not hold `x` (for example
 # View(x) called through do.call()); then the view is registered without
-# tracking, since View() must not fail because of it. Arrow sources are
-# sequential and cannot be tracked, so they never get a binding.
+# tracking, since View() must not fail because of it. Arrow, Polars, and
+# nanoarrow sources are sequential and cannot be tracked, so they never get a
+# binding.
 #
 # jdv checks tracked variables from its own task callback and sends the update
 # over the transport itself, so sess needs no task callback of its own for it.
