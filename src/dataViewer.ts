@@ -265,6 +265,8 @@ export function getDataViewerScript(): string {
         const state = gridApi.getState();
         // A refreshed object can have fewer rows. Preserve page size, but start
         // at the first page instead of restoring an invalid page/scroll offset.
+        // Continuous scrolling still has AG Grid's internal page size; saving it
+        // would override a positive page size configured later for this view.
         const gridState = {
             version: state.version,
             // We persist only selected column-state sections for initialState.
@@ -275,7 +277,9 @@ export function getDataViewerScript(): string {
             columnVisibility: state.columnVisibility,
             sort: state.sort,
             filter: state.filter,
-            pagination: { pageSize: state.pagination?.pageSize }
+            pagination: gridApi.getGridOption('pagination')
+                ? { pageSize: state.pagination?.pageSize }
+                : undefined
         };
         vscode.setState?.({
             schema: viewerSchema, gridState, floatingFilters: viewerFloatingFilters,

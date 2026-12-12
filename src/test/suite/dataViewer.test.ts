@@ -31,6 +31,7 @@ function viewerScript(
     saved?: SavedViewer,
     gridState: GridState = {},
     light = false,
+    pagination = true,
 ): {
     script: ViewerScript;
     stored: () => SavedViewer | undefined;
@@ -52,6 +53,7 @@ function viewerScript(
             },
             gridApi: {
                 getState: () => gridState,
+                getGridOption: (key: string) => (key === 'pagination' ? pagination : undefined),
                 getColumns: () => ['0', '1', '2'].map((colId) => ({ getColId: () => colId })),
                 applyColumnState: ({ state }: { state: ColumnState[] }) => {
                     appliedColumns = state;
@@ -229,6 +231,23 @@ suite('Data viewer', () => {
         assert.strictEqual(state?.pagination?.page, undefined);
         assert.strictEqual(state?.scroll, undefined);
         assert.strictEqual(state?.rowSelection, undefined);
+    });
+
+    test('a reused continuous view takes a page size configured later', () => {
+        // AG Grid keeps an internal page size even while pagination is disabled.
+        const continuous = viewerScript(undefined, { pagination: { pageSize: 500 } }, false, false);
+        continuous.script.prepareViewerColumns(columns());
+        continuous.script.saveViewerState();
+        const saved = continuous.stored();
+        assert.ok(saved);
+
+        const paged = viewerScript(saved).script;
+        paged.prepareViewerColumns(columns());
+        const options = paged.getViewerGridOptions(75);
+        assert.strictEqual(options.pagination, true);
+        assert.strictEqual(options.paginationPageSize, 75);
+        // The restored state would take precedence over paginationPageSize.
+        assert.strictEqual(options.initialState?.pagination, undefined);
     });
 
     test('uses native date, datetime, boolean and bigint types in both viewer modes', () => {
