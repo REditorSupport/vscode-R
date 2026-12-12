@@ -66,7 +66,7 @@ suite('Session pipeline source', () => {
     for (const code of [
         '( # grouping\n # another comment\n raw %>% # pipe\n select(<cursor>))',
         'raw %>% mutate(note = "other %>% select(", <cursor>)',
-        'raw %>% mutate(note = "escaped \\\" other %>% select(", <cursor>)',
+        'raw %>% mutate(note = "escaped \\" other %>% select(", <cursor>)',
         "raw %>% mutate(note = 'other %>% select(', <cursor>)",
         'raw %>% mutate(note = r"(other %>% select(")", <cursor>)',
         'raw %>% mutate(note = R"--[other %>% select("]--", <cursor>)',

@@ -143,8 +143,8 @@ suite('Terminal startup monitor', () => {
             await until(() => hooks.length === 3);
             await publish('current');
             hooks[2].change(name);
-            await until(() => received.length === 1);
-            assert.equal(received[0].live, true);
+            // The rebind scan can report the record before the named event supplies live evidence.
+            await until(() => received.some(({ attempt, live }) => attempt === 'current' && live));
         } finally {
             await fs.promises.rm(old, { recursive: true, force: true });
         }

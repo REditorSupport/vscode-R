@@ -3202,6 +3202,48 @@ suite('Standalone plot restoration', () => {
         assert.ok(!keys.includes('r.plot.httpgdHistory'));
     });
 
+    test('httpgd restores navigation during a retained-content write', async () => {
+        sandbox.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        const source = owner('writing-selection', '321');
+        const value = await manager();
+        await value.showHttpgdPlot('http://localhost:1234', source);
+        const viewer = value.httpgdManager.viewers[0];
+        const ids = ['a', 'b'];
+        viewer.api.restorePlots(
+            ids.map((id) => ({ id, reference: { origin: viewer.origin, id } })),
+        );
+        sandbox.stub(viewer.api, 'getPlotText').resolves('<svg>retained</svg>');
+        await RefreshViewer.prototype.receivePlots.call(viewer, ids, new Set(ids));
+
+        const started = deferred<void>();
+        const finish = deferred<void>();
+        (extensionContext.workspaceState.update as sinon.SinonStub).callsFake(
+            async (key: string, data: unknown) => {
+                if (key === 'r.plot.httpgdHistory') {
+                    started.resolve();
+                    await finish.promise;
+                }
+                state.set(key, structuredClone(data));
+            },
+        );
+        const saving = value.httpgdManager.saveConnections();
+        await started.promise;
+        try {
+            await viewer.focusPlot('a');
+            viewer.hidePlot('b');
+        } finally {
+            finish.resolve();
+        }
+        await saving;
+        await value.dispose();
+
+        const restored = await (await manager()).httpgdManager.restoreConnection(source);
+        assert.deepStrictEqual(restored?.snapshotSelection(), {
+            activePlot: 'a',
+            hiddenPlots: ['b'],
+        });
+    });
+
     test('httpgd exit during a retained-content write removes its images and selection', async () => {
         const exits = processExits();
         const source = owner('writing-history', '321');

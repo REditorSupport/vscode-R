@@ -3331,12 +3331,10 @@ export class InteractiveManager
         if (view.restarting) {
             return;
         }
-        if (
-            !(
-                view.client.manifest.capabilities.restart ??
-                view.client.manifest.provider !== 'arf-existing'
-            )
-        ) {
+        if (!(
+            view.client.manifest.capabilities.restart ??
+            view.client.manifest.provider !== 'arf-existing'
+        )) {
             throw new Error(
                 'Restart adopted arf from its original terminal or session manager, then reconnect to the new process',
             );
