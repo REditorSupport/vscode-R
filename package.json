@@ -2104,8 +2104,8 @@
         },
         "r.session.data.pageSize": {
           "type": "integer",
-          "default": 500,
-          "markdownDescription": "The maximum number of rows per page in the data viewer. `0` means to disable pagination."
+          "default": 0,
+          "markdownDescription": "Rows per page in the data viewer. The default, `0`, enables continuous scrolling. Set a positive value to enable pagination."
         },
         "r.session.viewers.trackVariables": {
           "type": "boolean",

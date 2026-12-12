@@ -16,7 +16,7 @@ When jdv is available, `View()` will open a tab to view the object.
 
 | Object type | Viewer |
 | --- | --- |
-| `data.frame` or `matrix` | paged table viewer |
+| `data.frame` or `matrix` | table viewer |
 | [Apache Arrow](https://arrow.apache.org/docs/r/) tables, batches, readers, datasets, and dplyr queries | forward-only table viewer |
 | Polars DataFrame, Series, or LazyFrame | forward-only table viewer |
 | nanoarrow array stream | forward-only table viewer |
@@ -77,8 +77,10 @@ jdv reads the pages, sorts and filters in R.
 
 ### Table viewer
 
-The viewer loads rows on demand and applies column filters and sorting in R
-across the full table.
+The viewer loads rows on demand as you scroll and applies column filters and
+sorting in R across the full table. To page through the rows instead, set
+[`r.session.data.pageSize`](../configuration/extension-settings.md#data-viewer-settings)
+to a positive number.
 
 - **Columns** searches column names, shows or hides matching columns, and pins
   columns to either edge. Drag entries to reorder them. Row names stay pinned on
@@ -94,10 +96,11 @@ across the full table.
   viewer. Manually resized columns retain their widths while the remaining
   flexible columns share the space. Hover over a cell to see its full value.
 - Repeated `View()` calls for the same object refresh the existing tab and
-  retain the viewer's sizing mode, column layout, sorting, filters, and page
-  size when the column names, order, and types are unchanged. Refreshed data
-  starts on the first page. **Reset view** restores fit-width sizing, the
-  default layout, filters, sorting, and configured page size.
+  retain the viewer's sizing mode, column layout, sorting, and filters when the
+  column names, order, and types are unchanged. With pagination enabled, they
+  also retain the page size. Refreshed data starts at the top. **Reset view**
+  restores fit-width sizing, the default layout, filters, sorting, and
+  configured page size.
 
 ### List viewer
 

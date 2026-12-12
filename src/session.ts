@@ -2533,7 +2533,7 @@ export function getTableHtml(
 ): string {
     const sessionHtml = getViewerSessionHtml(sessionId);
     const codicons = webview.asWebviewUri(Uri.file(path.join(resources, 'codicon.css'))).toString();
-    const pageSize = config().get<number>('session.data.pageSize', 500);
+    const pageSize = config().get<number>('session.data.pageSize', 0);
     const documentGeneration = ++documentGenerationRevision;
     documentGenerations.set(webview, documentGeneration);
     return `

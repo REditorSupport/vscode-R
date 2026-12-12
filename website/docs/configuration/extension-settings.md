@@ -76,8 +76,15 @@ longer forces the standard viewer: if that was your 2.x configuration, set
 
 ## Data viewer Settings
 
-- `r.session.data.pageSize`: the number of rows requested per page in the data
-  viewer. `0` disables pagination.
+::: info Changed in vscode-R 3.6.0
+From vscode-R 3.6.0, the default of `r.session.data.pageSize` is `0`, so the
+data viewer scrolls continuously. Earlier versions showed 500 rows per page by
+default. Set it to `500` to keep the previous behavior.
+:::
+
+- `r.session.data.pageSize`: the number of rows per page in the data viewer.
+  The default, `0`, enables continuous scrolling. Set a positive value to
+  enable pagination.
 - `r.session.viewers.trackVariables`: with [jdv](../features/interactive-viewers.md#jdv)
   and R >= 4.6, update the data viewer when the variable passed to `View()` is
   reassigned. Applies to R terminals started or attached after the setting is
