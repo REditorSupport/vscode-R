@@ -755,13 +755,13 @@ next_call()`,
         assert.strictEqual(extendSelection(3, f, doc.length).endLine, 3);
     });
 
+    const select = (doc: string[], line: number) =>
+        extendSelection(line, (i) => doc[i], doc.length);
+
     test('a # inside a string does not join a line ending in { to the next one', () => {
         // #2049: the strings below put `(` or `,` before a `#`, which used to look like an
         // operator followed by a comment, so the first statement of the block selected the
         // whole block.
-        const select = (doc: string[], line: number) =>
-            extendSelection(line, (i) => doc[i], doc.length);
-
         const testThat = `
         test_that("works (#6183)", {
           x <- f(
@@ -790,5 +790,18 @@ next_call()`,
         for (const line of [1, 4]) {
             assert.deepStrictEqual(select(fn, line), { startLine: 0, endLine: 4 });
         }
+    });
+
+    test('a { inside a string that continues on the next line does not end the line', () => {
+        // From the review of #2050: this `{` belongs to the string, so both lines are sent.
+        const css = `
+        css <- "div > #panel {
+          color: red; }"
+        x <- 1
+        `.split('\n');
+        for (const line of [1, 2]) {
+            assert.deepStrictEqual(select(css, line), { startLine: 0, endLine: 2 });
+        }
+        assert.deepStrictEqual(select(css, 3), { startLine: 3, endLine: 3 });
     });
 });

@@ -16,8 +16,8 @@ export class LineCache {
     }
     // Returns [Line, EndsInOperator]
     public addLineToCache(line: number): [string, boolean] {
-        const cleaned = cleanLine(this.getLine(line));
-        const endsInOperator = doesLineEndInOperator(cleaned);
+        const { cleaned, endsInQuotes } = scanLine(this.getLine(line));
+        const endsInOperator = doesLineEndInOperator(cleaned, endsInQuotes);
         this.lineCache.set(line, cleaned);
         this.endsInOperatorCache.set(line, endsInOperator);
         return [cleaned, endsInOperator];
@@ -47,6 +47,11 @@ function isComment(c: string) {
 }
 
 export function cleanLine(text: string): string {
+    return scanLine(text).cleaned;
+}
+
+// Removes a trailing comment and trailing spaces, and tells whether the line ends inside quotes.
+function scanLine(text: string): { cleaned: string; endsInQuotes: boolean } {
     let cleaned = '';
     let withinQuotes = null;
     for (let i = 0; i < text.length; i++) {
@@ -71,12 +76,13 @@ export function cleanLine(text: string): string {
 
         cleaned += c;
     }
-    return cleaned.trimEnd();
+    return { cleaned: cleaned.trimEnd(), endsInQuotes: withinQuotes !== null };
 }
 
-function doesLineEndInOperator(text: string) {
-    // The line after an opening brace starts a new statement in the block.
-    if (text.endsWith('{')) {
+function doesLineEndInOperator(text: string, endsInQuotes: boolean) {
+    // The line after a brace that opens a block starts a new statement in it. A `{` inside a
+    // string that continues on the next line does not open a block.
+    if (text.endsWith('{') && !endsInQuotes) {
         return false;
     }
     const endingOperatorIndex = text.search(
