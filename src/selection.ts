@@ -2,8 +2,7 @@
 
 import { Position, Range, window } from 'vscode';
 
-import { LineCache } from './lineCache';
-import { getChunks } from './rmarkdown';
+import { LineCache, lexBlockOpeners } from './lineCache';
 import { config } from './util';
 
 export function getWordOrSelection(): string | undefined {
@@ -67,19 +66,10 @@ export function getSelection(): RSelection | undefined {
     };
 
     if (selection.range.isEmpty) {
-        // In R Markdown and Quarto, only the R chunk at the cursor is read as R code.
-        let lexRange: [number, number] | undefined;
-        if (currentDocument.languageId !== 'r') {
-            const chunk = getChunks(currentDocument).find(
-                (c) => c.language === 'r' && c.startLine < start.line && c.endLine > start.line,
-            );
-            lexRange = chunk ? [chunk.startLine + 1, chunk.endLine] : [0, 0];
-        }
         const { startLine, endLine } = extendSelection(
             start.line,
             (x) => currentDocument.lineAt(x).text,
             currentDocument.lineCount,
-            lexRange,
         );
         const charactersOnLine = textEditor.document.lineAt(endLine).text.length;
         const newStart = new Position(startLine, 0);
@@ -189,6 +179,49 @@ function getNextChar(
 }
 
 /**
+ * Given a line number, determines the first and last lines of the file required to make a complete
+ * line of code, as extendByBrackets() below does, but lets a `{` that opens a block end its line.
+ * @param line The line of the document at which to start.
+ * @param getLine A function that returns the string at the given line of the document.
+ * @param lineCount The number of lines in the document.
+ */
+export function extendSelection(
+    line: number,
+    getLine: (line: number) => string,
+    lineCount: number,
+): {
+    startLine: number;
+    endLine: number;
+} {
+    const lc = new LineCache(getLine, lineCount);
+    const first = extendByBrackets(line, lc, lineCount);
+    // A `#` in a string, as in `test_that("works (#123)", {`, can make a line ending in `{` look
+    // like it ends in an operator and a comment, which joins the first statement of the block to
+    // the whole call (#2049). Read the lines the first pass went through as R code, and if such a
+    // `{` above the cursor opens a block, select again without joining that line to the next. If
+    // the first pass finished, its lines must also end outside a string, or they are not trusted,
+    // as when a string above is still being typed. If it gave up on unmatched brackets, the code
+    // below is unfinished anyway, so only the lines down to that `{` are read, without that check.
+    // Nothing else in the file is read.
+    let opensBlock: boolean[] | undefined;
+    let reselect = false;
+    for (let l = line - 1; l >= first.startLine; l--) {
+        if (lc.getEndsInOperatorFromCache(l) && lc.getLineFromCache(l).endsWith('{')) {
+            const end = first.aborted ? l + 1 : first.endLine + 1;
+            opensBlock ??= lexBlockOpeners(getLine, first.startLine, end, !first.aborted) ?? [];
+            if (opensBlock[l - first.startLine]) {
+                lc.endsInOperatorCache.set(l, false);
+                reselect = true;
+            }
+        }
+    }
+    const { startLine, endLine, aborted } = reselect
+        ? extendByBrackets(line, lc, lineCount)
+        : first;
+    return aborted ? { startLine: line, endLine: line } : { startLine, endLine };
+}
+
+/**
  * Given a line number, gets the text of that line and determines the first and last lines of the
  * file required to make a complete line of code, by matching brackets and extending over
  * broken lines (single lines of code split into multiple text lines, joined by operators).
@@ -220,21 +253,19 @@ function getNextChar(
  * end in an operator. Now we've found the completions in both directions, so we're finished. The farthest lines
  * reached were Line 2 and Line 4, so those are the values returned.
  * @param line The line of the document at which to start.
- * @param getLine A function that returns the string at the given line of the document.
+ * @param lc The lines of the document, and whether each ends in an operator.
  * @param lineCount The number of lines in the document.
- * @param lexRange The lines read as R code, from the first up to but not including the second, when
- * deciding whether a `{` at the end of a line opens a block. Defaults to the whole document.
+ * @returns The lines found, and whether it gave up because brackets did not match.
  */
-export function extendSelection(
+function extendByBrackets(
     line: number,
-    getLine: (line: number) => string,
+    lc: LineCache,
     lineCount: number,
-    lexRange?: [number, number],
 ): {
     startLine: number;
     endLine: number;
+    aborted: boolean;
 } {
-    const lc = new LineCache(getLine, lineCount, lexRange);
     const getLineFromCache = (x: number) => lc.getLineFromCache(x);
     const getEndsInOperatorFromCache = (x: number) => lc.getEndsInOperatorFromCache(x);
     let lookingForward = true;
@@ -298,11 +329,8 @@ export function extendSelection(
             }
         }
     }
-    if (flagAbort) {
-        return { startLine: line, endLine: line };
-    }
-
-    return { startLine: poss[0].line, endLine: poss[1].line };
+    // On abort, the lines it went through, which extendSelection() still reads.
+    return { startLine: poss[0].line, endLine: poss[1].line, aborted: flagAbort };
 }
 
 /**

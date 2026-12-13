@@ -8,39 +8,19 @@ export class LineCache {
     public getLine: (line: number) => string;
     public lineCache: Map<number, string>;
     public lineCount: number;
-    private lexRange: [number, number];
-    private blockOpeners: boolean[] | undefined | null = null;
-    public constructor(
-        getLine: (line: number) => string,
-        lineCount: number,
-        lexRange: [number, number] = [0, lineCount],
-    ) {
+    public constructor(getLine: (line: number) => string, lineCount: number) {
         this.getLine = getLine;
         this.lineCount = lineCount;
-        this.lexRange = lexRange;
         this.lineCache = new Map<number, string>();
         this.endsInOperatorCache = new Map<number, boolean>();
     }
     // Returns [Line, EndsInOperator]
     public addLineToCache(line: number): [string, boolean] {
         const cleaned = cleanLine(this.getLine(line));
-        // A `#` in a string can make a line ending in `{` look like it ends in an operator and a
-        // comment. Only then is the code read to see whether the `{` opens a block, in which case
-        // the next line starts a new statement in the block.
-        const endsInOperator =
-            doesLineEndInOperator(cleaned) && !(cleaned.endsWith('{') && this.opensBlock(line));
+        const endsInOperator = doesLineEndInOperator(cleaned);
         this.lineCache.set(line, cleaned);
         this.endsInOperatorCache.set(line, endsInOperator);
         return [cleaned, endsInOperator];
-    }
-    // Whether the last code on a line is a `{`, reading the lex range from its first line. A line
-    // outside the range falls past either end of the array, so it never opens a block.
-    private opensBlock(line: number): boolean {
-        const [start, end] = this.lexRange;
-        if (this.blockOpeners === null) {
-            this.blockOpeners = lexBlockOpeners(this.getLine, start, end);
-        }
-        return this.blockOpeners?.[line - start] === true;
     }
     public getEndsInOperatorFromCache(line: number): boolean {
         const lineInCache = this.endsInOperatorCache.get(line);
@@ -103,16 +83,17 @@ function doesLineEndInOperator(text: string) {
     return endingOperatorIndex >= 0 || spacesOnlyIndex >= 0;
 }
 
-const closingBracket: Record<string, string> = { '(': ')', '[': ']', '{': '}' };
-const rawStringStart = /[rR](["'])(-*)([([{])/y;
+const closingBracket: Record<string, string> = { '(': ')', '[': ']', '{': '}', '|': '|' };
+const rawStringStart = /[rR](["'])(-*)([([{|])/y;
 
-// For each line in [startLine, endLine), whether its last code outside strings, raw strings,
-// backtick names and comments is a `{`. Undefined if the range ends inside a string, as with
-// half-written code, because then no line's state can be trusted.
-function lexBlockOpeners(
+// For each line in [startLine, endLine), read as R code from the start of startLine, whether its
+// last code outside strings, raw strings, backtick names and comments is a `{`. With mustClose,
+// undefined if the lines end inside a string.
+export function lexBlockOpeners(
     getLine: (line: number) => string,
     startLine: number,
     endLine: number,
+    mustClose: boolean,
 ): boolean[] | undefined {
     const opensBlock: boolean[] = [];
     let end = ''; // what closes the current string: its quote, or `)"` and the like for a raw one
@@ -164,5 +145,5 @@ function lexBlockOpeners(
         }
         opensBlock.push(end === '' && last === '{');
     }
-    return end ? undefined : opensBlock;
+    return mustClose && end ? undefined : opensBlock;
 }

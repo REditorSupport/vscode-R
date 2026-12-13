@@ -842,31 +842,36 @@ next_call()`,
         test_that("comment (#3)", { # don't
           c <- 3
         })
-        z <- x %'% y
-        \`name"\` <- 4
-        test_that("names (#4)", {
-          d <- 5
+        test_that(paste("names (#4)", \`n"\`), {
+          d <- 4
         })
         test_that("spaces (#5)", {  \t
-          e <- 6
+          e <- 5
+        })
+        test_that(r"|bars (#6) \\" " |", {
+          f <- 6
+        })
+        test_that(r"((#7) " )" %#% r"( " )", {
+          g <- 7
         })
         `.split('\n');
-        for (const line of [2, 5, 8, 13, 16]) {
+        for (const line of [2, 5, 8, 11, 14, 17, 20]) {
             assert.deepStrictEqual(select(doc, line), { startLine: line, endLine: line });
         }
+
+        // On the line with the `{` itself, the whole call is still sent, also where the old scan
+        // misreads a raw string.
+        const raw = ['test_that(r"((#1) " )", {', '  expect_true(TRUE) })'];
+        assert.deepStrictEqual(select(raw, 0), { startLine: 0, endLine: 1 });
     });
 
     test('a line that only looks like it ends in a block { is still continued', () => {
-        // The second line closes the string and ends in `|>`; the `{` is in a comment.
-        const pipe = `
-        x <- paste0("hello
-        world") |> # note " {
-          nchar()
-        `.split('\n');
-        assert.deepStrictEqual(select(pipe, 1), { startLine: 0, endLine: 3 });
+        // The `{` at the end of the first line is inside a string that opens after the block's `{`.
+        const inString = ['x <- { "div > #panel {', '  color: red;"', '}'];
+        assert.deepStrictEqual(select(inString, 1), { startLine: 0, endLine: 2 });
 
-        // While the first line is being typed, the strings below cannot be read, so the line
-        // ending in `{` keeps its old treatment.
+        // While the first line is being typed, the statement below is still read from its own
+        // first line, so the `{` stays in its string and the line is continued as before.
         const typing = `
         x <- 'unclosed
         css <- 'svg path,
@@ -874,9 +879,59 @@ next_call()`,
           stroke: red; }'
         `.split('\n');
         assert.deepStrictEqual(select(typing, 2), { startLine: 2, endLine: 4 });
+
+        // Also when the line being typed is joined to the statement below by an operator.
+        const joined = [
+            "x <- 'unclosed +",
+            "js <- 'if (",
+            '  document.querySelector("main > #panel")) {',
+            '  render();',
+            "}'",
+        ];
+        assert.deepStrictEqual(select(joined, 3), { startLine: 0, endLine: 4 });
+
+        // And when, read from the line being typed, the `{` is in a comment.
+        const comment = [
+            'x <- "unclosed +',
+            "js <- 'if (",
+            '  document.querySelector("main > #panel")) {',
+            '  render();',
+            "}' # don't",
+        ];
+        assert.deepStrictEqual(select(comment, 3), { startLine: 0, endLine: 4 });
     });
 
-    test('in R Markdown only the lines in lexRange are read as R code', () => {
+    test('code still being typed elsewhere does not change whether a { opens a block', () => {
+        // From the third review of #2050: a string left open below the test does not bring back
+        // the whole call.
+        const below = `
+        test_that("works (#6183)", {
+          x <- 1
+        })
+        later <- "
+        `.split('\n');
+        assert.deepStrictEqual(select(below, 2), { startLine: 2, endLine: 2 });
+        // It is not even read.
+        const read: number[] = [];
+        extendSelection(2, (i) => (read.push(i), below[i]), below.length);
+        assert.ok(Math.max(...read) <= 3);
+
+        // Nor does a call or a string still being typed later in the same test.
+        for (const typing of ['y <- g(', 'y <- "abc']) {
+            const inside = [
+                'test_that("works (#6183)", {',
+                '  x <- f(',
+                '    1)',
+                `  ${typing}`,
+                '})',
+            ];
+            for (const line of [1, 2]) {
+                assert.deepStrictEqual(select(inside, line), { startLine: 1, endLine: 2 });
+            }
+        }
+    });
+
+    test('in R Markdown the prose and fences around a chunk are not read as R code', () => {
         const rmd = [
             "Don't forget this!",
             '```{r}',
@@ -890,10 +945,7 @@ next_call()`,
             '```',
             "It's done.",
         ];
-        const chunk: [number, number] = [2, 9];
-        const selectInChunk = (line: number) =>
-            extendSelection(line, (i) => rmd[i], rmd.length, chunk);
-        assert.deepStrictEqual(selectInChunk(3), { startLine: 3, endLine: 3 });
-        assert.deepStrictEqual(selectInChunk(7), { startLine: 5, endLine: 8 });
+        assert.deepStrictEqual(select(rmd, 3), { startLine: 3, endLine: 3 });
+        assert.deepStrictEqual(select(rmd, 7), { startLine: 5, endLine: 8 });
     });
 });
