@@ -75,6 +75,10 @@ export function cleanLine(text: string): string {
 }
 
 function doesLineEndInOperator(text: string) {
+    // The line after an opening brace starts a new statement in the block.
+    if (text.endsWith('{')) {
+        return false;
+    }
     const endingOperatorIndex = text.search(
         /(\(|,|\+|!|\$|\^|&|\*|-|=|:|~|\||\/|\?|<|>|%.*%)(\s*|\s*#.*)$/,
     );

@@ -754,4 +754,41 @@ next_call()`,
         assert.strictEqual(extendSelection(3, f, doc.length).startLine, 3);
         assert.strictEqual(extendSelection(3, f, doc.length).endLine, 3);
     });
+
+    test('a # inside a string does not join a line ending in { to the next one', () => {
+        // #2049: the strings below put `(` or `,` before a `#`, which used to look like an
+        // operator followed by a comment, so the first statement of the block selected the
+        // whole block.
+        const select = (doc: string[], line: number) =>
+            extendSelection(line, (i) => doc[i], doc.length);
+
+        const testThat = `
+        test_that("works (#6183)", {
+          x <- f(
+            1
+          )
+          expect_equal(x, 1)
+        })
+        `.split('\n');
+        for (const line of [2, 3, 4]) {
+            assert.deepStrictEqual(select(testThat, line), { startLine: 2, endLine: 4 });
+        }
+        assert.deepStrictEqual(select(testThat, 5), { startLine: 5, endLine: 5 });
+        for (const line of [1, 6]) {
+            assert.deepStrictEqual(select(testThat, line), { startLine: 0, endLine: 6 });
+        }
+
+        const fn = `
+        f <- function(x, sep = ", #") {
+          paste(x,
+                sep = sep)
+        }
+        `.split('\n');
+        for (const line of [2, 3]) {
+            assert.deepStrictEqual(select(fn, line), { startLine: 2, endLine: 3 });
+        }
+        for (const line of [1, 4]) {
+            assert.deepStrictEqual(select(fn, line), { startLine: 0, endLine: 4 });
+        }
+    });
 });
