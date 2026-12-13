@@ -32,7 +32,7 @@
 ### Improvements and bug fixes
 
 - Hover and completion no longer run the code at the cursor, which could cause side effects or hang R. (#1949, #1952)
-- vscode-R activates, and reconnects saved R Interactive sessions, only when you open an R workspace, display an R view, or use an R command. Help starts on its first request. (#1954, #1996)
+- vscode-R now activates on demand, including when you open an R workspace, edit an R or R Markdown file, display an R view, or run an R command. By default, saved R Interactive sessions reconnect on activation. Help starts on its first request. (#1954, #1996)
 - Interrupting an idle R Interactive session no longer ends it. (#1950)
 - In R scripts, Ctrl/Cmd+Shift+Enter runs only the current `# %%` chunk, or the whole script outside a chunk. (#1995)
 - Improved R Interactive Workspace refresh, jgd discovery in personal and project libraries, and session cleanup. (#1976, #1978, #1980, #1991)
