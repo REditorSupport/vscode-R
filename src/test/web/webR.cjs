@@ -205,11 +205,15 @@ exports.run = async () => {
         const rich = cell => items(cell)
             .filter(item => item.mime === 'application/vnd.vscode-r.display+json')
             .map(item => JSON.parse(new TextDecoder().decode(item.data)));
-        await command('r.runCommand', 'obj <- list(nest=list(text="hello", rows=mtcars)); View(mtcars); View(obj); mtcars; obj');
+        await command('r.runCommand', 'obj <- list(nest=list(text="hello", rows=mtcars)); View(mtcars, "webR cars"); View(obj, "webR list"); mtcars; obj');
         const previews = rich(notebook.cellAt(notebook.cellCount - 1));
         assert(previews.map(p => p.kind).join(',') === 'table,list', 'Bare objects must render inline, while View() opens standalone panels.');
         assert(previews[0].rows.length === 20 && previews[0].sourceRows === 32 &&
             previews[1].children[0].has_children, 'Expected a paged table and an expandable list.');
+        await until(() => {
+            const titles = vscode.window.tabGroups.all.flatMap(group => group.tabs.map(tab => tab.label));
+            return titles.includes('webR cars') && titles.includes('webR list');
+        }, 'Expected View() to open both titled webR panels.');
 
         await command('r.runCommand', [
             'install.packages(c("plotly", "gapminder"))',

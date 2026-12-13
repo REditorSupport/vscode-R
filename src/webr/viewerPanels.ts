@@ -50,7 +50,6 @@ export async function openWebRViewer(
         },
         { enableScripts: true, localResourceRoots: [resources], retainContextWhenHidden: true },
     );
-    onPanel?.(panel);
     const webview = panel.webview;
     const documentGeneration = ++nextDocument;
     const tree = descriptor.kind === 'tree' ? new TreeAdapter(descriptor, title) : undefined;
@@ -175,5 +174,6 @@ export async function openWebRViewer(
             `<head><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}' ${webview.cspSource}; style-src ${webview.cspSource} 'unsafe-inline'; font-src ${webview.cspSource}; img-src data: ${webview.cspSource}">`,
         )
         .replaceAll('<script', `<script nonce="${nonce}"`);
+    onPanel?.(panel);
     return panel;
 }
