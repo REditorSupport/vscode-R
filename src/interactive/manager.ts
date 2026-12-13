@@ -1829,6 +1829,9 @@ export class InteractiveManager
     }
 
     private createClient(manifest: SessionManifest): AgentClient {
+        if (manifest.provider === 'webr') {
+            return new AgentClient(manifest, this.clientId);
+        }
         const client = new AgentClient(manifest, this.clientId, async (current) => {
             if (current.status === 'exited' || current.status === 'stopping') {
                 throw new Error('The R session is unavailable.');

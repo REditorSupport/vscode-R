@@ -1043,6 +1043,17 @@ suite('Interactive VS Code integration', function () {
             assert.ok(manifest, JSON.stringify(errors.args));
             assert.strictEqual(manifest.provider, 'webr');
             assert.strictEqual(manifest.supervision, 'detached');
+            const saved = JSON.parse(
+                fs.readFileSync(path.join(root, manifest.id, 'config.json'), 'utf8'),
+            ) as AgentConfig;
+            assert.strictEqual(saved.jdvStartup, undefined);
+            const { views } = manager as unknown as { views: Map<string, { client: AgentClient }> };
+            const view = views.get(`${manifest.id}:${manifest.generation}`);
+            assert.ok(view);
+            const requests = sandbox.spy(view.client, 'request');
+            assert.ok(await view.client.claim());
+            const claim = requests.withArgs('claim').firstCall;
+            assert.strictEqual(claim.args[1]?.jdvAddress, undefined);
             const notebook = vscode.workspace.notebookDocuments.find(
                 (doc) => doc.metadata.rSessionId === manifest?.id,
             );
