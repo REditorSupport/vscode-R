@@ -120,14 +120,31 @@ export class BrowserViewers implements vscode.Disposable {
         } else {
             return;
         }
-        await openWebRViewer(this.extension, this.inspect, data, path, title, (panel) => {
-            if (this.closed) {
-                panel.dispose();
-            } else {
-                this.panels.add(panel);
-                panel.onDidDispose(() => this.panels.delete(panel));
-            }
-        });
+        await this.openValue(data, path, title);
+    }
+
+    async openValue(
+        data: Data,
+        path: JdvPathStep[],
+        title: string,
+        ownsRoot = false,
+    ): Promise<void> {
+        await openWebRViewer(
+            this.extension,
+            this.inspect,
+            data,
+            path,
+            title,
+            (panel) => {
+                if (this.closed) {
+                    panel.dispose();
+                } else {
+                    this.panels.add(panel);
+                    panel.onDidDispose(() => this.panels.delete(panel));
+                }
+            },
+            ownsRoot,
+        );
     }
 
     dispose(): void {

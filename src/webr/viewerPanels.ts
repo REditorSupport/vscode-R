@@ -20,18 +20,26 @@ export async function openWebRViewer(
     path: JdvPathStep[],
     title: string,
     onPanel?: (panel: vscode.WebviewPanel) => void,
+    ownsRoot = false,
 ): Promise<vscode.WebviewPanel | undefined> {
     const column = vscode.workspace
         .getConfiguration('r')
         .get<Record<string, string>>('session.viewers.viewColumn')?.view;
     if (column === 'Disable') {
+        if (ownsRoot) {
+            await inspect({ method: 'jdv_handle_close', params: { handle_id: data.handleId } });
+        }
         return;
     }
-    const handle = await inspect({
-        method: 'webr_handle_open',
-        params: { handle_id: data.handleId, path },
-    });
-    const descriptor = parseDescriptor(JSON.parse(String(handle.descriptor)));
+    const handle = path.length
+        ? await inspect({
+              method: 'webr_handle_open',
+              params: { handle_id: data.handleId, path },
+          })
+        : data;
+    const descriptor = parseDescriptor(
+        typeof handle.descriptor === 'string' ? JSON.parse(handle.descriptor) : handle.descriptor,
+    );
     const resources = vscode.Uri.joinPath(extension, 'dist', 'resources');
     const panel = vscode.window.createWebviewPanel(
         'dataview',
@@ -139,7 +147,7 @@ export async function openWebRViewer(
     });
     panel.onDidDispose(() => {
         messages.dispose();
-        if (path.length) {
+        if (path.length || ownsRoot) {
             void inspect({
                 method: 'jdv_handle_close',
                 params: { handle_id: handle.handleId },

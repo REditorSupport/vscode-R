@@ -1847,6 +1847,21 @@ export class InteractiveManager
             rowCount: (params) => applyJdvRowCount(sessionId, params),
             disposeHost: () => disposeJdvHost(hostKey),
         });
+        if (manifest.provider === 'webr') {
+            client.on('hint', (method: string, params: Record<string, unknown>) => {
+                if (method === 'webR/view' && client.control && typeof params.title === 'string') {
+                    void openWebRViewer(
+                        this.context.extensionUri,
+                        (request) => client.request('inspect', request),
+                        params,
+                        [],
+                        params.title,
+                        undefined,
+                        true,
+                    ).catch((error) => this.report(error));
+                }
+            });
+        }
         return client;
     }
 
@@ -2800,8 +2815,9 @@ export class InteractiveManager
             await openWebRViewer(
                 this.context.extensionUri,
                 async (request) => {
-                    if (view.disposed || view.client !== client)
+                    if (view.disposed || view.client !== client) {
                         throw new Error('This webR session is no longer connected.');
+                    }
                     return client.request('inspect', request);
                 },
                 data,

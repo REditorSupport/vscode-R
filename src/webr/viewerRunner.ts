@@ -29,11 +29,22 @@ ${nativeViewerSource}
     .interactive_event <- function(type, data) send("vscode-r-display", data)
 
     show_dataview <- function(x, title = deparse(substitute(x))) {
-        if (!.interactive_viewer_value(x)) {
-            preview <- .interactive_handle_preview(x, "list")
-            if (is.null(preview)) stop("The Data Viewer cannot show this value.")
-            .interactive_event("display", c(list(kind = "list"), preview))
+        handle <- if (is.list(x) || is.matrix(x)) {
+            vscodeRjdv::jdv_handle(x, mode = "paged")
+        } else {
+            # jdv supports vectors as children. The returned child retains its root.
+            root <- vscodeRjdv::jdv_handle(list(x), mode = "paged")
+            vscodeRjdv::jdv_handle_open(root, list(list(type = "index", index = 1L)), mode = "paged")
         }
+        id <- .interactive_store_handle(handle)
+        tryCatch({
+            descriptor <- vscodeRjdv::jdv_handle_descriptor(handle, max_bytes = .interactive_page_bytes)
+            send("vscode-r-viewer", list(handleId = id, title = paste(as.character(title), collapse = " "),
+                descriptor = descriptor))
+        }, error = function(error) {
+            .interactive_handle_close(id)
+            stop(error)
+        })
         invisible(NULL)
     }
 

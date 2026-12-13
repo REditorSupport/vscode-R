@@ -949,6 +949,22 @@ export class SessionAgent {
                 this.display(event.data, executionId);
                 break;
             case 'notification':
+                if (event.method === 'webR/view' && this.backend.capabilities.viewerInspection) {
+                    // View() is a live editor action. Never save it in the journal or replay it to another window.
+                    const owner = [...this.clients].find(
+                        (client) =>
+                            client.authenticated &&
+                            client.subscribed &&
+                            client.id === this.lease?.client &&
+                            !client.socket.destroyed,
+                    );
+                    if (owner) {
+                        this.send(owner.socket, {
+                            hint: { method: event.method, params: event.params },
+                        });
+                    }
+                    break;
+                }
                 if (event.method === 'jdv/rowCount') {
                     this.sendRowCountHint(event.params);
                     break;

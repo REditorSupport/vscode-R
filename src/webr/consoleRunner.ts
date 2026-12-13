@@ -56,7 +56,7 @@ base::local({
         const channel = runtime.webr.channel;
         const write = channel.write.bind(channel);
         channel.write = (message, transfer) => {
-            if (['vscode-r-widget', 'vscode-r-display'].includes(message.type)) {
+            if (['vscode-r-widget', 'vscode-r-display', 'vscode-r-viewer'].includes(message.type)) {
                 flush(0);
                 flush(1);
             }

@@ -207,7 +207,7 @@ exports.run = async () => {
             .map(item => JSON.parse(new TextDecoder().decode(item.data)));
         await command('r.runCommand', 'obj <- list(nest=list(text="hello", rows=mtcars)); View(mtcars); View(obj); mtcars; obj');
         const previews = rich(notebook.cellAt(notebook.cellCount - 1));
-        assert(previews.map(p => p.kind).join(',') === 'table,list,table,list', 'View and bare objects must render in evaluation order.');
+        assert(previews.map(p => p.kind).join(',') === 'table,list', 'Bare objects must render inline, while View() opens standalone panels.');
         assert(previews[0].rows.length === 20 && previews[0].sourceRows === 32 &&
             previews[1].children[0].has_children, 'Expected a paged table and an expandable list.');
 

@@ -11,6 +11,7 @@ export type WebRConsoleEvent =
     | { type: 'input'; prompt: string }
     | { type: 'plot'; png: Uint8Array }
     | { type: 'display'; data: Record<string, unknown> }
+    | { type: 'viewer'; data: { handleId: string; descriptor: string; title: string } }
     | { type: 'widget'; files: Record<string, Uint8Array> };
 
 interface Cell {
@@ -242,6 +243,26 @@ export class WebRConsole {
                         typeof data.handleId === 'string'
                     ) {
                         this.onEvent({ type: 'display', data });
+                    }
+                    break;
+                }
+                case 'vscode-r-viewer': {
+                    const value = message.data as Record<string, unknown> | null;
+                    if (
+                        cell &&
+                        value &&
+                        typeof value.handleId === 'string' &&
+                        typeof value.descriptor === 'string' &&
+                        typeof value.title === 'string'
+                    ) {
+                        this.onEvent({
+                            type: 'viewer',
+                            data: {
+                                handleId: value.handleId,
+                                descriptor: value.descriptor,
+                                title: value.title,
+                            },
+                        });
                     }
                     break;
                 }

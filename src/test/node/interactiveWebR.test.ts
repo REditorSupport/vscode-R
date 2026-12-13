@@ -153,12 +153,24 @@ suite('R Interactive webR provider', function () {
     test('shows native table and list outputs with live paging and nested navigation', async () => {
         assert.equal(manifest.capabilities.tables, true);
         assert.equal(manifest.capabilities.inspection, false);
+        const opened: Record<string, unknown>[] = [];
+        const allOpened = new Promise<void>((resolve) => {
+            client.on('hint', (method: string, params: Record<string, unknown>) => {
+                if (method === 'webR/view') {
+                    opened.push(params);
+                    if (opened.length === 3) {
+                        resolve();
+                    }
+                }
+            });
+        });
         const id = await submit(
             [
                 'lst <- list(first = 1, nested = list(frame = mtcars), last = "end")',
-                'View(mtcars)',
+                'View(mtcars, "My table")',
                 'mtcars',
-                'View(lst)',
+                'View(lst, "My tree")',
+                'View(1:3, "My vector")',
                 'lst',
             ].join('\n'),
         );
@@ -168,9 +180,21 @@ suite('R Interactive webR provider', function () {
             .map((e) => e.data);
         assert.deepEqual(
             displays.map((d) => d.kind),
-            ['table', 'table', 'list', 'list'],
+            ['table', 'list'],
         );
-        const [table, , list] = displays;
+        const [table, list] = displays;
+        await allOpened;
+        assert.deepEqual(
+            opened.map((info) => info.title),
+            ['My table', 'My tree', 'My vector'],
+        );
+        assert.deepEqual(
+            opened.map((info) => parseDescriptor(JSON.parse(String(info.descriptor))).kind),
+            ['grid', 'tree', 'tree'],
+        );
+        await client.subscribe(0);
+        assert.equal(opened.length, 3, 'an explicit View must never be replayed');
+
         assert.equal(table.totalRows, 32);
         assert.equal((table.rows as unknown[]).length, 20);
         const preview = table.rows as Record<string, unknown>[];

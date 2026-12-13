@@ -1120,7 +1120,7 @@ suite('Interactive VS Code integration', function () {
             );
 
             // Exercise both View() and the controls of the notebook renderer.
-            const examples = 'View(mtcars); lst <- list(nested = list(answer = 42)); View(lst)';
+            const examples = 'mtcars; lst <- list(nested = list(answer = 42)); lst';
             await vscode.commands.executeCommand('r.runSelection', examples);
             const viewerCell = () =>
                 notebook.getCells().find((item) => item.document.getText() === examples);
@@ -1203,6 +1203,21 @@ suite('Interactive VS Code integration', function () {
             assert.strictEqual(viewerPanels.length, 2, JSON.stringify(errors.args));
             assert.match(viewerPanels[0].title, /table/i);
             assert.match(viewerPanels[1].title, /list/i);
+            for (const [code, title] of [
+                ['View(mtcars, "Worker table")', 'Worker table'],
+                ['View(1:3, "Worker vector")', 'Worker vector'],
+            ]) {
+                await vscode.commands.executeCommand('workbench.action.focusFirstEditorGroup');
+                await vscode.commands.executeCommand(
+                    'interactive.open',
+                    { preserveFocus: false },
+                    notebook.uri,
+                );
+                await vscode.commands.executeCommand('r.runSelection', code);
+                await until(() =>
+                    viewerPanels.some((panel) => panel.title === title && pages.has(panel)),
+                );
+            }
         } finally {
             try {
                 for (const panel of viewerPanels) {
