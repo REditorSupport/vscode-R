@@ -127,3 +127,13 @@ Copyright (c) 2007, Nick Galbreath -- nickg [at] client9 [dot] com
 All rights reserved.
 http://code.google.com/p/stringencoders/
 Released under the MIT license.
+
+
+jdv 0.1.1 (private webR Interactive viewer)
+Source: https://cran.r-project.org/package=jdv and https://github.com/eitsupi/jdv
+
+The worker bundles jdv's R code under the private package name vscodeRjdv and
+uses its unmodified 0.1.1 Wasm shared library from CRAN's r-universe build.
+The package is MIT licensed. Its LICENSE and COPYRIGHTS and the bundled
+nanoarrow and flatcc license and provenance notices are included in the
+vscodeRjdv archive embedded in the extension.

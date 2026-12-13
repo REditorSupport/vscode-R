@@ -6,26 +6,31 @@ const { createHash } = require('node:crypto');
 const { gzipSync } = require('node:zlib');
 const { WebR } = require('webr');
 
-async function archive(file, url, sha256) {
+async function archive(file, urls, sha256) {
     let bytes;
     if (file) {
         bytes = fs.readFileSync(file);
     } else {
-        const response = await fetch(url);
-        if (!response.ok) throw new Error('Failed to fetch ' + url);
-        bytes = new Uint8Array(await response.arrayBuffer());
+        for (const url of urls) {
+            const response = await fetch(url);
+            if (response.ok) {
+                bytes = new Uint8Array(await response.arrayBuffer());
+                break;
+            }
+        }
+        if (!bytes) throw new Error('Could not fetch ' + urls.join(' or '));
     }
     if (createHash('sha256').update(bytes).digest('hex') !== sha256) {
-        throw new Error('Unexpected checksum for ' + url);
+        throw new Error('Unexpected checksum for ' + (file ?? urls[0]));
     }
     return bytes;
 }
 
 async function main() {
-    const source = await archive(process.argv[2], 'https://cran.r-project.org/src/contrib/Archive/jdv/jdv_0.1.1.tar.gz',
+    const source = await archive(process.argv[2], ['https://cran.r-project.org/src/contrib/jdv_0.1.1.tar.gz', 'https://cran.r-project.org/src/contrib/Archive/jdv/jdv_0.1.1.tar.gz'],
         '602699698c7ec00dab7360c28a873c241f6a6213bc34a685be237b9d6ad1c8ff');
     const binaryDigest = '354732b5633cc70fa053c1ad38d331b8cd3e48daee1326de998c70544fad8ccb';
-    const binary = await archive(process.argv[3], 'https://r2.ropensci.org/' + binaryDigest, binaryDigest);
+    const binary = await archive(process.argv[3], ['https://r2.ropensci.org/' + binaryDigest], binaryDigest);
     const worker = new WebR({baseUrl: path.dirname(require.resolve('webr')) + '/'});
     try {
         await worker.init();

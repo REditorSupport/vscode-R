@@ -11,6 +11,17 @@ dir.create(file.path(out, "libs"), recursive = TRUE)
 stopifnot(file.copy("/binary/jdv/libs/jdv.so", file.path(out, "libs")))
 stopifnot(all(file.copy(file.path(src, c("NAMESPACE", "LICENSE")), out)))
 stopifnot(file.copy("/binary/jdv/COPYRIGHTS", out))
+licenses <- file.path(out, "licenses")
+dir.create(licenses)
+stopifnot(all(file.copy(
+  file.path(
+    src,
+    "src",
+    "nanoarrow",
+    c("LICENSE.txt", "NOTICE.txt", "flatcc-LICENSE.txt", "PROVENANCE.md")
+  ),
+  licenses
+)))
 setwd(src)
 # Use an independent R namespace so the console can install and load its own jdv.
 description <- read.dcf("DESCRIPTION")

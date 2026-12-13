@@ -103,8 +103,9 @@ export class BrowserViewers implements vscode.Disposable {
             if (!adapter) {
                 adapter = await createListAdapter(data, this.inspect);
                 this.adapters.set(handle, adapter);
-                while (this.adapters.size > 64)
+                while (this.adapters.size > 64) {
                     this.adapters.delete(this.adapters.keys().next().value!);
+                }
             }
             const action = await listRequest(
                 adapter,
@@ -112,17 +113,21 @@ export class BrowserViewers implements vscode.Disposable {
                 { ...message, path: entryPath(message.path) },
                 this.inspect,
             );
-            if (!action.open) return action.result;
+            if (!action.open) {
+                return action.result;
+            }
             ({ path, title } = action.open);
-        } else return;
-        const panel = await openWebRViewer(this.extension, this.inspect, data, path, title);
-        if (panel) {
-            if (this.closed) panel.dispose();
-            else {
+        } else {
+            return;
+        }
+        await openWebRViewer(this.extension, this.inspect, data, path, title, (panel) => {
+            if (this.closed) {
+                panel.dispose();
+            } else {
                 this.panels.add(panel);
                 panel.onDidDispose(() => this.panels.delete(panel));
             }
-        }
+        });
     }
 
     dispose(): void {

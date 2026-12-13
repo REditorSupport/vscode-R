@@ -19,11 +19,14 @@ export async function openWebRViewer(
     data: Record<string, unknown>,
     path: JdvPathStep[],
     title: string,
+    onPanel?: (panel: vscode.WebviewPanel) => void,
 ): Promise<vscode.WebviewPanel | undefined> {
     const column = vscode.workspace
         .getConfiguration('r')
         .get<Record<string, string>>('session.viewers.viewColumn')?.view;
-    if (column === 'Disable') return;
+    if (column === 'Disable') {
+        return;
+    }
     const handle = await inspect({
         method: 'webr_handle_open',
         params: { handle_id: data.handleId, path },
@@ -39,6 +42,7 @@ export async function openWebRViewer(
         },
         { enableScripts: true, localResourceRoots: [resources], retainContextWhenHidden: true },
     );
+    onPanel?.(panel);
     const webview = panel.webview;
     const documentGeneration = ++nextDocument;
     const tree = descriptor.kind === 'tree' ? new TreeAdapter(descriptor, title) : undefined;
@@ -48,6 +52,10 @@ export async function openWebRViewer(
         webview.postMessage({ message, documentGeneration, requestId, ...fields });
     const query = async (method: string, params: Record<string, unknown>) => {
         const { view: _view, generation: _generation, ...args } = params;
+        // jdv's R API interprets an empty list as an object. Omit an empty sort array.
+        if (Array.isArray(args.sort) && !args.sort.length) {
+            delete args.sort;
+        }
         const result = await inspect({
             method: 'jdv_handle_request',
             params: {
@@ -59,16 +67,21 @@ export async function openWebRViewer(
         return JSON.parse(String(result.json)) as unknown;
     };
     const child = (steps: JdvPathStep[], name: string) =>
-        openWebRViewer(extension, inspect, handle, steps, name);
+        openWebRViewer(extension, inspect, handle, steps, name, onPanel);
     const messages = webview.onDidReceiveMessage(async (msg: Record<string, unknown>) => {
         if (
+            !msg ||
             msg.documentGeneration !== documentGeneration ||
             (msg.message !== 'dataview/openCell' && typeof msg.requestId !== 'number')
-        )
+        ) {
             return;
+        }
         const id = msg.requestId;
         try {
             if (msg.message === 'dataview/request') {
+                if (msg.action !== 'init' && msg.action !== 'page') {
+                    throw new Error('Unsupported webR table action.');
+                }
                 const result =
                     msg.action === 'init'
                         ? { columns: gridColumnDefs(descriptor), totalRows: descriptor.nrow }
@@ -98,16 +111,19 @@ export async function openWebRViewer(
                         action?.kind === 'object'
                             ? undefined
                             : (action?.navigation ?? tree.navigation(current));
-                    if (action?.kind === 'object')
+                    if (action?.kind === 'object') {
                         await child(action.params.path as JdvPathStep[], action.title);
-                    if (navigation) panel.title = navigation.title;
+                    }
+                    if (navigation) {
+                        panel.title = navigation.title;
+                    }
                     await reply('listview/navigation', id, { navigation });
                 }
             }
         } catch (e) {
             const error = e instanceof Error ? e.message : String(e);
             if (msg.message === 'dataview/openCell') {
-                await reply('viewer/refreshFailed', id, { error });
+                await reply('viewer/openFailed', id, { error });
             } else {
                 await reply(
                     msg.message === 'dataview/request'
@@ -123,11 +139,12 @@ export async function openWebRViewer(
     });
     panel.onDidDispose(() => {
         messages.dispose();
-        if (path.length)
+        if (path.length) {
             void inspect({
                 method: 'jdv_handle_close',
                 params: { handle_id: handle.handleId },
             }).catch(() => undefined);
+        }
     });
     const html = tree
         ? listViewerDocument(

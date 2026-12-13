@@ -10,7 +10,9 @@ export async function prepareWebRViewers(runtime: WebR): Promise<void> {
         ['jsonlite', viewerJsonlite],
         ['vscodeRjdv', viewerJdv],
     ] as const) {
-        if (await runtime.evalRBoolean('isNamespaceLoaded(name)', { env: { name } })) continue;
+        if (await runtime.evalRBoolean('isNamespaceLoaded(name)', { env: { name } })) {
+            continue;
+        }
         const archive = library + '/' + name + '.tgz';
         await runtime.FS.writeFile(archive, bytes());
         try {

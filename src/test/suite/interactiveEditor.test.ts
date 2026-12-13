@@ -1033,6 +1033,7 @@ suite('Interactive VS Code integration', function () {
         sandbox.stub(vscode.window, 'showInputBox').resolves(label);
         let manifest: SessionManifest | undefined;
         const viewerPanels: vscode.WebviewPanel[] = [];
+        const pages = new Map<vscode.WebviewPanel, Record<string, unknown>>();
         try {
             for (const [key, value] of Object.entries(overrides)) {
                 await config.update(key, value, vscode.ConfigurationTarget.Global);
@@ -1139,7 +1140,7 @@ suite('Interactive VS Code integration', function () {
                 (displays[0].rows as Record<string, unknown>[])[0]['0'],
                 'Mazda RX4',
             );
-            assert.strictEqual((displays[1].children as { label: string }[])[0].label, '$ nested');
+            assert.strictEqual((displays[1].children as { label: string }[])[0].label, 'nested');
             await vscode.commands.executeCommand(
                 'interactive.open',
                 { preserveFocus: false },
@@ -1162,6 +1163,20 @@ suite('Interactive VS Code integration', function () {
                     const panel = createPanel(type, title, column, options);
                     if (type === 'dataview') {
                         viewerPanels.push(panel);
+                        const post = panel.webview.postMessage.bind(panel.webview);
+                        sandbox
+                            .stub(panel.webview, 'postMessage')
+                            .callsFake((message: Record<string, unknown>) => {
+                                const result = message.result as { rows?: unknown[] } | undefined;
+                                if (
+                                    result?.rows?.length ||
+                                    Array.isArray(message.children) ||
+                                    message.error
+                                ) {
+                                    pages.set(panel, message);
+                                }
+                                return post(message);
+                            });
                     }
                     return panel;
                 });
@@ -1171,6 +1186,19 @@ suite('Interactive VS Code integration', function () {
                     generation: display.generation,
                     displayId: display.displayId,
                 });
+                const opened = viewerPanels.at(-1)!;
+                await until(() => pages.has(opened));
+                const response = pages.get(opened)!;
+                assert.ok(!response.error, String(response.error));
+                if (display.kind === 'table') {
+                    assert.strictEqual((response.result as { rows: unknown[] }).rows.length, 32);
+                    assert.match(opened.webview.html, /getViewerGridOptions\(0\)/);
+                } else {
+                    assert.strictEqual(
+                        (response.children as { label: string }[])[0].label,
+                        'nested',
+                    );
+                }
             }
             assert.strictEqual(viewerPanels.length, 2, JSON.stringify(errors.args));
             assert.match(viewerPanels[0].title, /table/i);

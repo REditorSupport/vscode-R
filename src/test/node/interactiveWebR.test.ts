@@ -1,3 +1,4 @@
+import { parseDescriptor } from '../../jdvAdapter';
 import {
     createListAdapter,
     listRequest,
@@ -209,7 +210,7 @@ suite('R Interactive webR provider', function () {
             handle_id: list.handleId,
             path: item.open.path,
         });
-        assert.equal(JSON.parse(child.descriptor).nrow, 32);
+        assert.equal(parseDescriptor(JSON.parse(child.descriptor)).nrow, 32);
         const page = await inspect<{ json: string }>('jdv_handle_request', {
             handle_id: child.handleId,
             method: 'grid/rows',

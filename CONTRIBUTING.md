@@ -90,6 +90,15 @@ entry in `src/webr/packages.json`, run `python3 scripts/update-webr-viewer-jsonl
 and commit the regenerated archive. The script verifies the upstream digest.
 A local copy of the upstream archive can be passed as its first argument.
 
+webR table and list handles use jdv 0.1.1's R 4.6 Wasm library and CRAN R
+sources. Run `node scripts/build-webr-viewer-jdv.cjs` with the locked webR
+dependency installed to rebuild `src/webr/resources/viewer-jdv.tgz`. The script
+checks both upstream SHA-256 digests; its two optional arguments are local
+copies of the CRAN source tarball and R-universe Wasm binary. The R sources
+use the private namespace `vscodeRjdv` so the user's session can install and
+load its own version of jdv. The original compiled library and license notices
+are included in the archive.
+
 ## Testing the webR language service
 
 After compiling the extension, set `VSCR_ACTIVATION_CASES=webr-language` and run

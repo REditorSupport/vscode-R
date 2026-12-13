@@ -73,7 +73,7 @@ import {
 } from './sessionLifecycle';
 import { InteractiveInputFeatures } from './inputFeatures';
 import { createListAdapter, isJdvOutput, listRequest, queryJdvTablePage } from './jdvTable';
-import type { TreeAdapter } from '../jdvAdapter';
+import type { JdvPathStep, TreeAdapter } from '../jdvAdapter';
 import { acquireInteractiveJdvAddress, watchInteractiveJdvHost } from './jdvAddress';
 
 interface InteractiveView {
@@ -2792,7 +2792,7 @@ export class InteractiveManager
     private async openHandleViewer(
         view: InteractiveView,
         data: Record<string, unknown>,
-        path: import('../jdvAdapter').JdvPathStep[],
+        path: JdvPathStep[],
         title: string,
     ): Promise<void> {
         const client = view.client;
