@@ -1831,7 +1831,21 @@ export class InteractiveManager
 
     private createClient(manifest: SessionManifest): AgentClient {
         if (manifest.provider === 'webr') {
-            return new AgentClient(manifest, this.clientId);
+            const client = new AgentClient(manifest, this.clientId);
+            client.on('hint', (method: string, params: Record<string, unknown>) => {
+                if (method === 'webR/view' && client.control && typeof params.title === 'string') {
+                    void openWebRViewer(
+                        this.context.extensionUri,
+                        (request) => client.request('inspect', request),
+                        params,
+                        [],
+                        params.title,
+                        undefined,
+                        true,
+                    ).catch((error) => this.report(error));
+                }
+            });
+            return client;
         }
         const client = new AgentClient(manifest, this.clientId, async (current) => {
             if (current.status === 'exited' || current.status === 'stopping') {
@@ -1847,21 +1861,6 @@ export class InteractiveManager
             rowCount: (params) => applyJdvRowCount(sessionId, params),
             disposeHost: () => disposeJdvHost(hostKey),
         });
-        if (manifest.provider === 'webr') {
-            client.on('hint', (method: string, params: Record<string, unknown>) => {
-                if (method === 'webR/view' && client.control && typeof params.title === 'string') {
-                    void openWebRViewer(
-                        this.context.extensionUri,
-                        (request) => client.request('inspect', request),
-                        params,
-                        [],
-                        params.title,
-                        undefined,
-                        true,
-                    ).catch((error) => this.report(error));
-                }
-            });
-        }
         return client;
     }
 
