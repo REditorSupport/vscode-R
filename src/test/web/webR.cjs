@@ -91,9 +91,9 @@ async function editorRunCommands(notebook) {
         if (id === 'r.length') {assert(stdout(cell).includes('2'), 'Expected two columns.');}
         if (id === 'r.names') {assert(stdout(cell).includes('"b"'), 'Expected the column names.');}
         if (id === 'r.view') {
-            const preview = items(cell).find(x => x.mime === 'application/vnd.vscode-r.display+json');
-            assert(preview && JSON.parse(new TextDecoder().decode(preview.data)).kind === 'table',
-                'View should publish a rich table from the selected object.');
+            await until(() => vscode.window.tabGroups.all.some(group => group.tabs.some(tab =>
+                tab.input instanceof vscode.TabInputWebview && tab.label === 'rows_for_test')),
+            'View should open a data viewer for the selected object.');
         }
     }
     source.selection = new vscode.Selection(3, 0, 3, 13);
