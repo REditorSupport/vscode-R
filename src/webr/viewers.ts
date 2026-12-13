@@ -1,18 +1,22 @@
 import type { WebR } from 'webr';
-import { viewerJsonlite } from './viewerJsonlite';
+import { viewerJsonlite, viewerJdv } from './viewerJsonlite';
 import { viewerRunner } from './viewerRunner';
 
 /** Load the viewer's private dependency without adding its directory to the user's library paths. */
 export async function prepareWebRViewers(runtime: WebR): Promise<void> {
-    if (!(await runtime.evalRBoolean('base::isNamespaceLoaded("jsonlite")'))) {
-        const library = '/tmp/vscode-r-viewer-library';
-        const archive = library + '/jsonlite.tgz';
-        await runtime.FS.mkdir(library);
-        await runtime.FS.writeFile(archive, viewerJsonlite());
+    const library = '/tmp/vscode-r-viewer-library';
+    await runtime.FS.mkdir(library);
+    for (const [name, bytes] of [
+        ['jsonlite', viewerJsonlite],
+        ['vscodeRjdv', viewerJdv],
+    ] as const) {
+        if (await runtime.evalRBoolean('isNamespaceLoaded(name)', { env: { name } })) continue;
+        const archive = library + '/' + name + '.tgz';
+        await runtime.FS.writeFile(archive, bytes());
         try {
             await runtime.evalRVoid(
-                'utils::untar(archive, exdir = library, tar = "internal"); base::loadNamespace("jsonlite", lib.loc = library)',
-                { env: { archive, library } },
+                'utils::untar(archive, exdir = library, tar = "internal"); base::loadNamespace(name, lib.loc = library)',
+                { env: { name, archive, library } },
             );
         } finally {
             await runtime.FS.unlink(archive);

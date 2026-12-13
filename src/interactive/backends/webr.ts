@@ -97,7 +97,6 @@ export class WebRBackend implements SessionBackend {
                 });
                 break;
             case 'display':
-            case 'viewer':
                 this.emit({ ...event, executionId });
                 break;
             case 'widget':

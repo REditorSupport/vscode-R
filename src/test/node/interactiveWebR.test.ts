@@ -1,3 +1,9 @@
+import {
+    createListAdapter,
+    listRequest,
+    queryJdvTablePage,
+    type Inspect,
+} from '../../interactive/jdvTable';
 import * as assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -171,100 +177,86 @@ suite('R Interactive webR provider', function () {
         assert.equal(preview[0]['1'], 21);
         assert.equal(typeof table.printedText, 'string');
 
-        type TablePage = { totalRows: number; rows: Record<string, unknown>[] };
-        const meta = await inspect<{
-            totalRows: number;
-            columns: { field: string; headerName: string }[];
-        }>('dataview_init', { view_id: table.viewId });
-        assert.equal(meta.totalRows, 32);
-        assert.deepEqual(
-            meta.columns.slice(1, 3).map((col) => col.headerName),
-            ['mpg', 'cyl'],
+        const request: Inspect = ({ method, params }) => inspect(method, params);
+        const sorted = await queryJdvTablePage(
+            table,
+            {
+                start: 0,
+                sortModel: [{ colId: '1', sort: 'desc' }],
+            },
+            request,
         );
-        const sorted = await inspect<TablePage>('dataview_page', {
-            view_id: table.viewId,
-            startRow: 0,
-            endRow: 2,
-            sortModel: [{ colId: '1', sort: 'desc' }],
-        });
         assert.deepEqual(
-            sorted.rows.map((row) => row['0']),
+            (sorted.rows as Record<string, unknown>[]).slice(0, 2).map((row) => row['0']),
             ['Toyota Corolla', 'Fiat 128'],
         );
-        const last = await inspect<TablePage>('dataview_page', {
-            view_id: table.viewId,
-            startRow: 31,
-            endRow: 32,
-        });
-        assert.equal(last.rows[0]['0'], 'Volvo 142E');
-        assert.deepEqual(
-            (list.children as { label: string }[]).map((x) => x.label),
-            ['$ first', '$ nested', '$ last'],
+        const adapter = await createListAdapter(list, request);
+        const items = await listRequest(
+            adapter,
+            list,
+            { action: 'listPage', path: [2], start: 1 },
+            request,
         );
-        const nav = await inspect<{ title: string; breadcrumbs: unknown[] }>('listview_navigate', {
-            view_id: list.viewId,
-            path: [2],
-        });
-        assert.equal(nav.title, 'List$nested');
-        assert.equal(nav.breadcrumbs.length, 2);
-        const items = await inspect<{ children: { label: string }[] }>('workspace_children', {
-            view_id: list.viewId,
-            path: [2],
-            start: 1,
-        });
-        assert.deepEqual(
-            items.children.map((x) => x.label),
-            ['$ frame'],
+        assert.match(JSON.stringify(items.result), /frame/);
+        const item = await listRequest(
+            adapter,
+            list,
+            { action: 'listItem', path: [2], index: 1 },
+            request,
         );
-        assert.equal(
-            await inspect('listview_view', { view_id: list.viewId, path: [2], index: 1 }),
-            true,
-        );
-        const panel = await wait(undefined, 'viewer');
-        assert.equal(panel.data.method, 'dataview');
-        const params = panel.data.params as { source: string; title: string; view_id: string };
-        assert.equal(params.source, 'table');
-        assert.equal(params.title, 'List$nested$frame');
-        const nested = await inspect<TablePage>('dataview_page', {
-            view_id: params.view_id,
-            startRow: 31,
-            endRow: 32,
+        assert.ok(item.open);
+        const child = await inspect<{ handleId: string; descriptor: string }>('webr_handle_open', {
+            handle_id: list.handleId,
+            path: item.open.path,
         });
-        assert.equal(nested.rows[0]['0'], 'Volvo 142E');
-        await assert.rejects(inspect('workspace', {}), /inspection/);
-        await assert.rejects(inspect('workspace_children', { name: 'mtcars' }), /inspection/);
+        assert.equal(JSON.parse(child.descriptor).nrow, 32);
+        const page = await inspect<{ json: string }>('jdv_handle_request', {
+            handle_id: child.handleId,
+            method: 'grid/rows',
+            params: { offset: 31, limit: 1 },
+        });
+        assert.match(page.json, /Volvo 142E/);
+        assert.equal(await inspect('jdv_handle_close', { handle_id: child.handleId }), true);
+        await assert.rejects(
+            inspect('jdv_handle_request', { handle_id: child.handleId, method: 'grid/rows' }),
+            /no longer available/,
+        );
+        await assert.rejects(
+            inspect('workspace_children', { name: 'lst' }),
+            /does not support inspection/,
+        );
+        await assert.rejects(
+            inspect('jdv_handle_request', { handle_id: table.handleId, method: 'eval' }),
+            /Unsupported/,
+        );
     });
 
     test('bounds retained previews and uses handles for remaining table and list rows', async () => {
-        const id = await submit('data.frame(x = seq_len(2000))\nas.list(seq_len(502))');
+        const id = await submit(
+            'stopifnot(!"jdv" %in% loadedNamespaces(), !"vscodeRjdv" %in% .packages(all.available=TRUE)); data.frame(x = seq_len(2000))\nas.list(seq_len(502))',
+        );
         assert.equal((await wait(id, 'finished')).data.state, 'success', output(id));
         const [table, list] = events
             .filter((e) => e.type === 'display' && e.executionId === id)
             .map((e) => e.data);
         assert.equal(table.sourceRows, 2000);
-        assert.equal(table.totalRows, 1000);
+        assert.equal(table.totalRows, 2000);
         assert.equal((table.rows as unknown[]).length, 20);
-        assert.notEqual(table.fullViewId, table.viewId);
-        const full = await inspect<{ rows: Record<string, unknown>[] }>('dataview_page', {
-            view_id: table.fullViewId,
-            startRow: 1999,
-            endRow: 2000,
-        });
-        assert.equal(full.rows[0]['1'], 2000);
-        assert.equal((list.children as unknown[]).length, 500);
-        assert.equal(list.next_start, 501);
-        const rest = await inspect<{ children: { index: number }[] }>('workspace_children', {
-            view_id: list.viewId,
-            path: [],
-            start: 501,
-        });
-        assert.deepEqual(
-            rest.children.map((item) => item.index),
-            [501, 502],
+        assert.match(String(table.printedScope), /1,000 of 2,000/);
+        const request: Inspect = ({ method, params }) => inspect(method, params);
+        const full = await queryJdvTablePage(table, { start: 1980 }, request);
+        assert.equal(Number((full.rows as Record<string, unknown>[])[19]['1']), 2000);
+        assert.equal((list.children as unknown[]).length, 200);
+        const adapter = await createListAdapter(list, request);
+        const rest = await listRequest(
+            adapter,
+            list,
+            { action: 'listPage', path: [], start: 501 },
+            request,
         );
-        await assert.rejects(
-            inspect('dataview_page', { view_id: table.fullViewId, startRow: 0, endRow: 1000000 }),
-            /page|rows/i,
+        assert.deepEqual(
+            (rest.result as { children: { index: number }[] }).children.map((item) => item.index),
+            [501, 502],
         );
     });
 

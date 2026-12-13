@@ -1,4 +1,15 @@
-# Interactive table and list displays shared by the native and webR runtimes.
+# Rich events use pure R IPC; small stdout markers preserve console ordering.
+.interactive_event_json <- function(type, data) {
+  id <- .sess_env$interactive_id
+  as.character(jsonlite::toJSON(
+    c(list(type = type, executionId = if (is.null(id)) "" else id), data),
+    auto_unbox = TRUE,
+    null = "null",
+    na = "null",
+    digits = NA
+  ))
+}
+
 .interactive_table_text <- function(value) {
   file <- tempfile("table-print-")
   on.exit(unlink(file))
@@ -24,6 +35,60 @@
   )
 }
 
+interactive_preview_text <- function(value) {
+  prefix <- substr(value, 1L, 1001L)
+  long <- !is.na(prefix) & nchar(prefix) > 1000L
+  prefix[long] <- paste0(substr(prefix[long], 1L, 1000L), "… [truncated]")
+  prefix
+}
+
+interactive_cell_preview <- function(value, depth = 0L, budget = new.env(parent = emptyenv())) {
+  if (is.null(budget$remaining)) {
+    budget$remaining <- 100L
+  }
+  size <- if (is.null(dim(value))) length(value) else prod(dim(value))
+  if (
+    size > budget$remaining ||
+      depth >= 3L ||
+      is.environment(value) ||
+      isS4(value) ||
+      is.function(value) ||
+      (is.list(value) && is.object(value) && !is.data.frame(value) && !inherits(value, "POSIXlt"))
+  ) {
+    shape <- if (is.null(dim(value))) length(value) else dim(value)
+    return(sprintf("<%s [%s]>", class(value)[[1L]], paste(shape, collapse = " x ")))
+  }
+  budget$remaining <- budget$remaining - max(1L, size)
+  if (is.data.frame(value)) {
+    value <- value[seq_len(nrow(value)), , drop = FALSE]
+    for (i in seq_len(ncol(value))) {
+      if (is.list(value[[i]]) && is.null(dim(value[[i]])) && !inherits(value[[i]], "POSIXlt")) {
+        value[[i]] <- lapply(
+          value[[i]],
+          interactive_cell_preview,
+          depth = depth + 1L,
+          budget = budget
+        )
+      } else if (is.character(value[[i]])) {
+        value[[i]] <- interactive_preview_text(value[[i]])
+      }
+    }
+    return(value)
+  }
+  if (is.list(value) && !is.object(value)) {
+    return(lapply(value, interactive_cell_preview, depth = depth + 1L, budget = budget))
+  }
+  if (is.character(value)) {
+    return(interactive_preview_text(value))
+  }
+  if (is.complex(value)) {
+    formatted <- format(value, trim = TRUE, justify = "none")
+    formatted[is.na(value)] <- NA_character_
+    return(formatted)
+  }
+  value
+}
+
 .interactive_table_snapshot <- function(value) {
   source_rows <- nrow(value)
   # Bound work before copying or invoking a class printer. Bounding the printed
@@ -32,77 +97,251 @@
   truncated <- source_rows > limit
   # Row subsetting already allocates independent data.table columns. Calling
   # copy() afterwards also duplicates attributes and objects inside list cells.
-  snapshot <- dataview_slice(value, seq_len(min(source_rows, limit)))
+  snapshot <- value[seq_len(min(source_rows, limit)), , drop = FALSE]
   if (is.data.frame(snapshot)) {
     for (position in seq_len(ncol(snapshot))) {
       column <- snapshot[[position]]
       if (is.list(column) && is.null(dim(column)) && !inherits(column, "POSIXlt")) {
-        snapshot[[position]] <- lapply(column, dataview_cell_preview)
+        snapshot[[position]] <- lapply(column, interactive_cell_preview)
       } else if (is.character(column)) {
-        snapshot[[position]] <- dataview_preview_text(column)
+        snapshot[[position]] <- interactive_preview_text(column)
       }
     }
   } else if (is.character(snapshot)) {
-    snapshot[] <- dataview_preview_text(snapshot)
+    snapshot[] <- interactive_preview_text(snapshot)
   }
   list(value = snapshot, source_rows = source_rows, truncated = truncated)
 }
 
-.interactive_viewer_value <- function(value, handle_preview = function(...) NULL) {
-  if (dataview_is_table(value)) {
+# jdv handles back the inline table and list previews ------------------------
+#
+# Each table or list output holds one registry-free jdv handle (no viewer slot,
+# no notifications). The agent sends the descriptor and the first page to the
+# extension, which pages, sorts, filters and explores through `jdv_handle_request`
+# inspections. Handles are closed when the output is cleared, the registry
+# exceeds its bound, or the Interactive bridge stops; jdv also closes
+# unreachable handles. Without a supported jdv, R prints the value.
+
+.interactive_handle_limit <- 64L
+.interactive_page_bytes <- 256L * 1024L
+# Leave 512 KiB for adapter normalization and agent event metadata.
+.interactive_preview_bytes <- 1536L * 1024L
+
+.interactive_jdv_usable <- function() {
+  .jdv_supported()
+}
+
+.interactive_handle_store <- function() {
+  if (is.null(.sess_env$interactive_handles)) {
+    .sess_env$interactive_handles <- new.env(parent = emptyenv())
+    .sess_env$interactive_handle_order <- character()
+    .sess_env$interactive_handle_seq <- 0L
+  }
+  .sess_env$interactive_handles
+}
+
+.interactive_store_handle <- function(handle) {
+  store <- .interactive_handle_store()
+  .sess_env$interactive_handle_seq <- .sess_env$interactive_handle_seq + 1L
+  id <- paste0("h", .sess_env$interactive_handle_seq)
+  assign(id, list(handle = handle), envir = store)
+  .sess_env$interactive_handle_order <- c(.sess_env$interactive_handle_order, id)
+  while (length(.sess_env$interactive_handle_order) > .interactive_handle_limit) {
+    .interactive_handle_close(.sess_env$interactive_handle_order[[1L]])
+  }
+  id
+}
+
+.interactive_handle_close <- function(id) {
+  store <- .interactive_handle_store()
+  if (is.character(id) && length(id) == 1L && exists(id, envir = store, inherits = FALSE)) {
+    entry <- get(id, envir = store, inherits = FALSE)
+    rm(list = id, envir = store)
+    .sess_env$interactive_handle_order <- setdiff(.sess_env$interactive_handle_order, id)
+    try(jdv::jdv_handle_close(entry$handle), silent = TRUE)
+  }
+  invisible(NULL)
+}
+
+.interactive_handle_close_all <- function() {
+  for (id in .sess_env$interactive_handle_order) {
+    .interactive_handle_close(id)
+  }
+  invisible(NULL)
+}
+
+.interactive_handle_entry <- function(id) {
+  store <- .interactive_handle_store()
+  if (!is.character(id) || length(id) != 1L || !exists(id, envir = store, inherits = FALSE)) {
+    stop("This output's data is no longer available. Run its code again.")
+  }
+  get(id, envir = store, inherits = FALSE)
+}
+
+# Capture `value` and read its descriptor and preview pages. Returns NULL, leaving no
+# handle behind, when jdv cannot represent the value; the caller prints it. `printed`
+# runs R's printer only once jdv has returned the first page, so that a fallback
+# never prints the value twice.
+.interactive_handle_preview <- function(value, kind, data = list(), printed = NULL) {
+  if (!.interactive_jdv_usable()) {
+    return(NULL)
+  }
+  handle <- NULL
+  tryCatch(
+    {
+      handle <- jdv::jdv_handle(value, mode = "paged")
+      descriptor <- jdv::jdv_handle_descriptor(handle, max_bytes = .interactive_page_bytes)
+      .interactive_handle_store()
+      id <- paste0("h", .sess_env$interactive_handle_seq + 1L)
+      page <- if (kind == "table") {
+        request <- function(offset) {
+          jdv::jdv_handle_request(
+            handle,
+            "grid/rows",
+            list(offset = offset, limit = 20L - offset),
+            max_bytes = .interactive_page_bytes
+          )
+        }
+        first <- request(0L)
+        if (!is.null(printed)) {
+          data <- c(data, printed())
+        }
+        fits <- function(pages) {
+          event <- c(list(kind = kind, handleId = id, descriptor = descriptor, page = pages), data)
+          bytes <- nchar(.interactive_event_json("display", event), type = "bytes")
+          bytes <= .interactive_preview_bytes
+        }
+        # Preserve the table and viewer control when the printed fallback is too large.
+        if (!fits(character())) {
+          data$printedText <- NULL
+        }
+        pages <- character()
+        offset <- 0L
+        repeat {
+          # R has printed the value by now: a later page that fails only shortens the preview.
+          next_page <- if (offset == 0L) {
+            first
+          } else {
+            tryCatch(request(offset), error = function(e) NULL)
+          }
+          if (is.null(next_page)) {
+            break
+          }
+          if (!fits(c(pages, next_page))) {
+            break
+          }
+          pages <- c(pages, next_page)
+          parsed <- jsonlite::fromJSON(next_page, simplifyVector = FALSE)
+          returned <- length(parsed$data$source_row)
+          offset <- offset + returned
+          if (returned == 0L || offset >= parsed$total || offset >= 20L) break
+        }
+        pages
+      } else {
+        jdv::jdv_handle_request(
+          handle,
+          "object/children",
+          list(path = list(), offset = 0L, limit = 200L, attributes = FALSE),
+          max_bytes = .interactive_page_bytes
+        )
+      }
+      id <- .interactive_store_handle(handle)
+      c(list(handleId = id, descriptor = descriptor, page = page), data)
+    },
+    error = function(e) {
+      if (!is.null(handle)) try(jdv::jdv_handle_close(handle), silent = TRUE)
+      NULL
+    }
+  )
+}
+
+handle_jdv_request <- function(params) {
+  entry <- .interactive_handle_entry(params$handle_id)
+  method <- params$method
+  if (!identical(method, "grid/rows") && !identical(method, "object/children")) {
+    stop("Unsupported jdv handle method")
+  }
+  max_bytes <- suppressWarnings(as.integer(params$max_bytes %||% .interactive_page_bytes))
+  if (is.na(max_bytes) || max_bytes < 1L) {
+    max_bytes <- .interactive_page_bytes
+  }
+  list(
+    json = jdv::jdv_handle_request(
+      entry$handle,
+      method,
+      params$params %||% list(),
+      max_bytes = max_bytes
+    )
+  )
+}
+
+handle_jdv_handle_close <- function(params) {
+  .interactive_handle_close(params$handle_id)
+  TRUE
+}
+
+# Register the captured value without invoking R subsetting methods or forcing
+# bindings. A temporary child is released even when registration fails; the view
+# itself has an independent lifetime.
+.jdv_show_handle <- function(handle, path, title_key, address = NULL) {
+  .jdv_show_registered(
+    function() {
+      if (length(path)) {
+        handle <- jdv::jdv_handle_open(handle, path, mode = "paged")
+        on.exit(jdv::jdv_handle_close(handle), add = TRUE)
+      }
+      # NULL would reuse the handle's title, hence refresh an unrelated view. The
+      # handle API requires an explicit unique title for an untitled independent view.
+      title <- if (nzchar(title_key)) title_key else basename(tempfile("Interactive output "))
+      jdv::jdv_handle_register(handle, title = title, mode = "paged")
+    },
+    address
+  )
+}
+
+# Show the output's value, or the element at `path`, in the Data Viewer panel by
+# registering it through the jdv connection. Open failures reach the caller.
+handle_jdv_open_viewer <- function(params) {
+  entry <- .interactive_handle_entry(params$handle_id)
+  title <- params$title
+  address <- params$address
+  .jdv_show_handle(
+    entry$handle,
+    params$path %||% list(),
+    if (is.character(title) && length(title) == 1L && !is.na(title)) title else "",
+    address = if (is.character(address) && length(address) == 1L) address
+  )
+}
+
+.interactive_viewer_value <- function(value) {
+  if (.interactive_jdv_usable() && (is.data.frame(value) || is.matrix(value))) {
     snapshot <- .interactive_table_snapshot(value)
-    printed <- .interactive_table_text(snapshot$value)
-    if (snapshot$truncated && !is.null(printed$printedText)) {
-      note <- sprintf(
-        "\n[Snapshot: first %s of %s rows. Open Data viewer for the full table.]\n",
-        format(nrow(snapshot$value), big.mark = ",", scientific = FALSE, trim = TRUE),
-        format(snapshot$source_rows, big.mark = ",", scientific = FALSE, trim = TRUE)
-      )
-      printed$printedText <- paste0(printed$printedText, note)
+    printed <- function() {
+      printed <- .interactive_table_text(snapshot$value)
+      if (snapshot$truncated && !is.null(printed$printedText)) {
+        printed$printedScope <- sprintf(
+          "Snapshot: first %s of %s rows",
+          format(nrow(snapshot$value), big.mark = ",", scientific = FALSE, trim = TRUE),
+          format(snapshot$source_rows, big.mark = ",", scientific = FALSE, trim = TRUE)
+        )
+        printed$printedText <- paste0(printed$printedText, "\n[", printed$printedScope, "]\n")
+      }
+      printed
     }
-    preview <- if (is.data.frame(value) || is.matrix(value)) {
-      handle_preview(value, "table", c(list(sourceRows = snapshot$source_rows), printed))
-    }
+    preview <- .interactive_handle_preview(
+      value,
+      "table",
+      list(sourceRows = snapshot$source_rows),
+      printed
+    )
     if (!is.null(preview)) {
       .interactive_event("display", c(list(kind = "table"), preview))
       return(TRUE)
     }
-    registration <- dataview_register(snapshot$value)
-    metadata <- handle_dataview_init(list(view_id = registration$view_id))
-    preview <- handle_dataview_page(list(
-      view_id = registration$view_id,
-      startRow = 0L,
-      endRow = 20L,
-      formatNumbers = TRUE,
-      sortModel = list(),
-      filterModel = list()
-    ))
-    full_view <- NULL
-    if (snapshot$truncated) {
-      # Retain the full object without copying it. The cell remains a snapshot;
-      # the expanded viewer can reflect later reference edits to this object.
-      full_view <- dataview_register(value, live = TRUE)$view_id
-    }
-    .interactive_event(
-      "display",
-      c(
-        list(
-          kind = "table",
-          viewId = registration$view_id,
-          fullViewId = full_view,
-          sourceRows = snapshot$source_rows,
-          columns = metadata$columns,
-          rows = preview$rows,
-          formattedColumns = preview$formattedColumns,
-          totalRows = metadata$totalRows
-        ),
-        printed
-      )
-    )
-    return(TRUE)
+    return(FALSE)
   }
   if (is.list(value) && !is.object(value)) {
-    preview <- handle_preview(value, "list")
+    preview <- .interactive_handle_preview(value, "list")
     if (!is.null(preview)) {
       .interactive_event(
         "display",
@@ -118,128 +357,7 @@
       )
       return(TRUE)
     }
-    view_id <- dataview_new_id()
-    # Nested panels reuse the root's owner; separate cell results must stay independent.
-    root <- listview_state(value, "List", paste0("interactive:", view_id))
-    dataview_set_state(view_id, root)
-    preview <- get_workspace_children(view_id = view_id)
-    .interactive_event(
-      "display",
-      c(
-        list(
-          kind = "list",
-          viewId = view_id,
-          navigation = listview_navigation(listview_location(root))
-        ),
-        preview,
-        .interactive_table_text(value)
-      )
-    )
-    return(TRUE)
+    return(FALSE)
   }
   FALSE
-}
-
-show_dataview <- function(x, title = deparse(substitute(x))) {
-  # Capture the root before forcing x so View(x$a) shares the viewer for x.
-  original_expression <- substitute(x)
-  expression <- original_expression
-  while (
-    is.call(expression) &&
-      is.symbol(expression[[1L]]) &&
-      as.character(expression[[1L]]) %in% c("$", "[[", "@")
-  ) {
-    expression <- expression[[2L]]
-  }
-  owner <- .sess_env$view_owner
-  if (is.null(owner) && missing(title) && is.symbol(expression)) {
-    owner <- as.character(expression)
-  }
-  force(title)
-  # Resolve the variable behind View(<symbol>) before x is forced, so jdv can
-  # follow it. The lookup starts at the caller, never at this function's frame.
-  tracked_binding <- .jdv_track_binding(original_expression, parent.frame())
-
-  view_type <- if (dataview_is_table(x)) {
-    "table"
-  } else if (listview_supported(x)) {
-    "list"
-  } else {
-    "object"
-  }
-  title_key <- paste(as.character(title), collapse = "\n")
-  if (
-    (view_type %in% c("table", "list") || .jdv_is_arrow(x)) &&
-      .jdv_show(x, title_key, tracked_binding)
-  ) {
-    return(invisible(NULL))
-  }
-  # Explicit View() in Interactive should open the normal data viewer when
-  # jdv is available. Inline rich output remains the fallback when it is not.
-  if (
-    is.null(.sess_env$view_owner) &&
-      isTRUE(.sess_env$interactive_connected) &&
-      .interactive_rich_value(x)
-  ) {
-    return(invisible(NULL))
-  }
-  owner <- owner %||% title_key
-  registry_key <- paste0(view_type, ":", owner)
-  dataview_registry <- .sess_env$dataview_registry
-  view_id <- if (
-    nzchar(title_key) && exists(registry_key, envir = dataview_registry, inherits = FALSE)
-  ) {
-    get(registry_key, envir = dataview_registry, inherits = FALSE)
-  } else {
-    id <- dataview_new_id()
-    if (nzchar(title_key)) {
-      assign(registry_key, id, envir = dataview_registry)
-    }
-    id
-  }
-
-  if (view_type == "table") {
-    registration <- dataview_register(x, view_id = view_id)
-
-    notify_client(
-      "dataview",
-      list(
-        title = title,
-        source = "table",
-        type = "json",
-        view_id = registration$view_id,
-        state_generation = registration$state_generation
-      )
-    )
-  } else if (view_type == "list") {
-    context <- .sess_env$listview_context
-    if (is.null(context) && missing(title)) {
-      context <- listview_expression_context(original_expression, parent.frame(), owner, x)
-    }
-    root <- if (is.null(context)) listview_state(x, title_key, owner) else context$root
-    navigation <- if (is.null(context)) {
-      listview_navigation(listview_location(root))
-    } else {
-      context$navigation
-    }
-    root <- dataview_set_state(view_id, root)
-    notify_client(
-      "dataview",
-      list(
-        title = title,
-        source = view_type,
-        type = "json",
-        view_id = view_id,
-        state_generation = root$state_generation,
-        navigation = navigation
-      )
-    )
-  } else {
-    code <- if (is.primitive(x)) utils::capture.output(print(x)) else deparse(x)
-    file_path <- .sess_env$dataviews[[view_id]]$file %||%
-      tempfile(tmpdir = .sess_env$tempdir, fileext = ".R")
-    writeLines(code, file_path)
-    .sess_env$dataviews[[view_id]] <- list(type = "object", file = file_path)
-    notify_client("dataview", list(title = title, file = file_path, source = "object", type = "R"))
-  }
 }

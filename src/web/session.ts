@@ -208,30 +208,6 @@ export class BrowserSession implements vscode.Disposable {
     }
 
     private onEvent(event: WebRConsoleEvent): void {
-        if (event.type === 'viewer' && !this.closed) {
-            const p = event.params;
-            const view = vscode.workspace
-                .getConfiguration('r')
-                .get<Record<string, string>>('session.viewers.viewColumn')?.view;
-            if (
-                view !== 'Disable' &&
-                typeof p.view_id === 'string' &&
-                (p.source === 'table' || p.source === 'list')
-            ) {
-                void this.viewers
-                    .openValue(
-                        p.source,
-                        p.view_id,
-                        typeof p.title === 'string' ? p.title : 'R Viewer',
-                    )
-                    .catch((error: unknown) => {
-                        if (!this.closed) {
-                            void vscode.window.showErrorMessage(String(error));
-                        }
-                    });
-            }
-            return;
-        }
         const active = this.current;
         if (!active || this.closed) {
             return;

@@ -1,3 +1,4 @@
+import { openWebRViewer } from '../webr/viewerPanels';
 import { migrateSavedViewerOutput } from './savedViewerOutput';
 import * as vscode from 'vscode';
 import * as fs from 'fs';
@@ -2791,10 +2792,24 @@ export class InteractiveManager
     private async openHandleViewer(
         view: InteractiveView,
         data: Record<string, unknown>,
-        path: unknown[],
+        path: import('../jdvAdapter').JdvPathStep[],
         title: string,
     ): Promise<void> {
         const client = view.client;
+        if (client.manifest.provider === 'webr') {
+            await openWebRViewer(
+                this.context.extensionUri,
+                async (request) => {
+                    if (view.disposed || view.client !== client)
+                        throw new Error('This webR session is no longer connected.');
+                    return client.request('inspect', request);
+                },
+                data,
+                path,
+                title,
+            );
+            return;
+        }
         // Existing protocol 1 agents still need an address on explicit opens.
         const address = client.usesLeaseRevisions ? undefined : await this.jdvAddress(view);
         const opened = await client.request<boolean>('inspect', {

@@ -168,7 +168,7 @@ Printed snapshots require a session started with this extension build; older out
 From vscode-R 3.6.0, inline tables and lists use jdv instead of the built-in viewer of earlier versions. Older saved outputs are converted to static output when a notebook is opened.
 :::
 
-Inline tables and lists use [jdv](./interactive-viewers.md#jdv). If jdv cannot show a value, automatic output and `sess::display(x)` use ordinary R printing. Explicit `View()` opens the Data Viewer when jdv is ready.
+Inline tables and lists use [jdv](./interactive-viewers.md#jdv). webR bundles its own Wasm viewer and keeps data handles in the execution worker. Its full table panel follows `r.session.data.pageSize`, including continuous scrolling by default. If jdv cannot show a value, automatic output and `sess::display(x)` use ordinary R printing. Explicit `View()` opens the Data Viewer when jdv is ready.
 
 The saved grid preview contains the rows captured at execution time. The **Saved preview** status distinguishes these rows from the live total. Browsing the original table, sorting, or filtering can fetch live rows without changing the saved preview or exports. **Reset** returns to the saved preview. **Data viewer** opens the original table in its own panel.
 

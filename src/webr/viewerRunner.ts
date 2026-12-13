@@ -7,9 +7,9 @@ base::local({
 ${nativeViewerSource}
 
     .sess_env <- new.env(parent = emptyenv())
-    .sess_env$tempdir <- tempdir()
     .sess_env$interactive_connected <- TRUE
-    .sess_env$dataview_registry <- new.env(parent = emptyenv())
+    "%||%" <- function(x, y) if (is.null(x)) y else x
+    ipc_json <- function(value) jsonlite::toJSON(value, auto_unbox = TRUE, null = "null", force = TRUE, digits = NA)
 
     # Keep payloads as data throughout the bridge. JS reads a complete JSON
     # envelope from an R-owned file while R is paused in eval_js().
@@ -25,14 +25,16 @@ ${nativeViewerSource}
             "globalThis.Module.FS.readFile(", file_json, ", {encoding:'utf8'}))), null)"))
         invisible(TRUE)
     }
-    # The viewer bridge uses worker-local handles; jdv needs a native socket.
-    .jdv_supported <- function() FALSE
+    .jdv_supported <- function() TRUE
     .interactive_event <- function(type, data) send("vscode-r-display", data)
-    .interactive_rich_value <- .interactive_viewer_value
-    notify_client <- function(method, params) {
-        if (!identical(method, "dataview") || !params$source %in% c("table", "list"))
-            stop("webR supports table, list and vector viewers.")
-        send("vscode-r-viewer", list(method = method, params = params))
+
+    show_dataview <- function(x, title = deparse(substitute(x))) {
+        if (!.interactive_viewer_value(x)) {
+            preview <- .interactive_handle_preview(x, "list")
+            if (is.null(preview)) stop("The Data Viewer cannot show this value.")
+            .interactive_event("display", c(list(kind = "list"), preview))
+        }
+        invisible(NULL)
     }
 
     # Replace both the attached export and the namespace export in this worker.
@@ -43,21 +45,30 @@ ${nativeViewerSource}
         tryCatch(assign("View", show_dataview, env), finally = if (locked) lockBinding("View", env))
     }
 
-    handlers <- inspection_handlers()[c("workspace_children", "listview_navigate", "listview_view",
-        "dataview_init", "dataview_page", "dataview_dispose")]
     inspect <- function(method, json) {
-        if (!is.character(method) || length(method) != 1L || !method %in% names(handlers))
+        params <- jsonlite::fromJSON(json, simplifyVector = FALSE)
+        if (!is.character(params$handle_id) || length(params$handle_id) != 1L)
+            stop("Invalid webR viewer handle.")
+        result <- switch(method,
+            jdv_handle_request = {
+                params$max_bytes <- .interactive_page_bytes
+                handle_jdv_request(params)
+            },
+            jdv_handle_close = handle_jdv_handle_close(params),
+            webr_handle_open = {
+                # An open panel has an authenticated handle ID. Child values
+                # are selected by jdv's typed paths, without evaluating R code.
+                handle <- .interactive_handle_entry(params$handle_id)$handle
+                id <- params$handle_id
+                if (length(params$path)) {
+                    handle <- vscodeRjdv::jdv_handle_open(handle, params$path, mode = "paged")
+                    id <- .interactive_store_handle(handle)
+                }
+                list(handleId = id, descriptor = vscodeRjdv::jdv_handle_descriptor(handle, max_bytes = .interactive_page_bytes))
+            },
             stop("Unsupported webR viewer request.")
-        params <- inspection_validate(method, inspection_decode(json))
-        if (method == "workspace_children" && is.null(params$view_id))
-            stop("List inspection requires a retained view ID.")
-        if (method == "dataview_page") {
-            start <- params$startRow %||% 0L
-            end <- params$endRow %||% (start + 500L)
-            if (start < 0 || end < start || end - start > 500L || end > .Machine$integer.max)
-                stop("Invalid table page. Request at most 500 rows.")
-        }
-        inspection_encode(handlers[[method]](params))
+        )
+        as.character(ipc_json(list(version = 1L, result = result)))
     }
     options(vscodeR.webR.richValue = .interactive_viewer_value, vscodeR.webR.inspect = inspect)
 }, envir = base::new.env(parent = base::asNamespace("utils")))

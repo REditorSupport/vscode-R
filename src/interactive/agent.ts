@@ -734,9 +734,13 @@ export class SessionAgent {
                     break;
                 }
                 const { method } = request;
+                if (method === 'webr_handle_open' && !this.backend.capabilities.viewerInspection) {
+                    throw new Error('This runtime does not support webR viewer handles');
+                }
                 // Opening a viewer and closing a handle change what every client
                 // of the session sees, while reading a page does not.
                 if (
+                    method === 'webr_handle_open' ||
                     method === 'workspace_view' ||
                     method === 'jdv_open_viewer' ||
                     method === 'jdv_handle_close'

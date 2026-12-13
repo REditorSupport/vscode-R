@@ -25,7 +25,8 @@ export const SOCKET_INSPECTION_METHODS = [
 ] as const;
 export type InspectionMethod =
     | (typeof INSPECTION_METHODS)[number]
-    | (typeof SOCKET_INSPECTION_METHODS)[number];
+    | (typeof SOCKET_INSPECTION_METHODS)[number]
+    | 'webr_handle_open';
 /** Inspections that can open a jdv viewer at R's current route. */
 export const VIEWER_OPENING_METHODS: ReadonlySet<InspectionMethod> = new Set([
     'workspace_view',
@@ -50,16 +51,9 @@ export interface InspectionRequest {
 /** Live controls attached to a retained table or list never take an R expression. */
 export function isViewerInspection(request: InspectionRequest): boolean {
     return (
-        typeof request.params.view_id === 'string' &&
-        request.params.view_id.length > 0 &&
-        [
-            'dataview_init',
-            'dataview_page',
-            'dataview_dispose',
-            'workspace_children',
-            'listview_navigate',
-            'listview_view',
-        ].includes(request.method)
+        typeof request.params.handle_id === 'string' &&
+        request.params.handle_id.length > 0 &&
+        ['jdv_handle_request', 'jdv_handle_close', 'webr_handle_open'].includes(request.method)
     );
 }
 
@@ -155,7 +149,8 @@ export function inspectionMethod(value: unknown): InspectionMethod {
     if (
         typeof value !== 'string' ||
         (!(INSPECTION_METHODS as readonly string[]).includes(value) &&
-            !(SOCKET_INSPECTION_METHODS as readonly string[]).includes(value))
+            !(SOCKET_INSPECTION_METHODS as readonly string[]).includes(value) &&
+            value !== 'webr_handle_open')
     ) {
         throw new Error('Unsupported inspection method');
     }
