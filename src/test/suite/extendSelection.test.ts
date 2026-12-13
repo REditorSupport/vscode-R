@@ -827,4 +827,73 @@ next_call()`,
             assert.deepStrictEqual(select(css, line), { startLine: 0, endLine: 3 });
         }
     });
+
+    test('a { that opens a block is read past escapes, raw strings, comments, %op% and backticks', () => {
+        // The first statement of each block runs on its own. Each case needs the reading of
+        // strings that it names: without it the `{` looks like part of a string and the whole
+        // block is selected.
+        const doc = `
+        test_that("escaped \\" (#1)", {
+          a <- 1
+        })
+        test_that(r"-(raw (#2) )" )-", {
+          b <- 2
+        })
+        test_that("comment (#3)", { # don't
+          c <- 3
+        })
+        z <- x %'% y
+        \`name"\` <- 4
+        test_that("names (#4)", {
+          d <- 5
+        })
+        test_that("spaces (#5)", {  \t
+          e <- 6
+        })
+        `.split('\n');
+        for (const line of [2, 5, 8, 13, 16]) {
+            assert.deepStrictEqual(select(doc, line), { startLine: line, endLine: line });
+        }
+    });
+
+    test('a line that only looks like it ends in a block { is still continued', () => {
+        // The second line closes the string and ends in `|>`; the `{` is in a comment.
+        const pipe = `
+        x <- paste0("hello
+        world") |> # note " {
+          nchar()
+        `.split('\n');
+        assert.deepStrictEqual(select(pipe, 1), { startLine: 0, endLine: 3 });
+
+        // While the first line is being typed, the strings below cannot be read, so the line
+        // ending in `{` keeps its old treatment.
+        const typing = `
+        x <- 'unclosed
+        css <- 'svg path,
+          svg [fill="url(#gradient)"] {
+          stroke: red; }'
+        `.split('\n');
+        assert.deepStrictEqual(select(typing, 2), { startLine: 2, endLine: 4 });
+    });
+
+    test('in R Markdown only the lines in lexRange are read as R code', () => {
+        const rmd = [
+            "Don't forget this!",
+            '```{r}',
+            'test_that("works (#6183)", {',
+            '  x <- 1',
+            '})',
+            "js <- 'if (",
+            '  document.querySelector("main > #panel")) {',
+            '  render();',
+            "}'",
+            '```',
+            "It's done.",
+        ];
+        const chunk: [number, number] = [2, 9];
+        const selectInChunk = (line: number) =>
+            extendSelection(line, (i) => rmd[i], rmd.length, chunk);
+        assert.deepStrictEqual(selectInChunk(3), { startLine: 3, endLine: 3 });
+        assert.deepStrictEqual(selectInChunk(7), { startLine: 5, endLine: 8 });
+    });
 });

@@ -3,6 +3,7 @@
 import { Position, Range, window } from 'vscode';
 
 import { LineCache } from './lineCache';
+import { getChunks } from './rmarkdown';
 import { config } from './util';
 
 export function getWordOrSelection(): string | undefined {
@@ -66,10 +67,19 @@ export function getSelection(): RSelection | undefined {
     };
 
     if (selection.range.isEmpty) {
+        // In R Markdown and Quarto, only the R chunk at the cursor is read as R code.
+        let lexRange: [number, number] | undefined;
+        if (currentDocument.languageId !== 'r') {
+            const chunk = getChunks(currentDocument).find(
+                (c) => c.language === 'r' && c.startLine < start.line && c.endLine > start.line,
+            );
+            lexRange = chunk ? [chunk.startLine + 1, chunk.endLine] : [0, 0];
+        }
         const { startLine, endLine } = extendSelection(
             start.line,
             (x) => currentDocument.lineAt(x).text,
             currentDocument.lineCount,
+            lexRange,
         );
         const charactersOnLine = textEditor.document.lineAt(endLine).text.length;
         const newStart = new Position(startLine, 0);
@@ -212,16 +222,19 @@ function getNextChar(
  * @param line The line of the document at which to start.
  * @param getLine A function that returns the string at the given line of the document.
  * @param lineCount The number of lines in the document.
+ * @param lexRange The lines read as R code, from the first up to but not including the second, when
+ * deciding whether a `{` at the end of a line opens a block. Defaults to the whole document.
  */
 export function extendSelection(
     line: number,
     getLine: (line: number) => string,
     lineCount: number,
+    lexRange?: [number, number],
 ): {
     startLine: number;
     endLine: number;
 } {
-    const lc = new LineCache(getLine, lineCount);
+    const lc = new LineCache(getLine, lineCount, lexRange);
     const getLineFromCache = (x: number) => lc.getLineFromCache(x);
     const getEndsInOperatorFromCache = (x: number) => lc.getEndsInOperatorFromCache(x);
     let lookingForward = true;

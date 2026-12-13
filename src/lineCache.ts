@@ -8,32 +8,39 @@ export class LineCache {
     public getLine: (line: number) => string;
     public lineCache: Map<number, string>;
     public lineCount: number;
-    private lineEndsInString: boolean[] | undefined | null = null;
-    public constructor(getLine: (line: number) => string, lineCount: number) {
+    private lexRange: [number, number];
+    private blockOpeners: boolean[] | undefined | null = null;
+    public constructor(
+        getLine: (line: number) => string,
+        lineCount: number,
+        lexRange: [number, number] = [0, lineCount],
+    ) {
         this.getLine = getLine;
         this.lineCount = lineCount;
+        this.lexRange = lexRange;
         this.lineCache = new Map<number, string>();
         this.endsInOperatorCache = new Map<number, boolean>();
     }
     // Returns [Line, EndsInOperator]
     public addLineToCache(line: number): [string, boolean] {
-        const { cleaned, endsInQuotes } = scanLine(this.getLine(line));
-        // The line after a `{` that opens a block starts a new statement in the block. A `{`
-        // inside a string that goes on to the next line opens nothing, and the string can
-        // have started on an earlier line.
-        const opensBlock = cleaned.endsWith('{') && !endsInQuotes && this.endsOutsideStrings(line);
-        const endsInOperator = !opensBlock && doesLineEndInOperator(cleaned);
+        const cleaned = cleanLine(this.getLine(line));
+        // A `#` in a string can make a line ending in `{` look like it ends in an operator and a
+        // comment. Only then is the code read to see whether the `{` opens a block, in which case
+        // the next line starts a new statement in the block.
+        const endsInOperator =
+            doesLineEndInOperator(cleaned) && !(cleaned.endsWith('{') && this.opensBlock(line));
         this.lineCache.set(line, cleaned);
         this.endsInOperatorCache.set(line, endsInOperator);
         return [cleaned, endsInOperator];
     }
-    // Whether a line ends outside every string, from one pass over the whole document. False if
-    // the document ends inside a string, as when code is half-written, since then it is unknown.
-    private endsOutsideStrings(line: number): boolean {
-        if (this.lineEndsInString === null) {
-            this.lineEndsInString = lexStrings(this.getLine, this.lineCount);
+    // Whether the last code on a line is a `{`, reading the lex range from its first line. A line
+    // outside the range falls past either end of the array, so it never opens a block.
+    private opensBlock(line: number): boolean {
+        const [start, end] = this.lexRange;
+        if (this.blockOpeners === null) {
+            this.blockOpeners = lexBlockOpeners(this.getLine, start, end);
         }
-        return this.lineEndsInString?.[line] === false;
+        return this.blockOpeners?.[line - start] === true;
     }
     public getEndsInOperatorFromCache(line: number): boolean {
         const lineInCache = this.endsInOperatorCache.get(line);
@@ -60,11 +67,6 @@ function isComment(c: string) {
 }
 
 export function cleanLine(text: string): string {
-    return scanLine(text).cleaned;
-}
-
-// Removes a trailing comment and trailing spaces, and tells whether the line ends inside quotes.
-function scanLine(text: string): { cleaned: string; endsInQuotes: boolean } {
     let cleaned = '';
     let withinQuotes = null;
     for (let i = 0; i < text.length; i++) {
@@ -89,7 +91,7 @@ function scanLine(text: string): { cleaned: string; endsInQuotes: boolean } {
 
         cleaned += c;
     }
-    return { cleaned: cleaned.trimEnd(), endsInQuotes: withinQuotes !== null };
+    return cleaned.trimEnd();
 }
 
 function doesLineEndInOperator(text: string) {
@@ -102,14 +104,21 @@ function doesLineEndInOperator(text: string) {
 }
 
 const closingBracket: Record<string, string> = { '(': ')', '[': ']', '{': '}' };
+const rawStringStart = /[rR](["'])(-*)([([{])/y;
 
-// For each line, whether it ends inside a string, a raw string or a backtick name. Undefined if
-// the last line does.
-function lexStrings(getLine: (line: number) => string, lineCount: number): boolean[] | undefined {
-    const endsInString: boolean[] = [];
+// For each line in [startLine, endLine), whether its last code outside strings, raw strings,
+// backtick names and comments is a `{`. Undefined if the range ends inside a string, as with
+// half-written code, because then no line's state can be trusted.
+function lexBlockOpeners(
+    getLine: (line: number) => string,
+    startLine: number,
+    endLine: number,
+): boolean[] | undefined {
+    const opensBlock: boolean[] = [];
     let end = ''; // what closes the current string: its quote, or `)"` and the like for a raw one
-    for (let line = 0; line < lineCount; line++) {
+    for (let line = startLine; line < endLine; line++) {
         const text = getLine(line);
+        let last = ''; // the last code character on the line so far
         let i = 0;
         while (i < text.length) {
             const c = text[i];
@@ -120,6 +129,7 @@ function lexStrings(getLine: (line: number) => string, lineCount: number): boole
                 }
                 if (c === end) {
                     end = '';
+                    last = c;
                 }
                 i++;
             } else if (end) {
@@ -128,14 +138,13 @@ function lexStrings(getLine: (line: number) => string, lineCount: number): boole
                     break;
                 }
                 i = close + end.length;
+                last = end[end.length - 1];
                 end = '';
             } else if (isComment(c)) {
                 break;
             } else {
-                const raw =
-                    (c === 'r' || c === 'R') && !/[\p{L}\p{N}._]/u.test(text[i - 1] ?? '')
-                        ? /^[rR](["'])(-*)([([{])/.exec(text.slice(i))
-                        : null;
+                rawStringStart.lastIndex = i;
+                const raw = c === 'r' || c === 'R' ? rawStringStart.exec(text) : null;
                 if (raw) {
                     end = closingBracket[raw[3]] + raw[2] + raw[1];
                     i += raw[0].length;
@@ -144,12 +153,16 @@ function lexStrings(getLine: (line: number) => string, lineCount: number): boole
                     i++;
                 } else if (c === '%' && text.indexOf('%', i + 1) > i) {
                     i = text.indexOf('%', i + 1) + 1;
+                    last = '%';
                 } else {
+                    if (c !== ' ' && c !== '\t') {
+                        last = c;
+                    }
                     i++;
                 }
             }
         }
-        endsInString.push(end !== '');
+        opensBlock.push(end === '' && last === '{');
     }
-    return end ? undefined : endsInString;
+    return end ? undefined : opensBlock;
 }
