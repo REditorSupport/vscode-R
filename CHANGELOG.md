@@ -1,22 +1,47 @@
 # Changelog
 
-## Unreleased
+## 3.6.0 - 2026-12-13
 
 ### Compatibility and upgrade notes
 
 - Restart R sessions started before updating the extension, or they cannot reconnect. (#2014)
 - Reload VS Code windows still running an older extension version before they take control of an R Interactive session. (#2015)
-- The VS Code data and list viewers now use jdv. If jdv is unavailable, R keeps its standard `View()` function.
-- The data viewer requires jdv 0.1.1 or later. Arrow and Polars objects can be viewed without nanoarrow.
-- The data viewer now scrolls continuously by default. Set `r.session.data.pageSize` to a positive value to enable pagination.
-- Older R Interactive notebooks convert their saved data previews to static output when opened.
-- Workspace **View** no longer types `View()` code into the R console, so a user-defined `View()` is not called.
-- The R Interactive session agent now requires Node.js 22 or newer. If `r.interactive.nodePath` points to an older Node.js, update it or clear the setting to use VS Code's runtime.
+- R features now require a trusted workspace. In Restricted Mode, only R syntax highlighting is available. (#1996)
+- The VS Code data and list viewers are now provided by jdv 0.1.1 or later instead of sess. If jdv is unavailable, R keeps its standard `View()` function. (#1879, #2028, #2037)
+- The data viewer now scrolls continuously by default. Set `r.session.data.pageSize` to a positive value to enable pagination. (#2038)
+- Older R Interactive notebooks convert their saved data previews to static output when opened. Rerun a cell to browse its data again. (#2028)
+- Arrow tables and Polars data frames now open as forward-only views that cannot be sorted or filtered. (#1879, #2037)
+- Workspace **View** no longer types `View()` code into the R console, so a user-defined `View()` is not called. (#2030)
+- R Interactive now requires arf 0.7.2-rc.1 or later. `r.interactive.arfPath` must point to arf itself or to a wrapper that replaces itself with arf (`exec`). (#1950, #1991)
+- R Interactive no longer stops an attached arf running in a terminal. End R in that terminal instead. (#1987)
+- The R Interactive session agent now requires Node.js 22 or newer. If `r.interactive.nodePath` points to an older Node.js, update it or clear the setting to use VS Code's runtime. (#2033)
 
 ### New features
 
-- R terminals and R Interactive now offer to install jdv into a vscode-R-managed tool library when they start or attach.
-- On R 4.6 or later, Workspace **View** on a top-level item follows the variable like `View(df)`.
+- R terminals and R Interactive now offer to install jdv into a vscode-R-managed tool library when they start or attach. (#2027)
+- On R 4.6 or later, the data viewer opened by `View(df)` or Workspace **View** on a top-level variable updates when the variable is reassigned. Use **Follow** to pause or resume. (#1879, #2030)
+- The data viewer opens more Arrow and Polars objects, including Arrow datasets, record batch readers, and dplyr queries, and Polars LazyFrames. (#1879, #2037)
+- Each R session now has its own plot viewers. jgd and httpgd plots share a history that survives closing a device and reloading the window while R keeps running. (#1932)
+- R Interactive now runs on Windows, including connecting to an existing arf session. (#1953, #1990)
+- `r.interactive.arfPath` can be set per workspace folder. (#1988)
+- **R package: Generate C/C++ configuration** now includes the package's own `inst/include` directory. (#2035)
+- The documentation is now on a [website](https://reditorsupport.github.io/vscode-R/). (#1942, #1948)
+
+### Improvements and bug fixes
+
+- Hover and completion no longer run the code at the cursor, which could cause side effects or hang R. (#1949, #1952)
+- vscode-R activates and reconnects saved R Interactive sessions only when R features are used, and starts Help on its first request. (#1954, #1996)
+- Interrupting an idle R Interactive session no longer ends it. (#1950)
+- In R scripts, Ctrl/Cmd+Shift+Enter runs only the current `# %%` chunk, or the whole script outside a chunk. (#1995)
+- Improved R Interactive Workspace refresh, jgd discovery in personal and project libraries, and session cleanup. (#1976, #1978, #1980, #1991)
+- Improved attaching and reconnecting R terminals after VS Code restarts, and R terminals keep the user's R profile selection. (#1973, #1994, #1997)
+- The R language server no longer starts without R or keeps running after its document closes during startup, and stopping it no longer shows an error on Windows. (#1955, #1979, #2002)
+- Prerequisites install into the user library when the default library is read-only, and installing jgd explains how to set a CRAN mirror. (#1912, #1993)
+- Fixed text, raster images, and PNG export in the jgd viewer. (#1963)
+- Fixed R executable paths whose workspace or home directory contains `$`. (#2018)
+- Fixed R Markdown and Rd syntax highlighting, and R Markdown completions of names containing dots. (#1947, #2019, #2032, #2036)
+
+**Full Changelog**: <https://github.com/REditorSupport/vscode-R/compare/v3.4.0...v3.6.0>
 
 ## 3.4.0 - 2026-11-09
 
