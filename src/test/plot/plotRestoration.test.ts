@@ -1875,7 +1875,9 @@ suite('Standalone plot restoration', () => {
             assert.ok(viewer.plots[1].data.includes('SECOND DEVICE'));
             await viewer.prevPlot();
             assert.strictEqual(viewer.activePlot, viewer.plots[0].id);
-            // unigd 1.0.0 writes SVG numbers without trailing zeros (920, not 920.00).
+            // A breaking change in unigd 1.0.0 shortened SVG numbers (920 instead of
+            // 920.00). Accept both forms so the test passes with unigd before and
+            // after 1.0.0.
             const hasSvgSize = (data: string, attribute: 'width' | 'height', size: number) =>
                 new RegExp(`${attribute}="${size}(?:\\.00)?"`).test(data);
             viewer.viewWidth = 920;
