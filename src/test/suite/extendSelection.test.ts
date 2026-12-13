@@ -804,4 +804,27 @@ next_call()`,
         }
         assert.deepStrictEqual(select(css, 3), { startLine: 3, endLine: 3 });
     });
+
+    test('a { inside a string that opened on an earlier line does not end the line', () => {
+        // From the second review of #2050: read on its own, the second line of each string looks
+        // like code ending in a block's `{`, because of the inner double quotes.
+        const js = `
+        js <- 'if (
+          document.querySelector("main > #panel")) {
+          render();
+        }'
+        `.split('\n');
+        for (const line of [3, 4]) {
+            assert.deepStrictEqual(select(js, line), { startLine: 0, endLine: 4 });
+        }
+
+        const css = `
+        css <- 'svg path,
+          svg [fill="url(#gradient)"] {
+          stroke: red; }'
+        `.split('\n');
+        for (const line of [1, 2, 3]) {
+            assert.deepStrictEqual(select(css, line), { startLine: 0, endLine: 3 });
+        }
+    });
 });
