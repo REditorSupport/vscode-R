@@ -10,7 +10,7 @@
 - The VS Code data and list viewers are now provided by jdv 0.1.1 or later instead of sess. If jdv is unavailable, R keeps its standard `View()` function. (#1879, #2028, #2037)
 - The data viewer now scrolls continuously by default. Set `r.session.data.pageSize` to a positive value to enable pagination. (#2038)
 - Older R Interactive notebooks convert their saved data previews to static output when opened. Rerun a cell to browse its data again. (#2028)
-- Arrow tables and Polars data frames now open as forward-only views that cannot be sorted or filtered. (#1879, #2037)
+- The data viewer now reads Arrow and Polars data as Arrow streams instead of converting them to R data frames. These views are forward-only and cannot be sorted or filtered. (#1879, #2037)
 - Workspace **View** no longer types `View()` code into the R console, so a user-defined `View()` is not called. (#2030)
 - R Interactive now requires arf 0.7.2-rc.1 or later. `r.interactive.arfPath` must point to arf itself or to a wrapper that replaces itself with arf (`exec`). (#1950, #1991)
 - R Interactive no longer stops an attached arf running in a terminal. End R in that terminal instead. (#1987)
