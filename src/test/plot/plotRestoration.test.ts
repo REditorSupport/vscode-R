@@ -1875,19 +1875,24 @@ suite('Standalone plot restoration', () => {
             assert.ok(viewer.plots[1].data.includes('SECOND DEVICE'));
             await viewer.prevPlot();
             assert.strictEqual(viewer.activePlot, viewer.plots[0].id);
+            // A breaking change in unigd 1.0.0 shortened SVG numbers (920 instead of
+            // 920.00). Accept both forms so the test passes with unigd before and
+            // after 1.0.0.
+            const hasSvgSize = (data: string, attribute: 'width' | 'height', size: number) =>
+                new RegExp(`${attribute}="${size}(?:\\.00)?"`).test(data);
             viewer.viewWidth = 920;
             viewer.viewHeight = 680;
             await viewer.focusPlot();
             assert.strictEqual(viewer.plots[0].width, 920);
             assert.ok(viewer.plots[0].data.includes('FIRST DEVICE'));
-            assert.ok(!viewer.plots[0].data.includes('width="920.00"'));
+            assert.ok(!hasSvgSize(viewer.plots[0].data, 'width', 920));
             // Reactivation alone must apply the deferred size, without another
             // resize event, new plot, or annotation to invalidate the drawing.
             await evaluate('dev.set(first_device); "OK"');
             await waitForValue(() =>
-                viewer.plots[0].data.includes('width="920.00"') ? true : undefined,
+                hasSvgSize(viewer.plots[0].data, 'width', 920) ? true : undefined,
             );
-            assert.ok(viewer.plots[0].data.includes('height="680.00"'));
+            assert.ok(hasSvgSize(viewer.plots[0].data, 'height', 680));
             assert.ok(viewer.plots[0].data.includes('FIRST DEVICE'));
             const file = path.join(directory, 'first.svg');
             await viewer.exportPlot(viewer.activePlot, 'svgp', file);
@@ -1897,7 +1902,7 @@ suite('Standalone plot restoration', () => {
             assert.ok(viewer.plots[2].data.includes('THIRD PLOT'));
             viewer.viewWidth = 960;
             await viewer.focusPlot(viewer.plots[0].id);
-            assert.ok(viewer.plots[0].data.includes('width="960.00"'));
+            assert.ok(hasSvgSize(viewer.plots[0].data, 'width', 960));
             assert.ok(viewer.plots[0].data.includes('FIRST DEVICE'));
             panel!.dispose();
             const titles = (plots: HttpgdViewer['plots']) =>
