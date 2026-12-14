@@ -931,6 +931,109 @@ next_call()`,
         }
     });
 
+    test('a # in a string closed on its line does not join the next statement to it', () => {
+        // From the fourth review of #2050: the old scan gives up at the raw string, and the second
+        // one read `^#"` as an operator followed by a comment, so `writeLines()` was sent as well.
+        const doc = `
+        path <- tempfile()
+
+        test_that("works (#123)", {
+          pattern <- "^#"
+          writeLines(pattern, path)
+          quote_pattern <- r"(^")"
+        })
+
+        test_that("works (#124)", {
+          total <- 1 + # an operator before a comment still continues the line
+            2
+          quote_pattern <- r"(^")"
+        })
+        `.split('\n');
+        for (const line of [4, 5]) {
+            assert.deepStrictEqual(select(doc, line), { startLine: line, endLine: line });
+        }
+        for (const line of [10, 11]) {
+            assert.deepStrictEqual(select(doc, line), { startLine: 10, endLine: 11 });
+        }
+
+        // The same where the old scan does not give up, as in testthat's R/verify-output.R.
+        const header = [
+            'if (grepl("^# # ", first)) {',
+            '  header <- gsub("^# # ", "", first)',
+            '  lines <- lines[-1]',
+            '}',
+        ];
+        for (const line of [1, 2]) {
+            assert.deepStrictEqual(select(header, line), { startLine: line, endLine: line });
+        }
+
+        // Read as R code, the quotes inside a raw string do not open a string.
+        const raw = [
+            'test_that("case 1), #1", {',
+            '  pattern <- r"|^# " |"',
+            '  writeLines(pattern, path)',
+            '})',
+        ];
+        for (const line of [1, 2]) {
+            assert.deepStrictEqual(select(raw, line), { startLine: line, endLine: line });
+        }
+
+        // A line that ends inside a string is still continued, and so is one that ends in an
+        // operator before a comment, also after a string that began on an earlier line.
+        const open = [
+            'test_that("works (#123)", {',
+            '  x <- y +',
+            '    "div > #panel {',
+            '    color: red; }"',
+            '  quote_pattern <- r"(^")"',
+            '})',
+            'test_that("works (#124)", {',
+            "  css <- 'svg path,",
+            '    svg [fill="url(#gradient)"]',
+            "    stroke: red;'",
+            '})',
+            'test_that("works (#125)", {',
+            "  paste0('a",
+            "  b') |> # don't strip",
+            '    nchar()',
+            '})',
+        ];
+        for (const line of [1, 2]) {
+            assert.deepStrictEqual(select(open, line), { startLine: 1, endLine: 3 });
+        }
+        for (const line of [7, 8]) {
+            assert.deepStrictEqual(select(open, line), { startLine: 7, endLine: 9 });
+        }
+        assert.deepStrictEqual(select(open, 12), { startLine: 12, endLine: 14 });
+    });
+
+    test('a { reached by matching brackets does not make the selection start again', () => {
+        // From an outside review: with the cursor on `} else` or `}) |>`, the old scan reaches the
+        // `{` by matching brackets, not because of the `#`, and selecting again cut the string.
+        const elseString = [
+            'if (grepl("^# # ", x)) {',
+            '  a <- 1',
+            "} else css <- 'svg path,",
+            '  svg [fill="url(#gradient)"]',
+            "  stroke: red;'",
+        ];
+        assert.deepStrictEqual(select(elseString, 2), { startLine: 0, endLine: 4 });
+
+        const pipe = [
+            'test_that("works (#123)", {',
+            '  x <- 1',
+            '}) |>',
+            "  paste('a",
+            "  b') |> # don't strip",
+            '  nchar()',
+        ];
+        assert.deepStrictEqual(select(pipe, 2), { startLine: 0, endLine: 5 });
+        // Nor are its lines read again.
+        const read: number[] = [];
+        extendSelection(2, (i) => (read.push(i), pipe[i]), pipe.length);
+        assert.ok(read.length <= pipe.length);
+    });
+
     test('in R Markdown the prose and fences around a chunk are not read as R code', () => {
         const rmd = [
             "Don't forget this!",

@@ -86,16 +86,17 @@ function doesLineEndInOperator(text: string) {
 const closingBracket: Record<string, string> = { '(': ')', '[': ']', '{': '}', '|': '|' };
 const rawStringStart = /[rR](["'])(-*)([([{|])/y;
 
-// For each line in [startLine, endLine), read as R code from the start of startLine, whether its
-// last code outside strings, raw strings, backtick names and comments is a `{`. With mustClose,
-// undefined if the lines end inside a string.
-export function lexBlockOpeners(
+// For each line in [startLine, endLine), read as R code from the start of startLine, its last code
+// outside strings, raw strings, backtick names and comments: that character (a string's closing
+// quote, `%` for a `%op%`), '' if there is none, or undefined if the line ends inside a string.
+// With mustClose, undefined if the lines end inside a string.
+export function lexLineEnds(
     getLine: (line: number) => string,
     startLine: number,
     endLine: number,
     mustClose: boolean,
-): boolean[] | undefined {
-    const opensBlock: boolean[] = [];
+): (string | undefined)[] | undefined {
+    const lineEnds: (string | undefined)[] = [];
     let end = ''; // what closes the current string: its quote, or `)"` and the like for a raw one
     for (let line = startLine; line < endLine; line++) {
         const text = getLine(line);
@@ -136,14 +137,20 @@ export function lexBlockOpeners(
                     i = text.indexOf('%', i + 1) + 1;
                     last = '%';
                 } else {
-                    if (c !== ' ' && c !== '\t') {
+                    if (c.trim()) {
                         last = c;
                     }
                     i++;
                 }
             }
         }
-        opensBlock.push(end === '' && last === '{');
+        lineEnds.push(end === '' ? last : undefined);
     }
-    return mustClose && end ? undefined : opensBlock;
+    return mustClose && end ? undefined : lineEnds;
+}
+
+// Whether a line whose last code lexLineEnds() gave may continue on the next one: it ends in one
+// of the operators doesLineEndInOperator() knows, has no code, or ends inside a string.
+export function mayContinue(last: string | undefined): boolean {
+    return last === undefined || last === '' || '(,+!$^&*-=:~|/?<>%'.includes(last);
 }
