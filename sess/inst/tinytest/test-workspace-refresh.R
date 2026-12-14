@@ -151,19 +151,17 @@ local({
 # R attaches utils after the profile that starts sess runs, so the workspace
 # handler must not rely on utils being on the search path.
 local({
-  rscript <- file.path(R.home("bin"), "Rscript")
-  if (!file.exists(rscript)) {
-    return()
-  }
-  output <- system2(
-    rscript,
-    c("--vanilla", "-e", shQuote("x <- list(a = 1); cat(sess:::get_workspace_data()$globalenv$x$names)")),
-    env = c(
-      "R_DEFAULT_PACKAGES=NULL",
-      paste0("R_LIBS=", paste(.libPaths(), collapse = .Platform$path.sep))
-    ),
-    stdout = TRUE,
-    stderr = TRUE
+  code <- paste(
+    'stopifnot(!"package:utils" %in% search());',
+    "x <- list(a = 1);",
+    "cat(sess:::get_workspace_data()$globalenv$x$names)"
   )
-  expect_identical(output, "a")
+  result <- processx::run(
+    file.path(R.home("bin"), "Rscript"),
+    c("--vanilla", "--default-packages=NULL", "-e", code),
+    env = c("current", R_LIBS = paste(.libPaths(), collapse = .Platform$path.sep)),
+    error_on_status = FALSE
+  )
+  expect_identical(result$status, 0L, info = result$stderr)
+  expect_identical(result$stdout, "a")
 })
