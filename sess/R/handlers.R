@@ -83,6 +83,25 @@ workspace_length <- function(object) {
   if (has_method) NULL else length(object)
 }
 
+# Arrow tables and datasets are R6 environments with no "dim" attribute. Tables
+# and Parquet/Feather datasets answer dim() from metadata; other dataset formats
+# (CSV, JSON) would scan every file on each refresh, so they get no dim.
+workspace_arrow_dim <- function(object) {
+  if (!is.environment(object) || !inherits(object, "ArrowObject")) {
+    return(NULL)
+  }
+  if (!inherits(object, "ArrowTabular")) {
+    format_type <- tryCatch(object[["format"]][["type"]], error = function(e) NULL)
+    if (!inherits(object, "Dataset") || !(format_type %in% c("parquet", "feather", "ipc"))) {
+      return(NULL)
+    }
+  }
+  dimensions <- tryCatch(dim(object), error = function(e) NULL)
+  if (is.numeric(dimensions) && length(dimensions) == 2L && all(is.finite(dimensions))) {
+    unname(dimensions)
+  }
+}
+
 get_workspace_data <- function(revision = NULL) {
   env <- .GlobalEnv
   all_names <- workspace_env_names(env)
@@ -105,7 +124,7 @@ get_workspace_data <- function(revision = NULL) {
     obj_dim <- if (is.data.frame(obj)) {
       c(.row_names_info(obj, 2L), obj_length)
     } else {
-      attr(obj, "dim", exact = TRUE)
+      attr(obj, "dim", exact = TRUE) %||% workspace_arrow_dim(obj)
     }
     first_class <- if (length(obj_class)) obj_class[[1]] else obj_type
     info <- list(
