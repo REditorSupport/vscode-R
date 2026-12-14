@@ -6,7 +6,13 @@ import { randomBytes, randomUUID } from 'crypto';
 import { StringDecoder } from 'string_decoder';
 import { localEndpoint, listenLocal } from './transport';
 import { JsonLines } from './framing';
-import { SessionJournal, atomicJson, retainedAssetIds } from './journal';
+import {
+    AtomicJsonWriter,
+    type AtomicJsonWriterOptions,
+    SessionJournal,
+    atomicJson,
+    retainedAssetIds,
+} from './journal';
 import { AssetStore } from './assets';
 import {
     BackendEvent,
@@ -53,10 +59,15 @@ interface Client {
     paging?: boolean;
     pages: MessagePages;
 }
+export interface SessionAgentOptions {
+    manifestWriter?: AtomicJsonWriterOptions;
+}
+
 /** This process never imports vscode and is supervised independently of the editor. */
 export class SessionAgent {
     private journal: SessionJournal;
     private assets: AssetStore;
+    private manifestWriter: AtomicJsonWriter;
     private clients = new Set<Client>();
     private lease?: {
         client: string;
@@ -111,12 +122,17 @@ export class SessionAgent {
     constructor(
         private config: AgentConfig,
         factory: BackendFactory,
+        options?: SessionAgentOptions,
     ) {
         identifier(config.id);
         identifier(config.generation);
         this.runtime = fs.mkdtempSync(path.join(os.tmpdir(), 'r-i-'));
         fs.chmodSync(this.runtime, 0o700);
         fs.mkdirSync(config.storage, { recursive: true, mode: 0o700 });
+        this.manifestWriter = new AtomicJsonWriter(
+            path.join(config.storage, 'manifest.json'),
+            options?.manifestWriter,
+        );
         this.journal = new SessionJournal(
             path.join(config.storage, config.generation),
             config.generation,
@@ -216,6 +232,7 @@ export class SessionAgent {
     }
 
     async start(): Promise<SessionManifest> {
+        let manifestSaveFailed = false;
         try {
             await this.assets.start();
             if (this.stopped) {
@@ -227,20 +244,30 @@ export class SessionAgent {
             if (this.stopped) {
                 throw new Error('Agent stopped during startup');
             }
-            this.saveManifest();
+            try {
+                await this.saveManifest();
+            } catch (error) {
+                manifestSaveFailed = true;
+                throw error;
+            }
             await this.backend.start();
             if (this.stopped) {
                 throw new Error('Agent stopped during startup');
             }
             Object.assign(this.manifest.capabilities, this.backend.capabilities);
-            this.saveManifest();
+            try {
+                await this.saveManifest();
+            } catch (error) {
+                manifestSaveFailed = true;
+                throw error;
+            }
         } catch (error) {
             if (!this.stopped) {
                 // The editor may already have opened the control endpoint. Save the
                 // cause before closing its socket so it can diagnose the disconnect.
                 this.manifest.startupError = error instanceof Error ? error.message : String(error);
                 try {
-                    this.saveManifest();
+                    await this.saveManifest({ retry: !manifestSaveFailed });
                 } catch {
                     // A storage failure must still release the backend and report the original error.
                 }
@@ -257,8 +284,16 @@ export class SessionAgent {
         await listenLocal(server, endpoint);
     }
 
-    private saveManifest(): void {
-        atomicJson(path.join(this.config.storage, 'manifest.json'), this.manifest);
+    private saveManifest(options?: { retry?: boolean }): Promise<void> {
+        return this.manifestWriter.write(this.manifest, options);
+    }
+
+    private persistManifest(): void {
+        void this.saveManifest().catch((error) => {
+            if (!this.stopped) {
+                process.stderr.write(`Interactive manifest error: ${String(error)}\n`);
+            }
+        });
     }
 
     private event(
@@ -307,7 +342,7 @@ export class SessionAgent {
             this.pendingHandleCloses.clear();
             clearTimeout(this.handleCloseTimer);
         }
-        this.saveManifest();
+        this.persistManifest();
         this.event('state', {
             status,
             rPid: this.manifest.rPid,
@@ -553,7 +588,7 @@ export class SessionAgent {
                 atomicJson(path.join(config.storage, 'config.json'), config);
                 this.config = config;
                 this.manifest.label = label;
-                this.saveManifest();
+                await this.saveManifest();
                 this.event('session', { label });
                 result = label;
                 break;
@@ -871,7 +906,7 @@ export class SessionAgent {
         switch (event.type) {
             case 'metadata':
                 Object.assign(this.manifest, event.metadata);
-                this.saveManifest();
+                this.persistManifest();
                 break;
             case 'ready':
                 if (this.manifest.status === 'exited') {
@@ -1365,6 +1400,7 @@ export class SessionAgent {
             return this.closing;
         }
         this.stopped = true;
+        this.manifestWriter.dispose();
         this.workspaceRefresh.dispose();
         this.unsubscribe();
         clearTimeout(this.externalTimer);
@@ -1381,6 +1417,9 @@ export class SessionAgent {
         this.frontendRequests.clear();
         this.journal.close();
         fs.rmSync(this.runtime, { recursive: true, force: true });
-        return (this.closing = this.backend.dispose());
+        return (this.closing = Promise.all([
+            this.manifestWriter.settled(),
+            this.backend.dispose(),
+        ]).then(() => undefined));
     }
 }

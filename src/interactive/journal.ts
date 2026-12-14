@@ -330,16 +330,233 @@ export async function readExecutionRecordsAsync(directory: string): Promise<Exec
     return records.sort((a, b) => a.order - b.order);
 }
 
-export function atomicJson(file: string, value: unknown): void {
-    const temporary = `${file}.${process.pid}.tmp`;
+const WINDOWS_TRANSIENT_RENAME_CODES: ReadonlySet<string> = new Set(['EPERM', 'EACCES', 'EBUSY']);
+
+export const DEFAULT_MANIFEST_RETRY_DELAYS_MS: readonly number[] = [10, 20, 40, 80, 160, 320, 640];
+
+export interface AtomicJsonWriterOptions {
+    platform?: NodeJS.Platform;
+    retryDelaysMs?: readonly number[];
+    rename?: (from: string, to: string) => void;
+}
+
+interface PendingWrite {
+    content: string;
+    retry: boolean;
+    waiters: Array<{ resolve: () => void; reject: (error: unknown) => void }>;
+}
+
+function writeTemporaryJson(temporary: string, content: string): void {
     const fd = fs.openSync(temporary, 'w', 0o600);
     try {
-        fs.writeFileSync(fd, JSON.stringify(value));
+        fs.writeFileSync(fd, content);
         fs.fsyncSync(fd);
     } finally {
         fs.closeSync(fd);
     }
+}
+
+export function atomicJson(file: string, value: unknown): void {
+    const temporary = `${file}.${process.pid}.tmp`;
+    writeTemporaryJson(temporary, JSON.stringify(value));
     fs.renameSync(temporary, file);
+}
+
+/**
+ * Serializes atomic JSON writes to one path and retries transient Windows
+ * rename failures without blocking the event loop or letting a delayed older
+ * write overwrite a newer snapshot.
+ */
+export class AtomicJsonWriter {
+    private readonly platform: NodeJS.Platform;
+    private readonly retryDelaysMs: readonly number[];
+    private readonly rename: (from: string, to: string) => void;
+    private readonly temporary: string;
+    private active?: Promise<void>;
+    private pending?: PendingWrite;
+    private timer?: NodeJS.Timeout;
+    private timerDone?: () => void;
+    private disposed = false;
+
+    constructor(
+        readonly file: string,
+        options: AtomicJsonWriterOptions = {},
+    ) {
+        this.platform = options.platform ?? process.platform;
+        this.retryDelaysMs = options.retryDelaysMs ?? DEFAULT_MANIFEST_RETRY_DELAYS_MS;
+        this.rename = options.rename ?? fs.renameSync;
+        this.temporary = `${file}.${process.pid}.tmp`;
+    }
+
+    write(value: unknown, options?: { retry?: boolean }): Promise<void> {
+        const content = JSON.stringify(value);
+        const retry = options?.retry ?? true;
+
+        if (!this.active) {
+            try {
+                writeTemporaryJson(this.temporary, content);
+            } catch (error) {
+                this.cleanupTemporary();
+                return Promise.reject(error);
+            }
+            try {
+                this.rename(this.temporary, this.file);
+                return Promise.resolve();
+            } catch (error) {
+                if (!retry || !this.shouldRetry(error) || !this.retryDelaysMs.length) {
+                    this.cleanupTemporary();
+                    return Promise.reject(error);
+                }
+                return new Promise<void>((resolve, reject) => {
+                    const batch: PendingWrite = {
+                        content,
+                        retry,
+                        waiters: [{ resolve, reject }],
+                    };
+                    this.active = this.retryInFlight(batch, error);
+                });
+            }
+        }
+
+        return new Promise<void>((resolve, reject) => {
+            if (this.pending) {
+                this.pending.content = content;
+                this.pending.retry = this.pending.retry || retry;
+                this.pending.waiters.push({ resolve, reject });
+            } else {
+                this.pending = { content, retry, waiters: [{ resolve, reject }] };
+            }
+        });
+    }
+
+    /** Cancel any pending retry timer and let the active loop settle promptly. */
+    dispose(): void {
+        this.disposed = true;
+        if (this.timer) {
+            clearTimeout(this.timer);
+            this.timer = undefined;
+        }
+        this.timerDone?.();
+        this.timerDone = undefined;
+    }
+
+    settled(): Promise<void> {
+        return this.active ?? Promise.resolve();
+    }
+
+    private cleanupTemporary(): void {
+        try {
+            fs.rmSync(this.temporary, { force: true });
+        } catch {
+            // Best-effort cleanup must not mask the original write or rename error.
+        }
+    }
+
+    private shouldRetry(error: unknown): boolean {
+        if (this.platform !== 'win32' || this.disposed) {
+            return false;
+        }
+        const code = (error as NodeJS.ErrnoException | undefined)?.code;
+        return typeof code === 'string' && WINDOWS_TRANSIENT_RENAME_CODES.has(code);
+    }
+
+    private sleep(delayMs: number): Promise<void> {
+        return new Promise<void>((resolve) => {
+            const done = () => {
+                this.timer = undefined;
+                this.timerDone = undefined;
+                resolve();
+            };
+            this.timerDone = done;
+            this.timer = setTimeout(done, delayMs);
+        });
+    }
+
+    private async retryInFlight(initialBatch: PendingWrite, initialError: unknown): Promise<void> {
+        let batch: PendingWrite | undefined = initialBatch;
+        let lastError: unknown = initialError;
+        let needWrite = false;
+        let waitBeforeAttempt = true;
+
+        try {
+            while (batch) {
+                let succeeded = false;
+                let delayIndex = 0;
+
+                while (true) {
+                    if (waitBeforeAttempt) {
+                        if (this.disposed || delayIndex >= this.retryDelaysMs.length) {
+                            break;
+                        }
+                        await this.sleep(this.retryDelaysMs[delayIndex++]);
+                        if (this.disposed) {
+                            break;
+                        }
+                    }
+                    waitBeforeAttempt = true;
+
+                    if (this.pending) {
+                        const newer = this.pending;
+                        this.pending = undefined;
+                        batch.content = newer.content;
+                        batch.retry = batch.retry || newer.retry;
+                        batch.waiters.push(...newer.waiters);
+                        needWrite = true;
+                    }
+
+                    if (needWrite) {
+                        try {
+                            writeTemporaryJson(this.temporary, batch.content);
+                            needWrite = false;
+                        } catch (error) {
+                            lastError = error;
+                            break;
+                        }
+                    }
+
+                    try {
+                        this.rename(this.temporary, this.file);
+                        succeeded = true;
+                        break;
+                    } catch (error) {
+                        lastError = error;
+                        if (!batch.retry || !this.shouldRetry(error)) {
+                            break;
+                        }
+                    }
+                }
+
+                if (succeeded) {
+                    for (const waiter of batch.waiters) {
+                        waiter.resolve();
+                    }
+                } else {
+                    this.cleanupTemporary();
+                    for (const waiter of batch.waiters) {
+                        waiter.reject(lastError);
+                    }
+                }
+
+                if (this.pending && !this.disposed) {
+                    batch = this.pending;
+                    this.pending = undefined;
+                    needWrite = true;
+                    waitBeforeAttempt = false;
+                } else {
+                    if (this.pending) {
+                        const dropped = this.pending;
+                        this.pending = undefined;
+                        for (const waiter of dropped.waiters) {
+                            waiter.reject(lastError);
+                        }
+                    }
+                    batch = undefined;
+                }
+            }
+        } finally {
+            this.active = undefined;
+        }
+    }
 }
 
 /** Latest committed display versions; changed/corrupt journals force an index rebuild. */

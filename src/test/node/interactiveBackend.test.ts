@@ -1467,6 +1467,154 @@ suite('Interactive backend contract', function () {
         await startup;
         assert.strictEqual(failing.disposals, 1);
     });
+    test('retries transient Windows manifest rename locks during startup and recovers to idle', async function () {
+        if (process.platform !== 'win32') {
+            this.skip();
+        }
+        const storage = path.join(root, 'win-lock-recover');
+        const lockedConfig: AgentConfig = { ...config, storage };
+        const manifestFile = path.join(storage, 'manifest.json');
+        const holdScript = [
+            '$f = [System.IO.File]::Open($env:LOCK_PATH, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)',
+            '[Console]::Out.WriteLine("LOCKED")',
+            '[Console]::Out.Flush()',
+            '[void][Console]::In.ReadLine()',
+            '$f.Dispose()',
+        ].join('; ');
+        let holder: ReturnType<typeof spawn> | undefined;
+        const lockedBackend = new FakeBackend();
+        lockedBackend.startResult = async () => {
+            holder = spawn(
+                'powershell.exe',
+                ['-NoProfile', '-NonInteractive', '-Command', holdScript],
+                { env: { ...process.env, LOCK_PATH: manifestFile } },
+            );
+            await new Promise<void>((resolve, reject) => {
+                holder!.once('error', reject);
+                holder!.stdout?.once('data', () => resolve());
+                holder!.once('exit', (code) =>
+                    reject(new Error(`Handle holder exited early with code ${String(code)}`)),
+                );
+            });
+            setTimeout(() => {
+                holder?.stdin?.end('\n');
+            }, 120);
+        };
+        const lockedAgent = new SessionAgent(lockedConfig, () => lockedBackend);
+        try {
+            const started = await lockedAgent.start();
+            assert.strictEqual(started.status, 'idle');
+            assert.strictEqual(started.startupError, undefined);
+            const saved = readSessionManifest(storage, lockedConfig.id, lockedConfig.generation);
+            assert.strictEqual(saved?.status, 'idle');
+            assert.strictEqual(saved?.startupError, undefined);
+        } finally {
+            holder?.stdin?.end('\n');
+            if (holder && holder.exitCode === null) {
+                await new Promise<void>((resolve) => holder!.once('exit', () => resolve()));
+            }
+            await lockedAgent.close();
+        }
+    });
+    test('surfaces Windows manifest rename errors past the deadline and leaves the previous manifest intact', async function () {
+        if (process.platform !== 'win32') {
+            this.skip();
+        }
+        const storage = path.join(root, 'win-lock-timeout');
+        const lockedConfig: AgentConfig = { ...config, storage };
+        const manifestFile = path.join(storage, 'manifest.json');
+        const holdScript = [
+            '$f = [System.IO.File]::Open($env:LOCK_PATH, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)',
+            '[Console]::Out.WriteLine("LOCKED")',
+            '[Console]::Out.Flush()',
+            '[void][Console]::In.ReadLine()',
+            '$f.Dispose()',
+        ].join('; ');
+        let holder: ReturnType<typeof spawn> | undefined;
+        let previousText = '';
+        const lockedBackend = new FakeBackend();
+        lockedBackend.startResult = async () => {
+            previousText = fs.readFileSync(manifestFile, 'utf8');
+            holder = spawn(
+                'powershell.exe',
+                ['-NoProfile', '-NonInteractive', '-Command', holdScript],
+                { env: { ...process.env, LOCK_PATH: manifestFile } },
+            );
+            await new Promise<void>((resolve, reject) => {
+                holder!.once('error', reject);
+                holder!.stdout?.once('data', () => resolve());
+                holder!.once('exit', (code) =>
+                    reject(new Error(`Handle holder exited early with code ${String(code)}`)),
+                );
+            });
+        };
+        const lockedAgent = new SessionAgent(lockedConfig, () => lockedBackend, {
+            manifestWriter: { retryDelaysMs: [10, 20, 40] },
+        });
+        try {
+            await assert.rejects(
+                lockedAgent.start(),
+                (error: NodeJS.ErrnoException) => error.code === 'EPERM',
+            );
+            assert.strictEqual(lockedBackend.disposals, 1);
+            assert.strictEqual(fs.readFileSync(manifestFile, 'utf8'), previousText);
+            const saved = readSessionManifest(storage, lockedConfig.id, lockedConfig.generation);
+            assert.strictEqual(saved?.status, 'starting');
+            assert.strictEqual(saved?.startupError, undefined);
+            assert.deepStrictEqual(
+                fs.readdirSync(storage).filter((name) => name.endsWith('.tmp')),
+                [],
+            );
+        } finally {
+            holder?.stdin?.end('\n');
+            if (holder && holder.exitCode === null) {
+                await new Promise<void>((resolve) => holder!.once('exit', () => resolve()));
+            }
+            await lockedAgent.close();
+        }
+    });
+    test('recovers from an injected Windows EPERM on the final startup manifest rename', async () => {
+        const storage = path.join(root, 'injected-eperm');
+        const injectedConfig: AgentConfig = { ...config, storage };
+        const injectedBackend = new FakeBackend();
+        let renameCount = 0;
+        let injected = false;
+        const injectedAgent = new SessionAgent(injectedConfig, () => injectedBackend, {
+            manifestWriter: {
+                platform: 'win32',
+                retryDelaysMs: [10, 20, 40],
+                rename: (from, to) => {
+                    renameCount++;
+                    // Fail the final startup manifest rename once after the backend reports ready.
+                    if (renameCount === 3 && !injected) {
+                        injected = true;
+                        const err = new Error(
+                            'EPERM: operation not permitted',
+                        ) as NodeJS.ErrnoException;
+                        err.code = 'EPERM';
+                        throw err;
+                    }
+                    fs.renameSync(from, to);
+                },
+            },
+        });
+        try {
+            const started = await injectedAgent.start();
+            assert.ok(injected);
+            assert.strictEqual(started.status, 'idle');
+            assert.strictEqual(started.startupError, undefined);
+            assert.strictEqual(injectedBackend.disposals, 0);
+            const saved = readSessionManifest(
+                storage,
+                injectedConfig.id,
+                injectedConfig.generation,
+            );
+            assert.strictEqual(saved?.status, 'idle');
+            assert.strictEqual(saved?.startupError, undefined);
+        } finally {
+            await injectedAgent.close();
+        }
+    });
     test('disposing an arf adapter cancels its pending evaluation without another one', async () => {
         let dispatched!: () => void;
         const received = new Promise<void>((resolve) => {
