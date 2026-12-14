@@ -432,7 +432,7 @@ interactive_execute <- function(id, code, source = NULL, jdv_revision = NULL) {
     if (!is.list(routine) || !routine$name %in% c("C_par", "C_layout")) {
       break
     }
-    commands <- head(commands, -1L)
+    commands <- utils::head(commands, -1L)
   }
   if (!length(commands) || identical(commands, .sess_env$interactive_last_plot)) {
     return()

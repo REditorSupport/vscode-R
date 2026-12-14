@@ -147,3 +147,23 @@ local({
     expect_identical(after$globalenv[[symbols[[2L]]]]$names, "b")
   }
 })
+
+# R attaches utils after the profile that starts sess runs, so the workspace
+# handler must not rely on utils being on the search path.
+local({
+  rscript <- file.path(R.home("bin"), "Rscript")
+  if (!file.exists(rscript)) {
+    return()
+  }
+  output <- system2(
+    rscript,
+    c("--vanilla", "-e", shQuote("x <- list(a = 1); cat(sess:::get_workspace_data()$globalenv$x$names)")),
+    env = c(
+      "R_DEFAULT_PACKAGES=NULL",
+      paste0("R_LIBS=", paste(.libPaths(), collapse = .Platform$path.sep))
+    ),
+    stdout = TRUE,
+    stderr = TRUE
+  )
+  expect_identical(output, "a")
+})
