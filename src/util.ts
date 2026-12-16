@@ -13,6 +13,7 @@ import { randomBytes } from 'crypto';
 import { StringDecoder } from 'string_decoder';
 import {
     createRPathResolverDependencies,
+    type ExecutableResolution,
     findExecutableOnPath,
     formatRPath,
     resolveBackgroundR,
@@ -89,14 +90,21 @@ export async function getRpath(
     resource?: vscode.Uri,
     warnIfMissing = true,
 ): Promise<string | undefined> {
-    const configEntry = getRPathConfigEntry();
+    const resolution = await resolveRPath(resource, warnIfMissing);
+    return formatRPath(resolution, quote, process.platform);
+}
+
+/** Keep the winning setting so callers can distinguish a broken path from failed discovery. */
+export async function resolveRPath(
+    resource?: vscode.Uri,
+    warnIfMissing = true,
+): Promise<ExecutableResolution> {
     const resolution = await resolveBackgroundR(
         getRPathResolverDependencies(resource),
-        configEntry,
+        getRPathConfigEntry(),
     );
-    const rpath = formatRPath(resolution, quote, process.platform);
 
-    if (!rpath && warnIfMissing && !pendingMissingRMessage) {
+    if (!resolution.path && warnIfMissing && !pendingMissingRMessage) {
         const clearPending = () => {
             pendingMissingRMessage = undefined;
         };
@@ -107,7 +115,7 @@ export async function getRpath(
         ).then(clearPending, clearPending);
     }
 
-    return rpath;
+    return resolution;
 }
 
 export async function getRterm(resource?: vscode.Uri): Promise<string | undefined> {

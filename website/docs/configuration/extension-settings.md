@@ -158,7 +158,8 @@ The following settings could be set up to deviate from the default behavior:
 
 - `r.lsp.enabled`: Enable the R language server (default).
 - `r.lsp.runtime` selects the runtime for source editors. The default, `auto`,
-  uses native R when available and falls back to webR. Set `native` to require
+  falls back to webR only when no R executable is configured and system R
+  cannot be found. An invalid configured path stops startup. Set `native` to require
   a native R installation or `webR` to use the experimental integration.
   Its implementation and behavior may change substantially between releases.
 - `r.executablePath`: Path to the vanilla R binary used to launch the R Language

@@ -85,8 +85,9 @@ Interactive session. Run the source/bootstrap checks with
 ## Testing the webR language service
 
 After compiling the extension, set `VSCR_ACTIVATION_CASES=webr-language` and run
-`pnpm run test:activation` to exercise the automatic fallback in an isolated
-VS Code profile. This case uses an unavailable R executable and downloads the
+`pnpm run test:activation` to exercise explicit webR selection in an isolated
+VS Code profile. This case sets an invalid native R path to verify that
+`r.lsp.runtime` set to `webR` bypasses native discovery. It downloads the
 pinned webR assets. It checks Outline and Go to Definition across two unsaved R
 documents, then edits a declaration and checks the new symbol.
 

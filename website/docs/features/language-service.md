@@ -5,10 +5,12 @@
 vscode-R’s webR integration is **experimental**. Its implementation and behavior
 may change substantially between releases, including when `auto` selects webR.
 
-With `r.lsp.runtime` set to `auto`, vscode-R uses your configured R installation
-when available. If it cannot find R, it starts the WebAssembly build of R
-(webR) in a separate worker when you open an R document. Use `webR` to choose
-this runtime explicitly or `native` to require a native installation.
+With `r.lsp.runtime` set to `auto`, vscode-R uses your configured R installation.
+If `r.executablePath` or a legacy platform setting points to a missing executable,
+vscode-R reports the setting and skips startup. Fix or clear the setting and
+reload the window. With no configured path, vscode-R looks for system R and
+falls back to webR if discovery fails. Use `webR` to choose WebAssembly
+explicitly or `native` to require a native installation.
 `r.lsp.enabled` controls both runtimes. Reload the window after changing the
 runtime setting. With the default `r.lsp.multiServer = false`, open files share
 one server and the first workspace folder supplies its runtime preference. With

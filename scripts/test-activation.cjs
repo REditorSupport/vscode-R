@@ -572,7 +572,7 @@ exports.activate = async () => {
             fs.mkdirSync(path.join(profile, 'User'), { recursive: true });
             fs.writeFileSync(path.join(profile, 'User', 'settings.json'), JSON.stringify({
                 'r.lsp.enabled': lspShutdown || testCase === 'webr-language',
-                ...(testCase === 'webr-language' ? { 'r.executablePath': path.join(caseRoot, 'missing-R') } : {}),
+                ...(testCase === 'webr-language' ? { 'r.lsp.runtime': 'webR', 'r.executablePath': path.join(caseRoot, 'missing-R') } : {}),
                 'r.sessionWatcher': persistentTerminal, 'r.plot.backend': revive ? 'standard' : 'native',
                 ...(lspShutdown ? { 'r.lsp.use_stdio': false, 'r.lsp.args': ['-e',
                     "saveRDS(list(pid=Sys.getpid(), time=ps::ps_create_time()), file.path(Sys.getenv('VSCR_ACTIVATION_ROOT'), 'lsp-process.rds'))"] } : {}),

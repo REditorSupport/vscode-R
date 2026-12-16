@@ -1841,7 +1841,7 @@
           "enum": ["auto", "native", "webR"],
           "enumItemLabels": [null, null, "webR (experimental)"],
           "enumDescriptions": [
-            "Use native R when available. Otherwise use the experimental webR integration.",
+            "Use native R. Fall back to experimental webR only if no R path is configured and system R cannot be found.",
             "Require a native R installation.",
             "Analyze open documents in a webR worker. The first session downloads a pinned runtime and supporting packages."
           ],

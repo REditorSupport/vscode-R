@@ -27,7 +27,7 @@ import {
     config,
     DisposableProcess,
     getRLibPaths,
-    getRpath,
+    resolveRPath,
     promptToInstallRPackage,
     spawnDisposable,
     substituteVariables,
@@ -50,6 +50,7 @@ export class LanguageService implements Disposable {
     private readonly initSet: Set<string> = new Set();
     private readonly config: WorkspaceConfiguration;
     private readonly outputChannel: LogOutputChannel;
+    private readonly pathWarnings = new Set<string>();
     private readonly sessionSignatures = new SessionSignatureHelpProvider();
     private readonly clientUpdates = new Map<string, Promise<void>>();
     private readonly listeners: Disposable[] = [];
@@ -243,17 +244,28 @@ export class LanguageService implements Disposable {
         const debug = this.config.get<boolean>('lsp.debug');
         const useRenvLibPath = this.config.get<boolean>('useRenvLibPath') ?? false;
         const policy = resourceConfig.get<string>('lsp.runtime', 'auto');
-        const rPath =
-            policy === 'webR'
-                ? ''
-                : target?.rPath ||
-                  (await withRpcCancellation(
-                      () => getRpath(false, resource, policy === 'native'),
+        const resolution =
+            policy === 'webR' || target?.rPath
+                ? undefined
+                : await withRpcCancellation(
+                      () => resolveRPath(resource, policy === 'native'),
                       this.startupCancellation.signal,
-                  )) ||
-                  '';
+                  );
         if (this.disposed) {
             throw new Error('The R language service is shutting down.');
+        }
+        const rPath = policy === 'webR' ? '' : target?.rPath || resolution?.path || '';
+        if (!rPath && policy === 'auto' && resolution?.setting) {
+            const message = `Cannot find the R executable configured by r.${resolution.setting}. Fix or clear this setting, or set r.lsp.runtime to "webR", then reload the window.`;
+            this.outputChannel.appendLine(`Skipping the R language server in ${cwd}. ${message}`);
+            // Several notebook cells can request the same missing executable.
+            const setting = resolution.setting;
+            if (!this.pathWarnings.has(setting)) {
+                this.pathWarnings.add(setting);
+                const clear = () => this.pathWarnings.delete(setting);
+                void window.showErrorMessage(message).then(clear, clear);
+            }
+            return undefined;
         }
         if (!rPath && policy === 'native') {
             this.outputChannel.appendLine(
