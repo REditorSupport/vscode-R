@@ -495,6 +495,62 @@ suite('Language service for bound Interactive documents', () => {
         }
     });
 
+    test('binding an input supersedes its pending workspace client and stops a late result', async () => {
+        const sandbox = sinon.createSandbox();
+        const input = {
+            uri: vscode.Uri.parse('vscode-interactive-input:/pending'),
+            languageId: 'r',
+            isClosed: false,
+        } as vscode.TextDocument;
+        sandbox.stub(vscode.workspace, 'textDocuments').value([input]);
+        sandbox.stub(vscode.workspace, 'getConfiguration').returns({
+            get: (key: string) => key === 'lsp.multiServer',
+        } as unknown as vscode.WorkspaceConfiguration);
+        const native = registerSessionTransport(
+            'pending-arf',
+            'host',
+            os.tmpdir(),
+            () => Promise.resolve({}),
+            'arf',
+        );
+        const pending = deferred<LanguageClient>();
+        const obsoleteStop = sandbox.stub().resolves();
+        const currentStop = sandbox.stub().resolves();
+        const obsolete = { stop: obsoleteStop } as unknown as LanguageClient;
+        const current = { stop: currentStop } as unknown as LanguageClient;
+        const create = sandbox.stub(
+            LanguageService.prototype as unknown as {
+                createClient: (...args: unknown[]) => Promise<LanguageClient>;
+            },
+            'createClient',
+        );
+        create.onFirstCall().returns(pending.promise);
+        create.onSecondCall().resolves(current);
+        const service = new LanguageService();
+        const state = service as unknown as { clients: Map<string, LanguageClient> };
+        const key = input.uri.toString(true);
+        try {
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            sinon.assert.calledOnce(create);
+            assert.strictEqual(create.firstCall.args[4], undefined);
+            bindSessionDocument(input.uri, native);
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            sinon.assert.calledTwice(create);
+            assert.strictEqual(create.secondCall.args[4], native);
+            assert.strictEqual(state.clients.get(key), current);
+            pending.resolve(obsolete);
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            sinon.assert.calledOnce(obsoleteStop);
+            sinon.assert.notCalled(currentStop);
+            assert.strictEqual(state.clients.get(key), current);
+        } finally {
+            pending.resolve(obsolete);
+            await service.dispose();
+            unregisterSessionTransport(native);
+            sandbox.restore();
+        }
+    });
+
     test('defers the ordinary webR download until a source editor opens', async () => {
         const sandbox = sinon.createSandbox();
         const opened = new vscode.EventEmitter<vscode.TextDocument>();
@@ -867,6 +923,7 @@ suite('Language service initialization cancellation', () => {
         stdio: boolean,
         multiServer: boolean,
         behavior: 'wait' | 'reply' | 'exit' = 'wait',
+        runtime?: 'webR' | 'native' | 'auto',
     ): void {
         const getConfiguration = vscode.workspace.getConfiguration;
         sandbox.stub(vscode.workspace, 'getConfiguration').callsFake((section, scope) => {
@@ -877,6 +934,9 @@ suite('Language service initialization cancellation', () => {
             return {
                 ...original,
                 get: (key: string, fallback?: unknown) => {
+                    if (key === 'lsp.runtime' && runtime) {
+                        return runtime;
+                    }
                     if (key === 'lsp.use_stdio') {
                         return stdio;
                     }
@@ -964,6 +1024,51 @@ suite('Language service initialization cancellation', () => {
             return child;
         }) as typeof childProcess.spawn);
     }
+
+    test('a native binding cancels unbound webR startup during a pending download', async () => {
+        configure(false, true, 'reply', 'webR');
+        const input = {
+            uri: vscode.Uri.parse('vscode-interactive-input:/downloading'),
+            languageId: 'r',
+            isClosed: false,
+        } as vscode.TextDocument;
+        sandbox.stub(vscode.workspace, 'textDocuments').value([input]);
+        sandbox.stub(vscode.workspace, 'getWorkspaceFolder').returns(undefined);
+        const download = deferred<string>();
+        const prepare = sandbox.stub(webRNode, 'prepareNodeWebR').returns(download.promise);
+        const worker = sandbox.stub(webRLanguage, 'createWebRLanguageSession').rejects();
+        const native = registerSessionTransport(
+            'native-download',
+            'host',
+            directory,
+            () => Promise.resolve({}),
+            'arf',
+        );
+        updateSessionLanguageEnvironment(native, process.execPath, []);
+        service = new LanguageService();
+        const state = service as unknown as {
+            clients: Map<string, LanguageClient>;
+            startingClients: Set<CancellableLanguageClient>;
+        };
+        const key = input.uri.toString(true);
+        try {
+            await waitFor(() => prepare.calledOnce);
+            const [obsolete] = state.startingClients;
+            assert.strictEqual(obsolete.name, 'R Language Server (webR)');
+            bindSessionDocument(input.uri, native);
+            await waitFor(() => state.clients.get(key)?.isRunning() === true);
+            assert.strictEqual(state.clients.get(key)?.name, 'R Language Server');
+            assert.strictEqual(obsolete.startupSignal.aborted, true);
+            assert.strictEqual(state.startingClients.size, 0);
+            download.resolve(directory);
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            sinon.assert.notCalled(worker);
+        } finally {
+            download.resolve(directory);
+            await service.dispose();
+            unregisterSessionTransport(native);
+        }
+    });
 
     test('failed TCP starts release subscriptions on each retry in the same folder', async () => {
         configure(false, true, 'exit');

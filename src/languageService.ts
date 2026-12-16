@@ -53,6 +53,15 @@ function isOrdinaryRDocument(document: TextDocument): boolean {
     );
 }
 
+interface ClientOwner {
+    session: Session;
+    revision: number;
+}
+
+function ownerChanged(owner: ClientOwner | undefined, target: Session | undefined): boolean {
+    return owner?.session !== target || owner?.revision !== target?.languageEnvironmentRevision;
+}
+
 export class LanguageService implements Disposable {
     private readonly clients: Map<string, LanguageClient> = new Map();
     private readonly initSet: Set<string> = new Set();
@@ -60,6 +69,7 @@ export class LanguageService implements Disposable {
     private readonly outputChannel: LogOutputChannel;
     private readonly pathWarnings = new Set<string>();
     private readonly sessionSignatures = new SessionSignatureHelpProvider();
+    private readonly documentStarts = new Map<string, { owner?: ClientOwner; supersede(): void }>();
     private readonly clientUpdates = new Map<string, Promise<void>>();
     private readonly listeners: Disposable[] = [];
     private documentListenersStarted = false;
@@ -158,9 +168,13 @@ export class LanguageService implements Disposable {
         return (this.shutdown ??= this.stopLanguageService());
     }
 
-    /** Track the stop even if the client has already left the service. */
     private stopClient(client: LanguageClient): Promise<void> {
-        const stopping = client.stop().catch((error: unknown) => {
+        return this.trackStop(client.stop());
+    }
+
+    /** Track the stop even if the client has already left the service. */
+    private trackStop(operation: Promise<void>): Promise<void> {
+        const stopping = operation.catch((error: unknown) => {
             this.outputChannel.appendLine(`Failed to stop language server: ${String(error)}`);
         });
         this.stoppingClients.add(stopping);
@@ -226,6 +240,7 @@ export class LanguageService implements Disposable {
         workspaceFolder: WorkspaceFolder | undefined,
         resource?: Uri,
         target?: Session,
+        signal = this.startupCancellation.signal,
     ): Promise<LanguageClient | undefined> {
         let client: CancellableLanguageClient;
         const virtualOnly = selector.every(
@@ -270,7 +285,7 @@ export class LanguageService implements Disposable {
                                   !provider &&
                                   workspace.textDocuments.some(isOrdinaryRDocument),
                           ),
-                      this.startupCancellation.signal,
+                      signal,
                   );
         if (this.disposed) {
             throw new Error('The R language service is shutting down.');
@@ -481,7 +496,7 @@ export class LanguageService implements Disposable {
                     return createWebRMessageTransports(session);
                 },
                 clientOptions,
-                this.startupCancellation.signal,
+                signal,
             );
         } else if (use_stdio && process.platform !== 'win32') {
             client = new CancellableLanguageClient(
@@ -489,7 +504,7 @@ export class LanguageService implements Disposable {
                 'R Language Server',
                 { command: rPath, args: args, options: options },
                 clientOptions,
-                this.startupCancellation.signal,
+                signal,
             );
         } else {
             client = new CancellableLanguageClient(
@@ -497,16 +512,14 @@ export class LanguageService implements Disposable {
                 'R Language Server',
                 tcpServerOptions,
                 clientOptions,
-                this.startupCancellation.signal,
+                signal,
             );
         }
 
         this.startingClients.add(client);
         try {
             await client.start();
-            if (this.disposed) {
-                throw new Error('The R language service is shutting down.');
-            }
+            signal.throwIfAborted();
             extensionContext.subscriptions.push(client);
             if (fileWatcher) {
                 extensionContext.subscriptions.push(fileWatcher);
@@ -571,16 +584,44 @@ export class LanguageService implements Disposable {
         cwd: string,
         folder: WorkspaceFolder | undefined,
         resource?: Uri,
-        target?: Session,
+        owner?: ClientOwner,
     ): Promise<void> {
+        const controller = new AbortController();
+        const superseded = new Promise<void>((resolve) => {
+            this.documentStarts.set(key, {
+                owner,
+                supersede: () => {
+                    resolve();
+                    controller.abort();
+                },
+            });
+        });
         try {
-            const client = await this.createClient(selector, cwd, folder, resource, target);
-            if (client) {
+            const startup = this.createClient(
+                selector,
+                cwd,
+                folder,
+                resource,
+                owner?.session,
+                AbortSignal.any([this.startupCancellation.signal, controller.signal]),
+            );
+            const client = await Promise.race([startup, superseded]);
+            if (controller.signal.aborted) {
+                // Release the queue even if startup cannot be interrupted. A late
+                // client belongs to this attempt alone and must never be published.
+                void this.trackStop(
+                    startup.then(
+                        (late) => late?.stop(),
+                        () => undefined,
+                    ),
+                );
+            } else if (client) {
                 this.clients.set(key, client);
             } else {
                 this.clients.delete(key);
             }
         } finally {
+            this.documentStarts.delete(key);
             // A file can start a shared folder client. Release the key we acquired.
             this.initSet.delete(key);
         }
@@ -604,7 +645,7 @@ export class LanguageService implements Disposable {
         this.documentListenersStarted = true;
         // Record the owner used to start each virtual client. A queued ordinary
         // open may reuse that client after the document has acquired a new owner.
-        const clientTargets = new Map<string, { session: Session; revision: number }>();
+        const clientTargets = new Map<string, ClientOwner>();
         const didOpenTextDocument = async (document: TextDocument) => {
             if (
                 virtualOnly &&
@@ -654,7 +695,7 @@ export class LanguageService implements Disposable {
                         target?.workingDir ?? folder?.uri.fsPath ?? os.homedir(),
                         folder,
                         folder?.uri ?? document.uri,
-                        target,
+                        owner,
                     );
                     if (owner && this.clients.has(key)) {
                         clientTargets.set(key, owner);
@@ -681,7 +722,7 @@ export class LanguageService implements Disposable {
                         target?.workingDir ?? folder?.uri.fsPath ?? dirname(document.uri.fsPath),
                         folder,
                         folder?.uri ?? document.uri,
-                        target,
+                        owner,
                     );
                     if (owner && this.clients.has(key)) {
                         clientTargets.set(key, owner);
@@ -808,9 +849,16 @@ export class LanguageService implements Disposable {
 
         const updateDocument = (document: TextDocument, restart = false): void => {
             const key = this.getKey(document.uri);
-            // A native input may already be R when interactive.open returns,
-            // before its owner is bound. Serialize startup and rebinding so its
-            // server uses the owner's R, library paths, and working directory.
+            // A binding can arrive while the workspace runtime is still loading.
+            // Supersede that attempt now; keep registered client stops in the queue.
+            const pending = this.documentStarts.get(key);
+            if (
+                restart &&
+                pending &&
+                ownerChanged(pending.owner, boundSessionForDocument(document.uri))
+            ) {
+                pending.supersede();
+            }
             enqueue(key, async () => {
                 try {
                     if (this.disposed || document.isClosed) {
@@ -820,11 +868,7 @@ export class LanguageService implements Disposable {
                     // Rebinding retained cells can report the same notebook owner
                     // repeatedly. Restart its shared server only once per owner.
                     const owner = clientTargets.get(key);
-                    if (
-                        restart &&
-                        (owner?.session !== target ||
-                            owner?.revision !== target?.languageEnvironmentRevision)
-                    ) {
+                    if (restart && ownerChanged(owner, target)) {
                         const client = this.clients.get(key);
                         this.clients.delete(key);
                         clientTargets.delete(key);
