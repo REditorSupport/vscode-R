@@ -13,7 +13,11 @@ Use **VS Code 1.101.0 or newer**. R Interactive supports Linux, macOS, and Windo
 
 For Remote SSH, install this extension **on the remote host**. The session agent uses the extension host’s bundled Node.js runtime on that host. On desktop it uses VS Code’s Electron runtime in Node mode. A separate Node.js installation is optional.
 
-Choose **webR** to run R in WebAssembly with no native R or arf installation. Relative paths such as `source("helpers.R")` and `read.csv("data.csv")` use the session’s project directory. Writes to that directory are visible on the host. Use `install.packages("ggplot2")` and then `library(ggplot2)`. The installer downloads compatible WebAssembly binaries and their runtime dependencies into the current session. For an alternative binary repository, pass its URL with `repos =`. webR-specific installation options are available through `webr::install()`. Static plots appear in the transcript. Workspace inspection and the native graphics devices described below are available with arf. [webR package installation](https://docs.r-wasm.org/webr/latest/packages.html)
+Choose **webR** to run R in WebAssembly with no native R or arf installation. Relative paths such as `source("helpers.R")` and `read.csv("data.csv")` use the session’s project directory. Writes to that directory are visible on the host. Static plots appear in the transcript. Workspace inspection and the native graphics devices described below are available with arf.
+
+To use ggplot2 in webR, run `install.packages("ggplot2")` and then `library(ggplot2)`. The installer downloads compatible WebAssembly binaries and their runtime dependencies into the current session. For an alternative binary repository, pass its URL with `repos =`. webR-specific installation options are available through `webr::install()`. [webR package installation](https://docs.r-wasm.org/webr/latest/packages.html)
+
+After installation, `install.packages()` checks for the package in the library you specify with `lib =` or, by default, on `.libPaths()`. If a copy was already present, this check cannot confirm a reinstall or upgrade. Review any warnings and check the installed version with `packageVersion()`, setting `lib.loc` to the same directory.
 
 Choose **arf** to use an installed R and its project libraries. On the R host, install:
 

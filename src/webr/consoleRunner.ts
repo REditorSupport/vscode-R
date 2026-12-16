@@ -17,7 +17,7 @@ base::local({
         }), use.names = FALSE)
         webr::install(packages = pkgs, lib = lib, repos = repos, quiet = quiet)
         # The upstream installer can warn and return normally after an index download fails.
-        libraries <- unique(c(lib, .libPaths()))
+        libraries <- if (is.null(lib)) .libPaths() else lib
         missing <- pkgs[!vapply(pkgs, function(pkg) {
             length(find.package(pkg, lib.loc = libraries, quiet = TRUE)) > 0L
         }, logical(1))]

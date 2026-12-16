@@ -205,7 +205,9 @@ suite('R Interactive webR provider', function () {
         const http = await import('node:http');
         const server = http.createServer((request, response) => {
             const name = request.url?.split('/').at(-1);
-            if (name === 'PACKAGES.rds' || name === 'vscoderfixture_1.0.0.tgz') {
+            if (request.url?.startsWith('/unavailable/')) {
+                response.writeHead(503).end();
+            } else if (name === 'PACKAGES.rds' || name === 'vscoderfixture_1.0.0.tgz') {
                 response.end(fs.readFileSync(path.join(project, name)));
             } else {
                 response.writeHead(404).end();
@@ -239,8 +241,27 @@ suite('R Interactive webR provider', function () {
                     identical(requireNamespace, base::requireNamespace))
                 library(pkg, character.only = TRUE, lib.loc = lib)
                 stopifnot(as.character(utils::packageVersion(pkg, lib.loc = lib)) == "1.0.0")
+                .libPaths(c(lib, .libPaths()))
             })`);
             assert.equal((await wait(id, 'finished')).data.state, 'success', output(id));
+
+            // An existing copy on the library search path cannot satisfy an explicit destination.
+            const unavailable = await submit(`local({
+                dest <- tempfile()
+                dir.create(dest)
+                install.packages("vscoderfixture", lib = dest, quiet = TRUE,
+                    repos = paste0(getOption("webr_pkg_repos"), "/unavailable"))
+            })`);
+            assert.equal(
+                (await wait(unavailable, 'finished')).data.state,
+                'error',
+                output(unavailable),
+            );
+            assert.match(
+                output(unavailable),
+                /Could not install vscoderfixture from the webR binary repositories/,
+            );
+
             const absent = await submit('install.packages("missingfixture", quiet = TRUE)');
             assert.equal((await wait(absent, 'finished')).data.state, 'error');
             assert.match(
