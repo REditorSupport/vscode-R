@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import { ChannelType, WebR } from 'webr';
 import { OutputQueue } from '../interactive/outputQueue';
-import { WebRConsole, type WebRConsoleEvent } from '../webr/console';
+import { WebRConsole, type WebRConsoleEvent, type WebRConsoleResult } from '../webr/console';
 import { WEBR_BASE_URL } from '../webr/runtime';
 import { sessionDirectory } from './files';
 
@@ -12,7 +12,7 @@ interface ActiveCell {
     remaining: number;
     truncated: boolean;
     outputError?: unknown;
-    input: vscode.CancellationTokenSource;
+    cancellation: vscode.CancellationTokenSource;
 }
 
 export class BrowserSession implements vscode.Disposable {
@@ -92,7 +92,17 @@ export class BrowserSession implements vscode.Disposable {
         });
     }
 
-    async evaluate(cell: vscode.NotebookCell): Promise<void> {
+    runCells(cells: readonly vscode.NotebookCell[]): Promise<void> {
+        return this.run(async () => {
+            for (const cell of cells) {
+                if (!cell.document.isClosed && (await this.evaluate(cell)) === 'interrupted') {
+                    break;
+                }
+            }
+        });
+    }
+
+    async evaluate(cell: vscode.NotebookCell): Promise<WebRConsoleResult> {
         // start/clear even if loading fails so the error is visible in its cell.
         const execution = this.controller.createNotebookCellExecution(cell);
         const active: ActiveCell = {
@@ -100,7 +110,7 @@ export class BrowserSession implements vscode.Disposable {
             pending: [],
             remaining: this.outputLimit,
             truncated: false,
-            input: new vscode.CancellationTokenSource(),
+            cancellation: new vscode.CancellationTokenSource(),
             output: new OutputQueue(
                 async () => {
                     const outputs = active.pending.splice(0).map((value) => {
@@ -124,24 +134,30 @@ export class BrowserSession implements vscode.Disposable {
         this.current = active;
         execution.executionOrder = ++this.executionOrder;
         execution.start(Date.now());
-        let success = false;
+        const token = active.cancellation.token;
+        let outcome: WebRConsoleResult = 'error';
         try {
             await execution.clearOutput();
-            const worker = this.getWorker();
-            await worker.ready;
-            if (this.closed) {
-                return;
+            if (this.closed || token.isCancellationRequested) {
+                return 'interrupted';
             }
-            const outcome = await worker.console.execute(
-                cell.document.getText(),
-                this.lifetime.signal,
-            );
-            success = outcome === 'success';
+            const worker = this.getWorker();
+            // A cold start can take minutes. Let the cell finish immediately on
+            // cancellation while keeping the worker available for the next run.
+            await Promise.race([
+                worker.ready,
+                new Promise<void>((resolve) => token.onCancellationRequested(() => resolve())),
+            ]);
+            if (this.closed || token.isCancellationRequested) {
+                return 'interrupted';
+            }
+            outcome = await worker.console.execute(cell.document.getText(), this.lifetime.signal);
             await active.output.flush();
             if (active.outputError) {
                 throw active.outputError;
             }
         } catch (error) {
+            outcome = 'error';
             await active.output.flush();
             if (!this.closed) {
                 await execution.appendOutput(
@@ -153,14 +169,18 @@ export class BrowserSession implements vscode.Disposable {
                 );
             }
         } finally {
+            if (this.closed || token.isCancellationRequested) {
+                outcome = 'interrupted';
+            }
             active.output.dispose();
-            active.input.cancel();
-            active.input.dispose();
+            active.cancellation.cancel();
+            active.cancellation.dispose();
             if (this.current === active) {
                 this.current = undefined;
-                execution.end(success, Date.now());
+                execution.end(outcome === 'success', Date.now());
             }
         }
+        return outcome;
     }
 
     private onEvent(event: WebRConsoleEvent): void {
@@ -171,9 +191,15 @@ export class BrowserSession implements vscode.Disposable {
         if (event.type === 'input') {
             const session = this.worker?.console;
             void vscode.window
-                .showInputBox({ prompt: event.prompt, ignoreFocusOut: true }, active.input.token)
+                .showInputBox(
+                    { prompt: event.prompt, ignoreFocusOut: true },
+                    active.cancellation.token,
+                )
                 .then((value) => {
-                    if (this.current === active && !this.closed) {
+                    if (
+                        this.current === active &&
+                        !active.cancellation.token.isCancellationRequested
+                    ) {
                         session?.replyInput(value ?? '');
                     }
                 });
@@ -204,17 +230,23 @@ export class BrowserSession implements vscode.Disposable {
     }
 
     async interrupt(restart: () => void): Promise<void> {
-        if (!this.current) {
+        const active = this.current;
+        if (!active || active.cancellation.token.isCancellationRequested) {
             return;
         }
-        if (this.supportsInterrupt) {
-            await this.worker?.console.interrupt();
+        const runner = this.worker?.console;
+        if (!runner?.executing) {
+            active.cancellation.cancel();
+        } else if (this.supportsInterrupt) {
+            active.cancellation.cancel();
+            await runner.interrupt();
         } else if (
             (await vscode.window.showWarningMessage(
                 'This browser can stop the calculation by restarting webR. Restarting clears objects and imported files.',
                 'Restart webR',
             )) === 'Restart webR' &&
-            !this.closed
+            this.current === active &&
+            runner.executing
         ) {
             restart();
         }
@@ -223,7 +255,7 @@ export class BrowserSession implements vscode.Disposable {
     dispose(): void {
         this.closed = true;
         if (this.current) {
-            this.current.input.cancel();
+            this.current.cancellation.cancel();
             this.current.output.dispose();
             this.current.execution.end(false, Date.now());
             this.current = undefined;
