@@ -6,7 +6,12 @@ import * as net from 'net';
 import { get } from 'http';
 import { gunzipSync } from 'zlib';
 import { localEndpoint } from '../../interactive/transport';
-import { SessionJournal, retainedAssetIds, readPreviousJournal } from '../../interactive/journal';
+import {
+    AtomicJsonWriter,
+    SessionJournal,
+    retainedAssetIds,
+    readPreviousJournal,
+} from '../../interactive/journal';
 import { JsonLines } from '../../interactive/framing';
 import { AssetStore, exportedAssetName } from '../../interactive/assets';
 import { Transcript } from '../../interactive/transcript';
@@ -899,5 +904,122 @@ suite('Interactive protocol and persistence', () => {
         } finally {
             journal.close();
         }
+    });
+
+    test('AtomicJsonWriter preserves write order and never lets a delayed write overwrite a newer snapshot', async () => {
+        const file = path.join(directory, 'manifest.json');
+        fs.writeFileSync(file, JSON.stringify({ status: 'initial' }));
+        let attempts = 0;
+        const writer = new AtomicJsonWriter(file, {
+            platform: 'win32',
+            retryDelaysMs: [20, 40],
+            rename: (from, to) => {
+                attempts++;
+                if (attempts === 1) {
+                    const error = new Error('EPERM: locked') as NodeJS.ErrnoException;
+                    error.code = 'EPERM';
+                    throw error;
+                }
+                fs.renameSync(from, to);
+            },
+        });
+        const first = writer.write({ status: 'starting', seq: 1 });
+        const second = writer.write({ status: 'idle', seq: 2 });
+        await Promise.all([first, second]);
+        assert.deepStrictEqual(JSON.parse(fs.readFileSync(file, 'utf8')), {
+            status: 'idle',
+            seq: 2,
+        });
+        assert.deepStrictEqual(
+            fs.readdirSync(directory).filter((name) => name.endsWith('.tmp')),
+            [],
+        );
+    });
+
+    test('AtomicJsonWriter surfaces rename errors past the retry budget and preserves the previous file', async () => {
+        const file = path.join(directory, 'manifest.json');
+        const previous = JSON.stringify({ status: 'starting', seq: 1 });
+        fs.writeFileSync(file, previous);
+        let attempts = 0;
+        const writer = new AtomicJsonWriter(file, {
+            platform: 'win32',
+            retryDelaysMs: [5, 10],
+            rename: () => {
+                attempts++;
+                const error = new Error('EPERM: locked') as NodeJS.ErrnoException;
+                error.code = 'EPERM';
+                throw error;
+            },
+        });
+        await assert.rejects(
+            writer.write({ status: 'idle', seq: 2 }),
+            (error: NodeJS.ErrnoException) => error.code === 'EPERM',
+        );
+        assert.strictEqual(attempts, 3);
+        assert.strictEqual(fs.readFileSync(file, 'utf8'), previous);
+        assert.deepStrictEqual(
+            fs.readdirSync(directory).filter((name) => name.endsWith('.tmp')),
+            [],
+        );
+    });
+
+    test('AtomicJsonWriter does not retry on non-Windows platforms or non-transient errors', async () => {
+        const file = path.join(directory, 'manifest.json');
+        let linuxAttempts = 0;
+        const linuxWriter = new AtomicJsonWriter(file, {
+            platform: 'linux',
+            retryDelaysMs: [5, 10],
+            rename: () => {
+                linuxAttempts++;
+                const error = new Error('EPERM') as NodeJS.ErrnoException;
+                error.code = 'EPERM';
+                throw error;
+            },
+        });
+        await assert.rejects(
+            linuxWriter.write({ status: 'idle' }),
+            (error: NodeJS.ErrnoException) => error.code === 'EPERM',
+        );
+        assert.strictEqual(linuxAttempts, 1);
+
+        let enoentAttempts = 0;
+        const winWriter = new AtomicJsonWriter(file, {
+            platform: 'win32',
+            retryDelaysMs: [5, 10],
+            rename: () => {
+                enoentAttempts++;
+                const error = new Error('ENOENT') as NodeJS.ErrnoException;
+                error.code = 'ENOENT';
+                throw error;
+            },
+        });
+        await assert.rejects(
+            winWriter.write({ status: 'idle' }),
+            (error: NodeJS.ErrnoException) => error.code === 'ENOENT',
+        );
+        assert.strictEqual(enoentAttempts, 1);
+    });
+
+    test('AtomicJsonWriter dispose cancels pending retries and removes temporary files', async () => {
+        const file = path.join(directory, 'manifest.json');
+        fs.writeFileSync(file, JSON.stringify({ status: 'starting' }));
+        const writer = new AtomicJsonWriter(file, {
+            platform: 'win32',
+            retryDelaysMs: [5000],
+            rename: () => {
+                const error = new Error('EPERM') as NodeJS.ErrnoException;
+                error.code = 'EPERM';
+                throw error;
+            },
+        });
+        const pending = writer.write({ status: 'idle' });
+        writer.dispose();
+        await assert.rejects(pending, (error: NodeJS.ErrnoException) => error.code === 'EPERM');
+        await writer.settled();
+        assert.deepStrictEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { status: 'starting' });
+        assert.deepStrictEqual(
+            fs.readdirSync(directory).filter((name) => name.endsWith('.tmp')),
+            [],
+        );
     });
 });
