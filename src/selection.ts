@@ -2,7 +2,7 @@
 
 import { Position, Range, window } from 'vscode';
 
-import { LineCache } from './lineCache';
+import { LineCache, lexLineEnds, mayContinue } from './lineCache';
 import { config } from './util';
 
 export function getWordOrSelection(): string | undefined {
@@ -179,6 +179,50 @@ function getNextChar(
 }
 
 /**
+ * Given a line number, determines the first and last lines of the file required to make a complete
+ * line of code, as extendByBrackets() below does, but lets a `{` that opens a block end its line.
+ * @param line The line of the document at which to start.
+ * @param getLine A function that returns the string at the given line of the document.
+ * @param lineCount The number of lines in the document.
+ */
+export function extendSelection(
+    line: number,
+    getLine: (line: number) => string,
+    lineCount: number,
+): {
+    startLine: number;
+    endLine: number;
+} {
+    const lc = new LineCache(getLine, lineCount);
+    const first = extendByBrackets(line, lc, lineCount);
+    // A `#` in a string, as in `test_that("works (#123)", {`, can make a line look like it ends in
+    // an operator and a comment, which joins the first statement of the block to the whole call
+    // (#2049). Only when the first pass joined a line ending in `{` that way are the lines it went
+    // through read as R code. If such a `{` opens a block, the selection is made again, and none of
+    // those lines is joined to the next unless its last code is an operator or it ends inside a
+    // string, so that `pattern <- "^#"` in the block is not joined to the next statement either.
+    // If the first pass finished, its lines must also end outside a string, or they are not
+    // trusted, as when a string above is still being typed. Nothing else in the file is read.
+    let reselect = false;
+    if (first.joinedAbove.some((l) => lc.getLineFromCache(l).endsWith('{'))) {
+        const start = first.startLine;
+        const lineEnds = lexLineEnds(getLine, start, first.endLine + 1, !first.aborted) ?? [];
+        reselect = first.joinedAbove.some((l) => lineEnds[l - start] === '{');
+        if (reselect) {
+            lineEnds.forEach((last, i) => {
+                if (!mayContinue(last)) {
+                    lc.endsInOperatorCache.set(start + i, false);
+                }
+            });
+        }
+    }
+    const { startLine, endLine, aborted } = reselect
+        ? extendByBrackets(line, lc, lineCount)
+        : first;
+    return aborted ? { startLine: line, endLine: line } : { startLine, endLine };
+}
+
+/**
  * Given a line number, gets the text of that line and determines the first and last lines of the
  * file required to make a complete line of code, by matching brackets and extending over
  * broken lines (single lines of code split into multiple text lines, joined by operators).
@@ -210,18 +254,21 @@ function getNextChar(
  * end in an operator. Now we've found the completions in both directions, so we're finished. The farthest lines
  * reached were Line 2 and Line 4, so those are the values returned.
  * @param line The line of the document at which to start.
- * @param getLine A function that returns the string at the given line of the document.
+ * @param lc The lines of the document, and whether each ends in an operator.
  * @param lineCount The number of lines in the document.
+ * @returns The lines found, whether it gave up because brackets did not match, and the lines
+ * above the given one that it joined to the next only because they end in an operator.
  */
-export function extendSelection(
+function extendByBrackets(
     line: number,
-    getLine: (line: number) => string,
+    lc: LineCache,
     lineCount: number,
 ): {
     startLine: number;
     endLine: number;
+    aborted: boolean;
+    joinedAbove: number[];
 } {
-    const lc = new LineCache(getLine, lineCount);
     const getLineFromCache = (x: number) => lc.getLineFromCache(x);
     const getEndsInOperatorFromCache = (x: number) => lc.getEndsInOperatorFromCache(x);
     let lookingForward = true;
@@ -232,6 +279,7 @@ export function extendSelection(
     let flagAbort = false;
     const unmatched = { 0: [] as string[], 1: [] as string[] };
     let quoteChar = '';
+    const joinedAbove: number[] = [];
     while (!flagAbort && !(flagsFinish[0] && flagsFinish[1])) {
         const { nextChar, nextPos, isEndOfCodeLine, isEndOfFile } = getNextChar(
             poss[lookingForward ? 1 : 0],
@@ -241,6 +289,15 @@ export function extendSelection(
             lineCount,
         );
         poss[lookingForward ? 1 : 0] = nextPos;
+        if (
+            !lookingForward &&
+            nextPos.character === -1 &&
+            !isEndOfCodeLine &&
+            !unmatched[0].length
+        ) {
+            // Going on to the line above with no bracket to match: that line ends in an operator.
+            joinedAbove.push(nextPos.line - 1);
+        }
         if (quoteChar === '') {
             if (isQuote(nextChar)) {
                 quoteChar = nextChar;
@@ -285,11 +342,8 @@ export function extendSelection(
             }
         }
     }
-    if (flagAbort) {
-        return { startLine: line, endLine: line };
-    }
-
-    return { startLine: poss[0].line, endLine: poss[1].line };
+    // On abort, the lines it went through, which extendSelection() still reads.
+    return { startLine: poss[0].line, endLine: poss[1].line, aborted: flagAbort, joinedAbove };
 }
 
 /**
