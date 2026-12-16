@@ -145,7 +145,7 @@ get_workspace_data <- function(revision = NULL) {
     if (length(obj_names)) {
       # Automatic workspace refresh should not serialize millions of list names.
       # Explicit completion and child paging can still inspect the full object.
-      info$names <- head(obj_names, 1000L)
+      info$names <- utils::head(obj_names, 1000L)
     }
     if (isS4(obj)) {
       info$slots <- methods::slotNames(obj)
