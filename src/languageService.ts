@@ -190,7 +190,7 @@ export class LanguageService implements Disposable {
     }
 
     private spawnServer(
-        client: LanguageClient,
+        client: CancellableLanguageClient,
         rPath: string,
         args: readonly string[],
         options: CommonOptions & { cwd: string },
@@ -206,7 +206,7 @@ export class LanguageService implements Disposable {
                 `R Language Server (${pid}) exited ` +
                     (signal ? `from signal ${signal}` : `with exit code ${code || 'null'}`),
             );
-            if (this.disposed) {
+            if (this.disposed || client.startupCancelled) {
                 return;
             }
             if (code !== 0) {

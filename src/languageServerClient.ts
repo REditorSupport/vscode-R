@@ -136,6 +136,7 @@ class StartupResources {
 export class CancellableLanguageClient extends LanguageClient {
     private resources?: StartupResources;
     private starting?: Promise<void>;
+    private cancelledByOwner = false;
 
     constructor(
         id: string,
@@ -182,7 +183,17 @@ export class CancellableLanguageClient extends LanguageClient {
         // promise, so both it and the outer startup operation stay observed.
         let aborted!: () => void;
         const cancelled = new Promise<never>((_resolve, reject) => {
-            aborted = () => reject(cancelledStartup());
+            aborted = () => {
+                // A genuine startup failure also releases the transport. Only
+                // an explicit owner cancellation retires this client quietly.
+                if (this.cancellation.aborted) {
+                    this.cancelledByOwner = true;
+                    // The base client otherwise prompts directly on initialize
+                    // rejection, before reporting the failed connection.
+                    this.clientOptions.initializationFailedHandler = () => false;
+                }
+                reject(cancelledStartup());
+            };
             resources.cancellation.signal.addEventListener('abort', aborted, { once: true });
         });
         const operation = super.start();
@@ -203,6 +214,16 @@ export class CancellableLanguageClient extends LanguageClient {
             });
         this.starting = starting;
         return starting;
+    }
+
+    get startupCancelled(): boolean {
+        return this.cancelledByOwner;
+    }
+
+    override error(message: string, data?: unknown, showNotification?: boolean | 'force'): void {
+        // vscode-languageclient forces connection failures to be shown even
+        // with RevealOutputChannelOn.Never. Keep the log for cancelled starts.
+        super.error(message, data, this.cancelledByOwner ? false : showNotification);
     }
 
     get startupSignal(): AbortSignal {

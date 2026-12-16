@@ -1063,10 +1063,50 @@ suite('Language service initialization cancellation', () => {
             download.resolve(directory);
             await new Promise<void>((resolve) => setImmediate(resolve));
             sinon.assert.notCalled(worker);
+            sinon.assert.notCalled(vscode.window.showErrorMessage as sinon.SinonStub);
         } finally {
             download.resolve(directory);
             await service.dispose();
             unregisterSessionTransport(native);
+        }
+    });
+
+    test('a webR binding quietly cancels an unanswered native initialize', async () => {
+        configure(false, true, 'wait', 'native');
+        const input = {
+            uri: vscode.Uri.parse('vscode-interactive-input:/initializing'),
+            languageId: 'r',
+            isClosed: false,
+        } as vscode.TextDocument;
+        sandbox.stub(vscode.workspace, 'textDocuments').value([input]);
+        sandbox.stub(vscode.workspace, 'getWorkspaceFolder').returns(undefined);
+        const download = deferred<string>();
+        const prepare = sandbox.stub(webRNode, 'prepareNodeWebR').returns(download.promise);
+        const target = registerSessionTransport(
+            'webr-initializing',
+            'host',
+            directory,
+            () => Promise.resolve({}),
+            'webr',
+        );
+        service = new LanguageService();
+        try {
+            await waitFor(() => initialized.size === 1);
+            const state = service as unknown as { outputChannel: vscode.LogOutputChannel };
+            const show = sandbox.stub(state.outputChannel, 'show');
+            const closed = new Promise<void>((resolve) =>
+                children[0].once('close', () => resolve()),
+            );
+            bindSessionDocument(input.uri, target);
+            await waitFor(() => prepare.calledOnce);
+            await closed;
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            sinon.assert.notCalled(vscode.window.showErrorMessage as sinon.SinonStub);
+            sinon.assert.notCalled(show);
+        } finally {
+            await service.dispose();
+            download.resolve(directory);
+            unregisterSessionTransport(target);
         }
     });
 
@@ -1099,6 +1139,10 @@ suite('Language service initialization cancellation', () => {
         assert.strictEqual(watcherDisposals.length, 2);
         watcherDisposals.forEach((dispose) => sinon.assert.calledOnce(dispose));
         assert.deepStrictEqual(counts, [baseline, baseline]);
+        sinon.assert.calledWithMatch(
+            vscode.window.showErrorMessage as sinon.SinonStub,
+            'exited before connecting',
+        );
     });
 
     for (const stdio of [false, true]) {
