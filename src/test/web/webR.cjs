@@ -111,9 +111,19 @@ exports.run = async () => {
         assert(new TextDecoder().decode(await vscode.workspace.fs.readFile(files.uri('result.txt'))).trim()==='9','Incorrect exported result.');
 
         if (globalThis.crossOriginIsolated && typeof SharedArrayBuffer !== 'undefined') {
-            const calculating = command('r.runCommand','cat("running\\n"); repeat { Sys.sleep(0.05) }');
+            await vscode.window.showNotebookDocument(notebook);
+            const index = notebook.cellCount;
+            const batch = new vscode.WorkspaceEdit();
+            batch.set(notebook.uri, [vscode.NotebookEdit.insertCells(index, [
+                new vscode.NotebookCellData(vscode.NotebookCellKind.Code, 'cat("running\\n"); repeat { Sys.sleep(0.05) }', 'r'),
+                new vscode.NotebookCellData(vscode.NotebookCellKind.Code, 'answer <- 0', 'r'),
+            ])]);
+            assert(await vscode.workspace.applyEdit(batch), 'Could not insert the interrupt test cells.');
+            const calculating = command('notebook.cell.execute', {
+                ranges: [{start: index, end: index + 2}], document: notebook.uri,
+            });
             try {
-                await until(() => notebook.cellCount >= 4 && stdout(notebook.cellAt(3)).includes('running'), 'The long calculation did not start.');
+                await until(() => stdout(notebook.cellAt(index)).includes('running'), 'The long calculation did not start.');
                 const outline = await command('vscode.executeDocumentSymbolProvider', first.uri);
                 assert(outline?.some(symbol => symbol.name === 'triple_it'), 'Language features unavailable while running R.');
             } finally {
@@ -121,7 +131,8 @@ exports.run = async () => {
             }
             await calculating;
             await command('r.runCommand','answer');
-            assert(stdout(notebook.cellAt(4)).includes('9'), 'Interrupt lost the R environment.');
+            assert(stdout(notebook.cellAt(index + 2)).includes('9'), 'Interrupt lost the environment or ran the next cell.');
+            assert(!notebook.cellAt(index + 1).executionSummary?.executionOrder, 'The interrupted batch started a later cell.');
         }
         const packageCell = notebook.cellCount;
         await command('r.runCommand', [
