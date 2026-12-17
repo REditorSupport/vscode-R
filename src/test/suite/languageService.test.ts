@@ -19,6 +19,10 @@ import { LanguageService } from '../../languageService';
 import { connectTcpLanguageServer } from '../../languageServerTransport';
 import { CancellableLanguageClient } from '../../languageServerClient';
 import * as util from '../../util';
+import * as rPathResolver from '../../rPathResolver';
+import * as webRNode from '../../webr/nodeRuntime';
+import * as webRLanguage from '../../webr/languageSession';
+import { Message } from 'vscode-jsonrpc';
 import { mockExtensionContext } from '../common/mockvscode';
 import { deferred } from '../common/sessionConnections';
 
@@ -48,12 +52,12 @@ suite('Language service startup lifecycle', () => {
     });
     teardown(() => sandbox.restore());
 
-    test('missing R skips the global client and keeps session document listeners', async () => {
+    test('missing native R skips the global client and keeps session document listeners', async () => {
         mockExtensionContext(path.resolve(__dirname, '../../..'), sandbox);
         (vscode.workspace.getConfiguration as sinon.SinonStub).returns({
-            get: () => undefined,
+            get: (key: string) => (key === 'lsp.runtime' ? 'native' : undefined),
         } as unknown as vscode.WorkspaceConfiguration);
-        sandbox.stub(util, 'getRpath').resolves('');
+        sandbox.stub(util, 'resolveRPath').resolves({});
         const watcher = sandbox.stub(vscode.workspace, 'createFileSystemWatcher').throws();
         const register = sandbox.stub(prototype, 'startMultiLanguageService');
         const service = new LanguageService();
@@ -67,6 +71,67 @@ suite('Language service startup lifecycle', () => {
             sinon.assert.notCalled(watcher);
             sinon.assert.calledWithMatch(appendLine, 'no R executable was found');
             sinon.assert.calledOnceWithExactly(register, true);
+        } finally {
+            await service.dispose();
+        }
+    });
+
+    for (const setting of ['executablePath', util.getRPathConfigEntry()]) {
+        test(`auto reports an invalid r.${setting} without starting either runtime`, async () => {
+            mockExtensionContext(path.resolve(__dirname, '../../..'), sandbox);
+            (vscode.workspace.getConfiguration as sinon.SinonStub).returns({
+                get: (key: string, fallback?: unknown) =>
+                    key === setting ? path.join(__dirname, 'missing-R') : fallback,
+            } as vscode.WorkspaceConfiguration);
+            const discover = sandbox
+                .stub(rPathResolver, 'resolveSystemR')
+                .resolves(process.execPath);
+            const notice = deferred<undefined>();
+            const show = sandbox.stub(vscode.window, 'showErrorMessage').returns(notice.promise);
+            const start = sandbox.stub(CancellableLanguageClient.prototype, 'start').resolves();
+            const register = sandbox.stub(prototype, 'startMultiLanguageService');
+            const service = new LanguageService();
+            try {
+                await service['startup'];
+                // A second request before dismissal should share the same warning.
+                const retry = await service['createClient'](
+                    [{ scheme: 'file' }],
+                    os.tmpdir(),
+                    undefined,
+                );
+                assert.strictEqual(retry, undefined);
+                sinon.assert.notCalled(discover);
+                sinon.assert.notCalled(start);
+                sinon.assert.calledOnceWithMatch(show, `r.${setting}`);
+                sinon.assert.calledWithMatch(appendLine, `r.${setting}`);
+                sinon.assert.calledOnceWithExactly(register, true);
+            } finally {
+                notice.resolve(undefined);
+                await service.dispose();
+            }
+        });
+    }
+
+    test('auto uses webR silently when no R path is configured or discovered', async () => {
+        mockExtensionContext(path.resolve(__dirname, '../../..'), sandbox);
+        (vscode.workspace.getConfiguration as sinon.SinonStub).returns({
+            get: (_key: string, fallback?: unknown) => fallback,
+        } as vscode.WorkspaceConfiguration);
+        const discover = sandbox.stub(rPathResolver, 'resolveSystemR').resolves(undefined);
+        const show = sandbox.stub(vscode.window, 'showErrorMessage').resolves(undefined);
+        sandbox.stub(CancellableLanguageClient.prototype, 'start').resolves();
+        sandbox.stub(CancellableLanguageClient.prototype, 'stop').resolves();
+        sandbox.stub(prototype, 'startMultiLanguageService');
+        const service = new LanguageService();
+        try {
+            const state = service as unknown as {
+                startup: Promise<void>;
+                clients: Map<string, LanguageClient>;
+            };
+            await state.startup;
+            sinon.assert.calledOnce(discover);
+            sinon.assert.notCalled(show);
+            assert.strictEqual(state.clients.get('global')?.name, 'R Language Server (webR)');
         } finally {
             await service.dispose();
         }
@@ -386,7 +451,7 @@ suite('Language service initialization cancellation', () => {
         watcherDisposals = [];
         directory = await fs.mkdtemp(path.join(os.tmpdir(), 'vscode-r-cancel-initialize-'));
         mockExtensionContext(path.resolve(__dirname, '../../..'), sandbox);
-        sandbox.stub(util, 'getRpath').resolves(process.execPath);
+        sandbox.stub(util, 'resolveRPath').resolves({ path: process.execPath });
         const originalCreateWatcher = vscode.workspace.createFileSystemWatcher;
         createWatcher = sandbox
             .stub(vscode.workspace, 'createFileSystemWatcher')
@@ -406,6 +471,64 @@ suite('Language service initialization cancellation', () => {
         } finally {
             sandbox.restore();
         }
+    });
+
+    test('Retry recovers an initialized webR connection without restarting the extension', async () => {
+        (util.resolveRPath as sinon.SinonStub).resolves({});
+        sandbox.stub(webRNode, 'prepareNodeWebR').resolves(directory);
+        let generation = 0;
+        sandbox.stub(webRLanguage, 'createWebRLanguageSession').callsFake(() => {
+            const instance = ++generation;
+            return Promise.resolve({
+                dispatch(message) {
+                    if (!Message.isRequest(message)) {
+                        return Promise.resolve([]);
+                    }
+                    if (message.method === 'test/crash') {
+                        return Promise.reject(new Error('worker stopped'));
+                    }
+                    const result =
+                        message.method === 'initialize'
+                            ? { capabilities: {} }
+                            : message.method === 'shutdown'
+                              ? null
+                              : instance;
+                    return Promise.resolve([{ jsonrpc: '2.0', id: message.id, result }]);
+                },
+                close() {},
+            });
+        });
+        let answer: ((choice: string) => void) | undefined;
+        (vscode.window.showErrorMessage as sinon.SinonStub).callsFake((message: string) => {
+            if (!message.includes('Restart it for open R documents')) {
+                return Promise.resolve(undefined);
+            }
+            return new Promise<string>((resolve) => {
+                answer = resolve;
+            });
+        });
+        await vscode.workspace.openTextDocument({ language: 'r', content: 'x <- 1' });
+        service = new LanguageService();
+        const state = service as unknown as {
+            clients: Map<string, LanguageClient>;
+            startup: Promise<void>;
+        };
+        await state.startup;
+        const client = state.clients.get('global')!;
+        assert.equal(await client.sendRequest('test/generation'), 1);
+        await assert.rejects(client.sendRequest('test/crash'));
+        await waitFor(() => answer !== undefined);
+        answer!('Retry');
+        await waitFor(() => generation === 2 && client.isRunning());
+        assert.equal(await client.sendRequest('test/generation'), 2);
+        answer = undefined;
+        await assert.rejects(client.sendRequest('test/crash'));
+        await waitFor(() => answer !== undefined);
+        await service.dispose();
+        service = undefined;
+        (answer as unknown as (choice: string) => void)('Retry');
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        assert.equal(generation, 2, 'A retired client must not restart');
     });
 
     async function waitFor(predicate: () => boolean): Promise<void> {
@@ -638,12 +761,8 @@ suite('Language service initialization cancellation', () => {
 
     test('disposal cancels a pending executable lookup and does not start a late client', async () => {
         configure(false, false);
-        let finish!: (value: string) => void;
-        (util.getRpath as sinon.SinonStub).returns(
-            new Promise<string>((resolve) => {
-                finish = resolve;
-            }),
-        );
+        const lookup = deferred<rPathResolver.ExecutableResolution>();
+        (util.resolveRPath as sinon.SinonStub).returns(lookup.promise);
         service = new LanguageService();
         await Promise.resolve();
         let deadline: NodeJS.Timeout | undefined;
@@ -659,7 +778,7 @@ suite('Language service initialization cancellation', () => {
             ]);
         } finally {
             clearTimeout(deadline);
-            finish(process.execPath);
+            lookup.resolve({ path: process.execPath });
         }
         await Promise.resolve();
         assert.strictEqual(children.length, 0);
