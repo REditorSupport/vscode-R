@@ -51,10 +51,11 @@ suite('Browser webR interruption', () => {
             () => {},
             () => Promise.resolve(),
         );
-        Object.assign(session, { supportsInterrupt, worker: { console: runner, ready } });
+        const worker = { console: runner, ready };
+        Object.assign(session, { supportsInterrupt, worker });
         const warning = sandbox.stub(vscode.window, 'showWarningMessage').resolves(undefined);
         const restart = sandbox.spy();
-        return { execute, interrupt, clearOutput, end, warning, restart };
+        return { execute, interrupt, clearOutput, end, warning, restart, worker };
     }
 
     teardown(() => {
@@ -123,6 +124,25 @@ suite('Browser webR interruption', () => {
             sinon.assert.calledOnceWithExactly(execute, 'next');
         });
     }
+
+    test('interrupt while preparing a project skips dispatch and settles the mirror', async () => {
+        const { worker, execute, interrupt, restart } = fixture();
+        const gate = deferred<void>();
+        const prepare = sandbox.stub().returns(gate.promise);
+        const settle = sandbox.stub().resolves();
+        Object.assign(worker, { mirror: { prepare, settle } });
+        const batch = session.runCells([cell('first'), cell('second')]);
+        await setImmediate();
+        sinon.assert.calledOnce(prepare);
+        await session.interrupt(restart);
+        gate.resolve();
+        await batch;
+        sinon.assert.calledOnce(settle);
+        sinon.assert.notCalled(execute);
+        sinon.assert.notCalled(interrupt);
+        await session.runCells([cell('next')]);
+        sinon.assert.calledOnceWithExactly(execute, 'next');
+    });
 
     test('a delayed PostMessage restart cannot discard a later execution', async () => {
         const { execute, restart, warning } = fixture(false);

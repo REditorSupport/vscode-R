@@ -11,11 +11,30 @@ import {
 } from '../rmarkdown/chunks';
 import { BrowserInteractive } from './interactive';
 import { BrowserLanguageService } from './languageService';
+import { BrowserProject, createBrowserProject } from './project';
+import { registerWebRProjects, WEBR_PROJECT_SCHEME } from '../webr/projectWorkspace';
+import { WEBR_FILE_SCHEME } from '../webr/sessionFiles';
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
     await vscode.commands.executeCommand('setContext', 'r.webExtension', true);
     const interactive = new BrowserInteractive(context);
-    context.subscriptions.push(interactive, new BrowserLanguageService(context, interactive));
+    context.subscriptions.push(
+        interactive,
+        new BrowserLanguageService(context, interactive),
+        registerWebRProjects(context, {
+            accepts: (source) =>
+                ![
+                    WEBR_PROJECT_SCHEME,
+                    WEBR_FILE_SCHEME,
+                    'untitled',
+                    'vscode-notebook-cell',
+                ].includes(source.scheme),
+            create: createBrowserProject,
+            open: (source, root) => BrowserProject.open(source, root),
+            start: (_source, _root, volume) => interactive.startProject(volume as BrowserProject),
+            terminalSession: (root) => interactive.projectTerminalSession(root),
+        }),
+    );
 
     const runSource = async () => {
         const editor = vscode.window.activeTextEditor;
