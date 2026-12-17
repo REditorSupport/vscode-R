@@ -1,3 +1,5 @@
+import { webcrypto } from 'node:crypto';
+import { DesktopWebRPackageStore } from '../webRPackageStore';
 import { WebRConsole, WebRConsoleEvent } from '../../webr/console';
 import { BackendEvent, DispatchNotSentError, InspectionRequest, SessionBackend } from '../backend';
 import type { AgentSettings, Submission } from '../protocol';
@@ -11,6 +13,7 @@ export class WebRBackend implements SessionBackend {
         debugger: false,
         tables: true,
         viewerInspection: true,
+        webRPackageContext: true,
         html: true,
         inspection: false,
         inspectionDeadline: false,
@@ -25,11 +28,16 @@ export class WebRBackend implements SessionBackend {
     private readonly pendingViewers: Record<string, unknown>[] = [];
     private inputId = 0;
     private stopped = false;
+    private readonly packages: DesktopWebRPackageStore;
+    private webRPackageRevision?: number;
+    private packageWarning?: string;
 
     constructor(
         private readonly settings: AgentSettings,
         private readonly baseUrl: string,
-    ) {}
+    ) {
+        this.packages = new DesktopWebRPackageStore(settings.storage, settings.generation);
+    }
 
     onEvent(listener: (event: BackendEvent) => void): () => void {
         this.listeners.add(listener);
@@ -59,6 +67,7 @@ export class WebRBackend implements SessionBackend {
                 }
                 this.exit();
             },
+            webcrypto as Pick<Crypto, 'randomUUID' | 'subtle'>,
         );
         this.console = console;
         try {
@@ -67,16 +76,38 @@ export class WebRBackend implements SessionBackend {
             await runtime.FS.mount('NODEFS', { root: this.settings.directory }, '/project');
             await runtime.evalRVoid('base::setwd("/project")');
             const rVersion = await runtime.evalRString('R.version.string');
+            await this.publishPackages();
             if (!this.stopped) {
                 this.emit({
                     type: 'ready',
                     capabilities: this.capabilities,
-                    metadata: { rVersion },
+                    metadata: { rVersion, webRPackageRevision: this.webRPackageRevision },
                 });
             }
         } catch (error) {
             console.close();
             throw error;
+        }
+    }
+
+    private async publishPackages(): Promise<void> {
+        try {
+            const revision = await this.packages.publish();
+            if (revision !== undefined && !this.stopped) {
+                this.webRPackageRevision = revision;
+                this.emit({ type: 'metadata', metadata: { webRPackageRevision: revision } });
+            }
+            this.packageWarning = undefined;
+        } catch (error) {
+            this.reportPackageWarning(error);
+        }
+    }
+
+    private reportPackageWarning(error: unknown): void {
+        const message = 'Could not publish webR package information: ' + String(error);
+        if (!this.stopped && message !== this.packageWarning) {
+            this.packageWarning = message;
+            this.emit({ type: 'warning', message });
         }
     }
 
@@ -86,6 +117,13 @@ export class WebRBackend implements SessionBackend {
         }
         const executionId = this.current;
         switch (event.type) {
+            case 'packageContext':
+                try {
+                    this.packages.stage(event.context, event.archives);
+                } catch (error) {
+                    this.reportPackageWarning(error);
+                }
+                break;
             case 'started':
             case 'stream':
                 this.emit({ ...event, executionId });
@@ -143,7 +181,10 @@ export class WebRBackend implements SessionBackend {
                     resolve();
                 })
                 .then(
-                    (state) => {
+                    async (state) => {
+                        // The next editor request can see packages installed by this cell
+                        // as soon as its finished event is visible, including after reconnect.
+                        await this.publishPackages();
                         this.current = undefined;
                         if (!this.stopped) {
                             this.emit({ type: 'finished', executionId: submission.id, state });

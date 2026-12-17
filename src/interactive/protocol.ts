@@ -42,6 +42,8 @@ export interface SessionManifest extends SessionIdentity {
     runtimeSessionId?: string;
     rPath?: string;
     libraryPaths?: string[];
+    /** Revision of the package snapshot stored by this webR generation. */
+    webRPackageRevision?: number;
 }
 
 export interface SourceLocation {

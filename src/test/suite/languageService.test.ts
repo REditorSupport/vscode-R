@@ -872,6 +872,7 @@ suite('Language service initialization cancellation', () => {
                               : instance;
                     return Promise.resolve([{ jsonrpc: '2.0', id: message.id, result }]);
                 },
+                refreshPackageContext: () => Promise.resolve(),
                 close() {},
             });
         });
