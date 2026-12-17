@@ -1866,8 +1866,7 @@ export class InteractiveManager
         target.pid = String(manifest.rPid ?? '');
         target.rVer = manifest.rVersion ?? '';
         target.processExited = manifest.status === 'exited';
-        target.rPath = manifest.rPath;
-        target.libraryPaths = manifest.libraryPaths;
+        session.updateSessionLanguageEnvironment(target, manifest.rPath, manifest.libraryPaths);
         target.jdv = manifest.capabilities.jdv;
         target.label = manifest.label;
         target.execute = async (code) => {
@@ -1969,8 +1968,11 @@ export class InteractiveManager
         view.target.pid = String(snapshot.manifest.rPid ?? '');
         view.target.rVer = snapshot.manifest.rVersion ?? '';
         view.target.processExited = snapshot.manifest.status === 'exited';
-        view.target.rPath = snapshot.manifest.rPath;
-        view.target.libraryPaths = snapshot.manifest.libraryPaths;
+        session.updateSessionLanguageEnvironment(
+            view.target,
+            snapshot.manifest.rPath,
+            snapshot.manifest.libraryPaths,
+        );
         view.target.jdv = snapshot.manifest.capabilities.jdv;
         view.base = snapshot.manifest.assetBase
             ? (
@@ -2225,12 +2227,15 @@ export class InteractiveManager
             }
             if (typeof event.data.rPath === 'string') {
                 view.client.manifest.rPath = event.data.rPath;
-                view.target.rPath = event.data.rPath;
             }
             if (Array.isArray(event.data.libraryPaths)) {
                 view.client.manifest.libraryPaths = event.data.libraryPaths.map(String);
-                view.target.libraryPaths = view.client.manifest.libraryPaths;
             }
+            session.updateSessionLanguageEnvironment(
+                view.target,
+                view.client.manifest.rPath,
+                view.client.manifest.libraryPaths,
+            );
             if (typeof event.data.runtimeSessionId === 'string') {
                 view.client.manifest.runtimeSessionId = event.data.runtimeSessionId;
             }
@@ -3500,8 +3505,11 @@ export class InteractiveManager
             target.pid = String(snapshot.manifest.rPid ?? '');
             target.rVer = snapshot.manifest.rVersion ?? '';
             target.processExited = snapshot.manifest.status === 'exited';
-            target.rPath = snapshot.manifest.rPath;
-            target.libraryPaths = snapshot.manifest.libraryPaths;
+            session.updateSessionLanguageEnvironment(
+                target,
+                snapshot.manifest.rPath,
+                snapshot.manifest.libraryPaths,
+            );
             target.jdv = snapshot.manifest.capabilities.jdv;
             view.prompts.clear();
             if (snapshot.workspace) {
