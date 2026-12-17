@@ -1116,6 +1116,47 @@ suite('Interactive backend contract', function () {
         }
     });
 
+    for (const expiry of ['timer', 'late claim']) {
+        test(`queued webR writes stay revoked after lease expiry (${expiry})`, async () => {
+            // Block the file queue while the current controller submits a write.
+            let release!: () => void;
+            const ready = new Promise<void>((resolve) => (release = resolve));
+            Object.assign(backend, { webRFiles: { stat: () => ready } });
+            const clock = sinon.useFakeTimers({
+                toFake: ['Date', 'setTimeout', 'clearTimeout'],
+                shouldClearNativeTimers: true,
+            });
+            try {
+                const read = client.request('webRFiles', { action: 'stat', path: '/' }, 120000);
+                const write = client.request(
+                    'webRFiles',
+                    {
+                        action: 'beginWrite',
+                        path: '/stale',
+                        size: 0,
+                        create: true,
+                        overwrite: true,
+                    },
+                    120000,
+                );
+                // On this socket the heartbeat follows admission of the write.
+                await client.request('heartbeat');
+                if (expiry === 'timer') {
+                    await clock.tickAsync(60001);
+                } else {
+                    clock.setSystemTime(Date.now() + 60001);
+                }
+                assert.ok(await client.claim());
+                release();
+                await read;
+                await assert.rejects(write, /Control changed/);
+            } finally {
+                release();
+                clock.restore();
+            }
+        });
+    }
+
     test('clears the jdv route when the lease expires without more client requests', async () => {
         const clock = sinon.useFakeTimers({
             toFake: ['Date', 'setTimeout', 'clearTimeout'],
