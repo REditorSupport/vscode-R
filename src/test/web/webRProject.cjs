@@ -70,6 +70,28 @@ async function addProject(source) {
     return {uri, doc, run, notebook};
 }
 
+// Older notebooks store a table preview as a base64-encoded display and a
+// duplicate text fallback. Open it through the project filesystem in a browser.
+async function checkSavedViewer(project) {
+    const uri = project.uri('saved-viewer.rnb');
+    const encode = text => btoa(String.fromCharCode(...encoder.encode(text)));
+    const display = {kind:'table', columns:[{field:'city', headerName:'City'}],
+        rows:[{city:'München'}], printedText:'München'};
+    const items = [
+        {mime:'application/vnd.vscode-r.display+json', data:encode(JSON.stringify(display))},
+        {mime:'text/plain', data:encode(display.printedText)},
+    ];
+    const cells = [{kind:vscode.NotebookCellKind.Code, value:'cities', language:'r',
+        metadata:{}, outputs:[{items}]}];
+    await fs.writeFile(uri, encoder.encode(JSON.stringify({version:1,metadata:{},cells})));
+    const notebook = await vscode.workspace.openNotebookDocument(uri);
+    const restored = notebook.cellAt(0).outputs.flatMap(output => output.items);
+    const html = restored.find(item => item.mime === 'text/html');
+    assert(html && decoder.decode(html.data).includes('München'), 'Lost the saved UTF-8 table preview.');
+    assert(restored.filter(item => item.mime === 'text/plain').length === 1,
+        'Expected a single fallback for the migrated viewer.');
+}
+
 async function activeCell(project, expression, action) {
     const index = project.notebook.cellCount;
     const running = project.run(expression, false);
@@ -103,6 +125,7 @@ exports.run = async () => {
         await settings.update('lsp.runtime','native',vscode.ConfigurationTarget.Global);
         await fs.writeFile(first, original);
         const a = await addProject(first);
+        await checkSavedViewer(a);
         assert(a.doc.getText().trim() === 'value <- 40L', 'The bundle did not supply the project script.');
         const edit = new vscode.WorkspaceEdit();
         edit.replace(a.doc.uri, new vscode.Range(a.doc.positionAt(0), a.doc.positionAt(a.doc.getText().length)), 'value <- 42L\n');
