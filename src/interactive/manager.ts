@@ -1,3 +1,4 @@
+import { openWebRViewer } from '../webr/viewerPanels';
 import { migrateSavedViewerOutput } from './savedViewerOutput';
 import * as vscode from 'vscode';
 import * as fs from 'fs';
@@ -72,7 +73,7 @@ import {
 } from './sessionLifecycle';
 import { InteractiveInputFeatures } from './inputFeatures';
 import { createListAdapter, isJdvOutput, listRequest, queryJdvTablePage } from './jdvTable';
-import type { TreeAdapter } from '../jdvAdapter';
+import type { JdvPathStep, TreeAdapter } from '../jdvAdapter';
 import { acquireInteractiveJdvAddress, watchInteractiveJdvHost } from './jdvAddress';
 
 interface InteractiveView {
@@ -1830,7 +1831,21 @@ export class InteractiveManager
 
     private createClient(manifest: SessionManifest): AgentClient {
         if (manifest.provider === 'webr') {
-            return new AgentClient(manifest, this.clientId);
+            const client = new AgentClient(manifest, this.clientId);
+            client.on('hint', (method: string, params: Record<string, unknown>) => {
+                if (method === 'webR/view' && client.control && typeof params.title === 'string') {
+                    void openWebRViewer(
+                        this.context.extensionUri,
+                        (request) => client.request('inspect', request),
+                        params,
+                        [],
+                        params.title,
+                        undefined,
+                        true,
+                    ).catch((error) => this.report(error));
+                }
+            });
+            return client;
         }
         const client = new AgentClient(manifest, this.clientId, async (current) => {
             if (current.status === 'exited' || current.status === 'stopping') {
@@ -2791,10 +2806,25 @@ export class InteractiveManager
     private async openHandleViewer(
         view: InteractiveView,
         data: Record<string, unknown>,
-        path: unknown[],
+        path: JdvPathStep[],
         title: string,
     ): Promise<void> {
         const client = view.client;
+        if (client.manifest.provider === 'webr') {
+            await openWebRViewer(
+                this.context.extensionUri,
+                async (request) => {
+                    if (view.disposed || view.client !== client) {
+                        throw new Error('This webR session is no longer connected.');
+                    }
+                    return client.request('inspect', request);
+                },
+                data,
+                path,
+                title,
+            );
+            return;
+        }
         // Existing protocol 1 agents still need an address on explicit opens.
         const address = client.usesLeaseRevisions ? undefined : await this.jdvAddress(view);
         const opened = await client.request<boolean>('inspect', {

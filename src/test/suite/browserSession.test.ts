@@ -42,7 +42,11 @@ suite('Browser webR interruption', () => {
             interrupt,
             close() {},
         };
-        session = new BrowserSession(controller);
+        session = new BrowserSession(
+            controller,
+            vscode.Uri.file(__dirname),
+            {} as vscode.NotebookDocument,
+        );
         Object.assign(session, { supportsInterrupt, worker: { console: runner, ready } });
         const warning = sandbox.stub(vscode.window, 'showWarningMessage').resolves(undefined);
         const restart = sandbox.spy();

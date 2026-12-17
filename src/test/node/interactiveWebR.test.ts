@@ -1,3 +1,10 @@
+import { parseDescriptor } from '../../jdvAdapter';
+import {
+    createListAdapter,
+    listRequest,
+    queryJdvTablePage,
+    type Inspect,
+} from '../../interactive/jdvTable';
 import * as assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -96,7 +103,7 @@ suite('R Interactive webR provider', function () {
         await client.request('submit', { submission: { id, code } });
         return id;
     }
-    async function wait(id: string, type: string): Promise<SessionEvent> {
+    async function wait(id: string | undefined, type: string): Promise<SessionEvent> {
         for (let i = 0; i < 500; i++) {
             const event = events.find((item) => item.executionId === id && item.type === type);
             if (event) {
@@ -105,6 +112,9 @@ suite('R Interactive webR provider', function () {
             await delay(20);
         }
         throw new Error('Missing ' + type + ' for ' + id + ': ' + JSON.stringify(events.slice(-6)));
+    }
+    function inspect<T>(method: string, params: Record<string, unknown>): Promise<T> {
+        return client.request<T>('inspect', { method, params });
     }
     function output(id: string): string {
         return events
@@ -140,6 +150,141 @@ suite('R Interactive webR provider', function () {
         }
     });
 
+    test('shows native table and list outputs with live paging and nested navigation', async () => {
+        assert.equal(manifest.capabilities.tables, true);
+        assert.equal(manifest.capabilities.inspection, false);
+        const opened: Record<string, unknown>[] = [];
+        const allOpened = new Promise<void>((resolve) => {
+            client.on('hint', (method: string, params: Record<string, unknown>) => {
+                if (method === 'webR/view') {
+                    opened.push(params);
+                    if (opened.length === 3) {
+                        resolve();
+                    }
+                }
+            });
+        });
+        const id = await submit(
+            [
+                'lst <- list(first = 1, nested = list(frame = mtcars), last = "end")',
+                'View(mtcars, "My table")',
+                'mtcars',
+                'View(lst, "My tree")',
+                'View(1:3, "My vector")',
+                'lst',
+            ].join('\n'),
+        );
+        assert.equal((await wait(id, 'finished')).data.state, 'success', output(id));
+        const displays = events
+            .filter((e) => e.executionId === id && e.type === 'display')
+            .map((e) => e.data);
+        assert.deepEqual(
+            displays.map((d) => d.kind),
+            ['table', 'list'],
+        );
+        const [table, list] = displays;
+        await allOpened;
+        assert.deepEqual(
+            opened.map((info) => info.title),
+            ['My table', 'My tree', 'My vector'],
+        );
+        assert.deepEqual(
+            opened.map((info) => parseDescriptor(JSON.parse(String(info.descriptor))).kind),
+            ['grid', 'tree', 'tree'],
+        );
+        await client.subscribe(0);
+        assert.equal(opened.length, 3, 'an explicit View must never be replayed');
+
+        assert.equal(table.totalRows, 32);
+        assert.equal((table.rows as unknown[]).length, 20);
+        const preview = table.rows as Record<string, unknown>[];
+        assert.equal(preview[0]['0'], 'Mazda RX4');
+        assert.equal(preview[0]['1'], 21);
+        assert.equal(typeof table.printedText, 'string');
+
+        const request: Inspect = ({ method, params }) => inspect(method, params);
+        const sorted = await queryJdvTablePage(
+            table,
+            {
+                start: 0,
+                sortModel: [{ colId: '1', sort: 'desc' }],
+            },
+            request,
+        );
+        assert.deepEqual(
+            (sorted.rows as Record<string, unknown>[]).slice(0, 2).map((row) => row['0']),
+            ['Toyota Corolla', 'Fiat 128'],
+        );
+        const adapter = await createListAdapter(list, request);
+        const items = await listRequest(
+            adapter,
+            list,
+            { action: 'listPage', path: [2], start: 1 },
+            request,
+        );
+        assert.match(JSON.stringify(items.result), /frame/);
+        const item = await listRequest(
+            adapter,
+            list,
+            { action: 'listItem', path: [2], index: 1 },
+            request,
+        );
+        assert.ok(item.open);
+        const child = await inspect<{ handleId: string; descriptor: string }>('webr_handle_open', {
+            handle_id: list.handleId,
+            path: item.open.path,
+        });
+        assert.equal(parseDescriptor(JSON.parse(child.descriptor)).nrow, 32);
+        const page = await inspect<{ json: string }>('jdv_handle_request', {
+            handle_id: child.handleId,
+            method: 'grid/rows',
+            params: { offset: 31, limit: 1 },
+        });
+        assert.match(page.json, /Volvo 142E/);
+        assert.equal(await inspect('jdv_handle_close', { handle_id: child.handleId }), true);
+        await assert.rejects(
+            inspect('jdv_handle_request', { handle_id: child.handleId, method: 'grid/rows' }),
+            /no longer available/,
+        );
+        await assert.rejects(
+            inspect('workspace_children', { name: 'lst' }),
+            /does not support inspection/,
+        );
+        await assert.rejects(
+            inspect('jdv_handle_request', { handle_id: table.handleId, method: 'eval' }),
+            /Unsupported/,
+        );
+    });
+
+    test('bounds retained previews and uses handles for remaining table and list rows', async () => {
+        const id = await submit(
+            'stopifnot(!"jdv" %in% loadedNamespaces(), !"vscodeRjdv" %in% .packages(all.available=TRUE)); data.frame(x = seq_len(2000))\nas.list(seq_len(502))',
+        );
+        assert.equal((await wait(id, 'finished')).data.state, 'success', output(id));
+        const [table, list] = events
+            .filter((e) => e.type === 'display' && e.executionId === id)
+            .map((e) => e.data);
+        assert.equal(table.sourceRows, 2000);
+        assert.equal(table.totalRows, 2000);
+        assert.equal((table.rows as unknown[]).length, 20);
+        assert.match(String(table.printedScope), /1,000 of 2,000/);
+        const request: Inspect = ({ method, params }) => inspect(method, params);
+        const full = await queryJdvTablePage(table, { start: 1980 }, request);
+        assert.equal(Number((full.rows as Record<string, unknown>[])[19]['1']), 2000);
+        assert.equal((list.children as unknown[]).length, 200);
+        const adapter = await createListAdapter(list, request);
+        const rest = await listRequest(
+            adapter,
+            list,
+            { action: 'listPage', path: [], start: 501 },
+            request,
+        );
+        assert.deepEqual(
+            (rest.result as { children: { index: number }[] }).children.map((item) => item.index),
+            [501, 502],
+        );
+    });
+
     test('mounts a project and retains R objects, files and PNG output across an editor reconnect', async () => {
         assert.equal(manifest.backend, 'webr');
         assert.equal(manifest.rPath, undefined);
@@ -169,6 +314,37 @@ suite('R Interactive webR provider', function () {
         );
         assert.equal((await wait(next, 'finished')).data.state, 'success');
         assert.equal(fs.readFileSync(path.join(project, 'slope.txt'), 'utf8').trim(), '2');
+    });
+
+    test('delivers widgets, tables, text fragments and nested input in expression order', async () => {
+        // Exercise the HTML transport without downloading an optional widget package in CI.
+        const id = await submit(
+            [
+                'folder <- tempfile(); dir.create(folder); writeLines("<p>widget</p>", file.path(folder, "index.html"))',
+                'emit <- environment(getOption("vscodeR.webR.execute"))$send_widget',
+                'cat("prefix"); emit(folder, 1L); data.frame(x = 1:2); cat("next"); emit(folder, 1L)',
+                'reply <- readline("value? "); cat(paste("answer", reply))',
+            ].join('\n'),
+        );
+        const prompt = await wait(id, 'input');
+        const seen = events
+            .filter((item) => item.executionId === id)
+            .flatMap((item) => {
+                if (item.type === 'input') {
+                    return ['input'];
+                }
+                if (item.type === 'display') {
+                    return [String(item.data.kind)];
+                }
+                if (item.type === 'stream' && ['prefix', 'next'].includes(String(item.data.text))) {
+                    return [String(item.data.text)];
+                }
+                return [];
+            });
+        assert.deepEqual(seen, ['prefix', 'html', 'table', 'next', 'html', 'input']);
+        await client.request('input', { id: prompt.data.inputId, executionId: id, value: 'ok' });
+        assert.equal((await wait(id, 'finished')).data.state, 'success');
+        assert.match(output(id), /answer ok/);
     });
 
     test('reports cell errors, answers nested prompts, and interrupts a busy or waiting cell without losing R state', async () => {

@@ -168,7 +168,7 @@ Printed snapshots require a session started with this extension build; older out
 From vscode-R 3.6.0, inline tables and lists use jdv instead of the built-in viewer of earlier versions. Older saved outputs are converted to static output when a notebook is opened.
 :::
 
-Inline tables and lists use [jdv](./interactive-viewers.md#jdv). If jdv cannot show a value, automatic output and `sess::display(x)` use ordinary R printing. Explicit `View()` opens the Data Viewer when jdv is ready.
+Inline tables and lists use [jdv](./interactive-viewers.md#jdv). webR bundles the Wasm jdv handle API for data frames, matrices, lists and vectors. It keeps these values in the execution worker. Sequential Arrow streams use the native R viewer. Its full table panel follows `r.session.data.pageSize`, including continuous scrolling by default. If jdv cannot show a value, automatic output and `sess::display(x)` use ordinary R printing. Explicit `View()` opens the Data Viewer when jdv is ready.
 
 The saved grid preview contains the rows captured at execution time. The **Saved preview** status distinguishes these rows from the live total. Browsing the original table, sorting, or filtering can fetch live rows without changing the saved preview or exports. **Reset** returns to the saved preview. **Data viewer** opens the original table in its own panel.
 
@@ -262,7 +262,7 @@ The [architecture and backend contract](https://github.com/REditorSupport/vscode
 
 ## VS Code for the Web
 
-In a trusted browser workspace, **R: New Interactive Session** opens a notebook backed by webR. Use **Run Selection**, **Run Source**, or **Run Current Chunk** from an R or R Markdown editor. Each notebook has its own R environment. Text, warnings, errors, and PNG plots appear below the corresponding cell. The first run downloads the pinned webR runtime. Install session packages with `install.packages("ggplot2")` and load them with `library(ggplot2)`. The repository must supply compatible WebAssembly binaries.
+In a trusted browser workspace, **R: New Interactive Session** opens a notebook backed by webR. Use **Run Selection**, **Run Source**, or **Run Current Chunk** from an R or R Markdown editor. Each notebook has its own R environment. Text, warnings, errors, and PNG plots appear below the corresponding cell. Evaluating a data frame or a plain list shows an inline preview. Call `View(x, title)` to open a standalone viewer. Use the arrows for table pages or expand a list entry to inspect its children. **Data viewer** and **List viewer** open a larger view of the same session object. HTML widgets such as `plotly::ggplotly(p)` include their JavaScript dependencies and render in an isolated interactive frame. The first run downloads the pinned webR runtime. Install session packages with `install.packages("ggplot2")` and load them with `library(ggplot2)`. The repository must supply compatible WebAssembly binaries.
 
 Use **R: Import Files into webR…** to copy scripts and data from the workspace into the session. Paths relative to their workspace folder are retained, so importing `helpers/fit.R` and `data/measurements.csv` allows `source("helpers/fit.R")` and `read.csv("data/measurements.csv")` in the notebook. In a multi-root workspace the folder name prefixes each imported path. Files created by R live in the session directory. **R: Export File from webR…** copies a selected result to a writable destination. Virtual workspaces backed by a read-only provider can still supply input files.
 
