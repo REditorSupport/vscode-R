@@ -127,6 +127,11 @@ export class WebRConsole {
         this.runtime.writeConsole(value);
     }
 
+    // The outcome may arrive before output collection and cleanup finish.
+    get executing(): boolean {
+        return !!this.active && !this.active.outcome;
+    }
+
     async interrupt(): Promise<void> {
         const cell = this.active;
         if (!cell || cell.outcome || cell.interrupted) {
