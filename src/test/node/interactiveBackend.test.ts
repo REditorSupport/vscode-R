@@ -1024,11 +1024,13 @@ suite('Interactive backend contract', function () {
         );
         const other = new AgentClient(client.manifest);
         const rowCounts: Record<string, unknown>[] = [];
+        const files: unknown[] = [];
         let disposed = 0;
         // As the Interactive manager does, watch the client before it connects
         // and claims: its notebook opens only afterwards.
         watchInteractiveJdvHost(opening, {
             rowCount: (params) => rowCounts.push(params),
+            viewFunction: (file) => files.push(file),
             disposeHost: () => {
                 disposed++;
             },
@@ -1038,7 +1040,13 @@ suite('Interactive backend contract', function () {
             assert.strictEqual(await opening.claim(true), true);
             const hint = { view: 'v1', generation: 1, nrow: 3, address };
             backend.emit({ type: 'notification', method: 'jdv/rowCount', params: hint });
-            await until(() => rowCounts.length > 0);
+            backend.emit({
+                type: 'notification',
+                method: 'view_function',
+                params: { address, file: '/tmp/function.R' },
+            });
+            await until(() => files.length > 0);
+            assert.deepStrictEqual(files, ['/tmp/function.R']);
             assert.deepStrictEqual(rowCounts, [hint]);
             await other.connect({ claim: false });
             assert.strictEqual(await claimControl(other, { force: true }), true);

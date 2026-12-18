@@ -429,14 +429,13 @@ export class SessionAgent {
     }
 
     /**
-     * A row-count hint names the listener whose view it describes. It is sent
-     * live to the window that owns that listener and never journaled, so the
-     * listener address does not reach the persistent history.
+     * Send viewer notifications live only to the window that owns the listener.
+     * Listener addresses and temporary file paths must stay out of the journal.
      */
-    private sendRowCountHint(params: Record<string, unknown>): void {
+    private sendViewerHint(method: string, params: Record<string, unknown>): void {
         const jdv = this.lease?.jdv;
         if (jdv && params.address === jdv.address && !jdv.socket.destroyed) {
-            this.send(jdv.socket, { hint: { method: 'jdv/rowCount', params } });
+            this.send(jdv.socket, { hint: { method, params } });
         }
     }
 
@@ -930,8 +929,8 @@ export class SessionAgent {
                 this.display(event.data, executionId);
                 break;
             case 'notification':
-                if (event.method === 'jdv/rowCount') {
-                    this.sendRowCountHint(event.params);
+                if (event.method === 'jdv/rowCount' || event.method === 'view_function') {
+                    this.sendViewerHint(event.method, event.params);
                     break;
                 }
                 this.event(event.type, { method: event.method, params: event.params }, executionId);

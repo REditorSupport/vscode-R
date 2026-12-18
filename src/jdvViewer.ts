@@ -267,6 +267,25 @@ function viewerColumn(): string | undefined {
     return viewer === 'Disable' ? undefined : viewer;
 }
 
+/** Function definitions use the same View column as the data viewer. */
+export async function showFunctionSource(file: unknown): Promise<void> {
+    const viewer = viewerColumn();
+    if (!viewer || typeof file !== 'string' || !file.endsWith('.R') || !path.isAbsolute(file)) {
+        return;
+    }
+    try {
+        await vscode.commands.executeCommand('vscode.open', Uri.file(file), {
+            preserveFocus: true,
+            preview: true,
+            viewColumn: ViewColumn[viewer as keyof typeof ViewColumn],
+        });
+    } catch (error) {
+        void window.showWarningMessage(
+            `Unable to open the function definition: ${errorMessage(error)}`,
+        );
+    }
+}
+
 function errorMessage(error: unknown): string {
     if (error instanceof JdvRequestError) {
         return `${error.message} (${error.code})`;

@@ -52,6 +52,7 @@ export function watchInteractiveJdvHost(
     client: InteractiveJdvHostClient,
     handlers: {
         rowCount: (params: Record<string, unknown>) => void;
+        viewFunction: (file: unknown) => void;
         disposeHost: () => void;
     },
 ): void {
@@ -59,6 +60,8 @@ export function watchInteractiveJdvHost(
     client.on('hint', (method, params) => {
         if (method === 'jdv/rowCount') {
             handlers.rowCount(params);
+        } else if (method === 'view_function') {
+            handlers.viewFunction(params.file);
         }
     });
     client.on('activity', () => {

@@ -308,7 +308,21 @@ suite('Workspace Viewer', () => {
         sinon.assert.notCalled(otherSendText);
     });
 
-    test('Workspace explains why neither root nor nested items can open without jdv', async () => {
+    test('Workspace can request a function definition without jdv', async () => {
+        first.jdv = false;
+        const snapshot = data('fun');
+        snapshot.globalenv.fun = { class: 'function', type: 'closure', str: 'function (x)' };
+        session.updateSessionWorkspace(first, snapshot);
+        const request = sandbox.stub().resolves(true);
+        first.requester = request;
+        await workspace.viewItem((await envNodes())[0]);
+        sinon.assert.calledOnceWithExactly(request, {
+            method: 'workspace_view',
+            params: { name: 'fun', path: [] },
+        });
+    });
+
+    test('Workspace explains why root and nested data need jdv', async () => {
         session.updateSessionWorkspace(first, data('nested'));
         const request = sandbox.stub().resolves({
             children: [

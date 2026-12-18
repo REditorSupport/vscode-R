@@ -118,6 +118,39 @@ suite('Session Communication', () => {
         sinon.assert.calledOnceWithExactly(showHelpForPath, 'base/html/mean.html', 'Active');
     });
 
+    test('a terminal opens function source in the configured View column', async () => {
+        const client = net.createConnection(await session.getGlobalPipePath());
+        const file = path.join(os.tmpdir(), 'function.R');
+        try {
+            await attachSessionSocket(client, {
+                session_id: 'function-preview',
+                host: os.hostname(),
+                pid: process.pid,
+                version: '4.6.0',
+                tempdir: os.tmpdir(),
+                wd: os.tmpdir(),
+            });
+            const command = sandbox.stub(vscode.commands, 'executeCommand').resolves();
+            sandbox.stub(util, 'config').returns({
+                get: (key: string) =>
+                    key === 'session.viewers.viewColumn' ? { view: 'Beside' } : undefined,
+            } as unknown as vscode.WorkspaceConfiguration);
+            client.write(
+                JSON.stringify({ jsonrpc: '2.0', method: 'view_function', params: { file } }) +
+                    '\n',
+            );
+            const open = command.withArgs('vscode.open');
+            await waitFor(() => open.called);
+            sinon.assert.calledOnceWithExactly(open, 'vscode.open', vscode.Uri.file(file), {
+                viewColumn: vscode.ViewColumn.Beside,
+                preserveFocus: true,
+                preview: true,
+            });
+        } finally {
+            client.destroy();
+        }
+    });
+
     test('replacing an Interactive process moves document bindings while old viewers keep the old requester', async () => {
         const previous = session.registerSessionTransport('restart-old', 'host', '/project', () =>
             Promise.resolve('old'),

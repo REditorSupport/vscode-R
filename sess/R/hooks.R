@@ -107,7 +107,7 @@ runtime_start <- function(
     show_jdv <- function(x, title = deparse(substitute(x))) {
       binding <- .jdv_track_binding(substitute(x), parent.frame())
       title <- paste(as.character(title), collapse = "\n")
-      .jdv_show(x, title, binding)
+      .show_view(x, title, binding)
       invisible(NULL)
     }
     .runtime_rebind("View", show_jdv, ns = "utils")

@@ -275,7 +275,24 @@ handle_workspace_view <- function(name, path = list(), jdv_revision = NULL, jdv_
   # A root item follows its variable like View(<symbol>) does. A nested item
   # does not: the root's binding does not hold the selected child.
   binding <- if (length(path) == 0L) .jdv_track_binding(as.symbol(name), .GlobalEnv)
-  .jdv_show(object, title, binding = binding)
+  .show_view(object, title, binding = binding)
+}
+
+# Functions have a definition to read, but no children to browse in a jdv tree.
+.show_view <- function(x, title, binding) {
+  if (!is.function(x)) {
+    return(.jdv_show(x, title, binding))
+  }
+  # Interactive uses the viewer address to deliver the preview to its controlling window.
+  address <- .jdv_route_address()
+  if (isTRUE(.sess_env$interactive_connected) && is.null(address)) {
+    stop("No viewer address is available for this function preview.", call. = FALSE)
+  }
+  code <- if (is.primitive(x)) utils::capture.output(print(x)) else deparse(x)
+  file <- tempfile("function-", tmpdir = .sess_env$tempdir, fileext = ".R")
+  writeLines(enc2utf8(code), file, useBytes = TRUE)
+  notify_client("view_function", list(file = file, address = address))
+  TRUE
 }
 
 workspace_format_column <- function(values, truncate = TRUE) {

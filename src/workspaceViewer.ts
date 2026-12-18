@@ -427,6 +427,7 @@ export class GlobalEnvItem extends TreeItem {
     public priority: number;
     public rootName: string;
     public objectPath: WorkspaceSelector[];
+    public readonly isFunction: boolean;
 
     constructor(
         label: string,
@@ -446,6 +447,7 @@ export class GlobalEnvItem extends TreeItem {
         this.priority = dim ? 1 : 0;
         this.rootName = rootName ?? label;
         this.objectPath = objectPath ?? [];
+        this.isFunction = type === 'closure' || type === 'builtin' || type === 'special';
 
         this.description = this.getDescription(dim, str, rClass, type);
         this.tooltip = this.getTooltip(label, rClass, treeLevel);
@@ -483,7 +485,7 @@ export class GlobalEnvItem extends TreeItem {
         let name: string;
         if (dim) {
             name = 'symbol-array';
-        } else if (type === 'closure' || type === 'builtin') {
+        } else if (this.isFunction) {
             name = 'symbol-function';
         } else if (type === '') {
             name = 'symbol-variable';
@@ -586,7 +588,7 @@ export async function viewItem(node: GlobalEnvItem): Promise<void> {
             );
             return;
         }
-        if (!node.owner.jdv) {
+        if (!node.owner.jdv && !node.isFunction) {
             void window.showWarningMessage(
                 'R Workspace: A compatible jdv is unavailable in this R session. Restart or attach the session to prepare jdv.',
             );

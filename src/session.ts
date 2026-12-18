@@ -59,7 +59,7 @@ import type {
 import { showWebView } from './webViewer';
 import { getListViewerScript, listViewerStyle, ListViewNavigation } from './listViewer';
 import { getDataViewerScript, getDataViewerStyle, getDataViewerToolbarHtml } from './dataViewer';
-import { applyJdvRowCount, disposeJdvHost, getJdvAddress } from './jdvViewer';
+import { applyJdvRowCount, disposeJdvHost, getJdvAddress, showFunctionSource } from './jdvViewer';
 import { getFollowScript } from './viewerFollow';
 import type { JdvTracking } from './jdvAdapter';
 import {
@@ -3972,6 +3972,9 @@ async function handleNotification(message: Record<string, unknown>, socket: IpcS
             }
             break;
         }
+        case 'view_function':
+            await showFunctionSource(params.file);
+            break;
         case 'jdv/rowCount': {
             applyJdvRowCount(socket._sessionId ?? null, params);
             break;

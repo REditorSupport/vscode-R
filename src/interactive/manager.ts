@@ -56,7 +56,7 @@ import {
 } from './notebook';
 import { setInteractiveExecutor } from './executionTarget';
 import * as session from '../session';
-import { applyJdvRowCount, disposeJdvHost, getJdvAddress } from '../jdvViewer';
+import { applyJdvRowCount, disposeJdvHost, getJdvAddress, showFunctionSource } from '../jdvViewer';
 import * as util from '../util';
 import { escapeXml } from './plotSvg';
 import { ensureWorkspaceViewer } from '../extension';
@@ -1844,6 +1844,7 @@ export class InteractiveManager
         const hostKey = interactiveJdvHostKey(manifest.id, manifest.generation);
         watchInteractiveJdvHost(client, {
             rowCount: (params) => applyJdvRowCount(sessionId, params),
+            viewFunction: (file) => void showFunctionSource(file),
             disposeHost: () => disposeJdvHost(hostKey),
         });
         return client;

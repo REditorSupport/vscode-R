@@ -2476,6 +2476,45 @@ suite('Interactive VS Code integration', function () {
             await vscode.commands.executeCommand('r.interactive.open', manifests[0]);
         }
     });
+    test('Workspace View opens R definitions for functions and environment methods', async () => {
+        await vscode.commands.executeCommand('r.interactive.open', manifests[0]);
+        await vscode.commands.executeCommand(
+            'r.runSelection',
+            'view_fun <- function(x) print(x); view_env <- new.env(); view_env$method <- function(y) sqrt(y)',
+        );
+        const workspace = workspaceProvider();
+        await until(() => workspace.data?.globalenv.view_env?.type === 'environment');
+        const root = (await workspace.getChildren()).find((item) => item.id === 'globalenv');
+        assert.ok(root);
+        const nodes = await workspace.getChildren(root);
+        const fun = nodes.find((node) => node.label === 'view_fun');
+        const env = nodes.find((node) => node.label === 'view_env');
+        assert.ok(fun && env);
+        const view = async (node: vscode.TreeItem, body: string): Promise<void> => {
+            await vscode.commands.executeCommand('r.workspaceViewer.view', node);
+            await until(
+                () =>
+                    vscode.window.visibleTextEditors.some(
+                        ({ document }) =>
+                            document.uri.scheme === 'file' &&
+                            document.fileName.endsWith('.R') &&
+                            document.languageId === 'r' &&
+                            document.getText().startsWith('function') &&
+                            document.getText().includes(body),
+                    ),
+                `Expected an R source preview containing ${body}`,
+            );
+        };
+        await view(fun, 'print(x)');
+        // Opening the preview can invalidate an in-flight child request.
+        let method: vscode.TreeItem | undefined;
+        await until(async () => {
+            [method] = await workspace.getChildren(env);
+            return !!method;
+        }, 'Expected view_env$method in the Workspace');
+        assert.ok(method);
+        await view(method, 'sqrt(y)');
+    });
     test('provides live function hover in Interactive inputs as well as source documents', async () => {
         await vscode.commands.executeCommand('r.interactive.open', manifests[0]);
         const notebook = vscode.workspace.notebookDocuments.find(
