@@ -476,7 +476,10 @@ dollar_members <- function(obj, nms) {
           if (bindingIsActive(n, obj)) {
             return(unknown_member(n))
           }
-          # substitute() returns the expression of a promise without forcing it.
+          # substitute() avoids forcing a promise but cannot identify one.
+          # A literal promise looks like its value. Calls, symbols (including
+          # ordinary .GlobalEnv bindings) and other language objects get no
+          # type hint because they may be unevaluated expressions.
           value <- do.call(base::substitute, list(as.name(n), obj))
           if (is.language(value)) unknown_member(n) else member_info(n, value)
         },

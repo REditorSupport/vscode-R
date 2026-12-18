@@ -53,6 +53,13 @@ local({
   expect_identical(jsonlite::fromJSON(via_arf, simplifyVector = FALSE)$result, expected)
   expect_identical(reads, 0L)
 
+  # utils registers $.person in the S3 table. The stored entry is a list
+  # even though the accessor returns the person's given name.
+  person <- utils::person("Jane", "Doe")
+  names(person) <- "given"
+  expect_identical(person$given, "Jane")
+  expect_identical(complete(person, "$"), list(unknown("given")))
+
   # Simple containers keep real types, including a known NULL. Duplicate
   # names refer to the first match. Unnamed entries cannot be accessed by $.
   duplicate <- structure(list(identity, NULL, 42, 1), names = c("f", "n", "", "f"))
@@ -86,12 +93,20 @@ local({
     },
     assign.env = env
   )
+  # A literal promise looks just like an ordinary value to substitute().
+  delayedAssign("literal", 42L, assign.env = env)
   members <- complete(env, "$")
   names(members) <- vapply(members, `[[`, "", "name")
   expect_identical(members$f, list(name = "f", type = "closure", str = "function"))
   expect_identical(members$active, unknown("active"))
   expect_identical(members$lazy, unknown("lazy"))
+  expect_identical(members$literal, list(name = "literal", type = "integer", str = "integer"))
   expect_identical(reads, 0L)
+
+  # substitute() leaves ordinary .GlobalEnv bindings as symbols.
+  globals <- sess:::handle_complete(".GlobalEnv", "$")
+  names(globals) <- vapply(globals, `[[`, "", "name")
+  expect_identical(globals$sess_members_obj, unknown("sess_members_obj"))
 
   if (requireNamespace("R6", quietly = TRUE)) {
     Counter <- R6::R6Class(
