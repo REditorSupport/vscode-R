@@ -2,7 +2,6 @@ import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import * as path from 'node:path';
-import { pipeline } from 'node:stream/promises';
 import { extract } from 'tar';
 import { WEBR_VERSION } from './runtime';
 
@@ -37,17 +36,12 @@ async function download(stage: string): Promise<void> {
     if (createHash('sha512').update(bytes).digest('base64') !== integrity) {
         throw new Error('The downloaded webR archive failed its integrity check.');
     }
-    const archive = path.join(stage, 'runtime.tgz');
-    await writeFile(archive, bytes);
-    await pipeline(
-        createReadStream(archive),
-        extract({
-            cwd: stage,
-            strip: 2,
-            filter: (entry) => entry.startsWith('package/dist/'),
-        }),
-    );
-    await rm(archive);
+    await extract({
+        input: bytes,
+        cwd: stage,
+        strip: 2,
+        filter: (entry) => entry.startsWith('package/dist/'),
+    });
 }
 
 async function prepareWorker(stage: string): Promise<void> {
