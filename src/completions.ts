@@ -5,10 +5,9 @@ import * as session from './session';
 import { PipelineSourceCache } from './pipelineCompletion';
 import { withRpcCancellation } from './nativeRpc';
 import { globalRHelp } from './extension';
-import { config } from './util';
+import { config, ToRStringLiteral } from './util';
 import { getChunks } from './rmarkdown';
 import { getRmdCompletionRange } from './completionRange';
-import { CompletionItemKind } from 'vscode-languageclient';
 
 // Get with names(roxygen2:::default_tags())
 const roxygenTagCompletionItems = [
@@ -314,7 +313,12 @@ export class LiveCompletionItemProvider implements vscode.CompletionItemProvider
         const version = document.version;
         const range = getRmdCompletionRange(document, position);
         const activeSession = session.sessionForDocument(document.uri);
-        if (token.isCancellationRequested || !activeSession?.workspaceData?.globalenv) {
+        if (
+            token.isCancellationRequested ||
+            document.isClosed ||
+            !activeSession?.workspaceData?.globalenv ||
+            activeSession.workspaceUnavailable
+        ) {
             return items;
         }
 
@@ -344,6 +348,7 @@ export class LiveCompletionItemProvider implements vscode.CompletionItemProvider
                 return items;
             }
         }
+        const revision = activeSession.workspaceData.revision;
         const trigger = completionContext.triggerCharacter;
 
         if (trigger === undefined) {
@@ -357,6 +362,7 @@ export class LiveCompletionItemProvider implements vscode.CompletionItemProvider
                         : vscode.CompletionItemKind.Field,
                 );
                 item.detail = '[session]';
+                item.insertText = rName(key);
                 item.documentation = new vscode.MarkdownString(`\`\`\`r\n${obj.str}\n\`\`\``);
                 items.push(item);
             });
@@ -403,6 +409,7 @@ export class LiveCompletionItemProvider implements vscode.CompletionItemProvider
                             vscode.CompletionItemKind.Variable,
                             '[session]',
                             doc,
+                            true,
                         ),
                     );
                 }
@@ -441,11 +448,23 @@ export class LiveCompletionItemProvider implements vscode.CompletionItemProvider
             item.range = range;
         }
         return token.isCancellationRequested ||
+            document.isClosed ||
+            activeSession.workspaceUnavailable ||
+            activeSession.workspaceData.revision !== revision ||
             document.version !== version ||
             session.sessionForDocument(document.uri) !== activeSession
             ? []
             : items;
     }
+}
+
+const reserved =
+    /^(if|else|repeat|while|function|for|in|next|break|TRUE|FALSE|NULL|Inf|NaN|NA|NA_(integer|real|complex|character)_)$/;
+
+function rName(name: string): string {
+    return /^(?:\p{L}|\.(?![0-9]))[\p{L}\p{N}._]*$/u.test(name) && !reserved.test(name)
+        ? name
+        : ToRStringLiteral(name, '`');
 }
 
 interface RObjectElement {
@@ -458,37 +477,44 @@ function getCompletionItemsFromElements(
     elements: RObjectElement[],
     detail: string,
 ): vscode.CompletionItem[] {
-    const len = elements.length.toString().length;
-    let index = 0;
-    return elements.map((e) => {
-        const item = new vscode.CompletionItem(
-            e.name,
-            e.type === 'closure' || e.type === 'builtin'
-                ? CompletionItemKind.Function
-                : vscode.CompletionItemKind.Variable,
-        );
+    const width = String(elements.length).length;
+    return elements.map(({ name, type, str }, index) => {
+        const callable = ['closure', 'builtin', 'special'].includes(type);
+        const kind =
+            type === 'unknown'
+                ? vscode.CompletionItemKind.Text
+                : callable
+                  ? vscode.CompletionItemKind.Method
+                  : vscode.CompletionItemKind.Field;
+        const item = new vscode.CompletionItem(name, kind);
         item.detail = detail;
-        item.documentation = new vscode.MarkdownString(`\`\`\`r\n${e.str}\n\`\`\``);
-        item.sortText = `0-${index.toString().padStart(len, '0')}`;
-        index++;
+        item.insertText = rName(name);
+        if (type !== 'unknown' && str) {
+            item.documentation = new vscode.MarkdownString().appendCodeblock(str, 'r');
+        }
+        item.sortText = '~' + String(index).padStart(width, '0');
         return item;
     });
 }
 
 function getCompletionItems(
-    names: string[],
+    names: string[] | string,
     kind: vscode.CompletionItemKind,
     detail: string,
     documentation: vscode.MarkdownString,
+    quoteNames = false,
 ): vscode.CompletionItem[] {
-    const len = names.length.toString().length;
-    let index = 0;
-    return names.map((name) => {
+    // jsonlite unboxes a single name in a workspace snapshot.
+    const entries = typeof names === 'string' ? [names] : names;
+    const width = String(entries.length).length;
+    return entries.filter(Boolean).map((name, index) => {
         const item = new vscode.CompletionItem(name, kind);
         item.detail = detail;
         item.documentation = documentation;
-        item.sortText = `0-${index.toString().padStart(len, '0')}`;
-        index++;
+        if (quoteNames) {
+            item.insertText = rName(name);
+        }
+        item.sortText = '~' + String(index).padStart(width, '0');
         return item;
     });
 }
@@ -581,6 +607,7 @@ async function getPipelineCompletionItems(
                     vscode.CompletionItemKind.Variable,
                     '[session]',
                     doc,
+                    true,
                 ),
             );
         }
