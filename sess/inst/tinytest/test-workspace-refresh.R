@@ -15,7 +15,8 @@ local({
     "workspace_refresh_large",
     "workspace_refresh_active_method",
     "length.workspace_refresh_active_method",
-    "length.workspace_refresh_delayed_method"
+    "length.workspace_refresh_delayed_method",
+    "workspace_refresh_dataset"
   )
   previous <- mget(intersect(symbols, ls(.GlobalEnv, all.names = TRUE)), .GlobalEnv)
   on.exit({
@@ -51,6 +52,8 @@ local({
   expect_identical(snapshot$globalenv[[symbols[[1L]]]]$names, c("a", "b"))
   expect_identical(snapshot$globalenv[[symbols[[1L]]]]$length, 2L)
   expect_equal(snapshot$globalenv[[symbols[[2L]]]]$dim, c(3L, 2L))
+  expect_identical(snapshot$globalenv[[symbols[[2L]]]]$str, "data.frame: 3 x 2")
+  expect_identical(snapshot$globalenv[[symbols[[3L]]]]$str, "<environment>")
   expect_identical(snapshot$globalenv[[symbols[[2L]]]]$names, c("a", "b"))
   expect_identical(snapshot$globalenv[[symbols[[4L]]]]$type, "active_binding")
   expect_identical(
@@ -146,6 +149,44 @@ local({
     expect_true(after$revision > before$revision)
     expect_identical(after$globalenv[[symbols[[2L]]]]$names, "b")
   }
+
+  dataset <- new.env(parent = emptyenv())
+  class(dataset) <- c("FileSystemDataset", "Dataset", "ArrowObject", "R6")
+  dataset$num_cols <- 2L
+  row_reads <- 0L
+  makeActiveBinding("num_rows", function() {
+    row_reads <<- row_reads + 1L
+    stop("row count requested")
+  }, dataset)
+  assign("workspace_refresh_dataset", dataset, .GlobalEnv)
+  dataset_snapshot <- sess:::get_workspace_data()
+  item <- dataset_snapshot$globalenv$workspace_refresh_dataset
+  expect_identical(item$str, "FileSystemDataset: 2 columns")
+  expect_identical(item$length, 2L)
+  expect_true(item$has_children)
+  expect_null(item$dim)
+  expect_identical(
+    sess:::get_workspace_data(dataset_snapshot$revision),
+    list(revision = dataset_snapshot$revision, unchanged = TRUE)
+  )
+  dataset$num_cols <- 1
+  single <- sess:::get_workspace_data(dataset_snapshot$revision)
+  expect_true(single$revision > dataset_snapshot$revision)
+  expect_identical(single$globalenv$workspace_refresh_dataset$str, "FileSystemDataset: 1 column")
+  dataset_summary <- function() sess:::get_workspace_data()$globalenv$workspace_refresh_dataset$str
+  dataset$num_cols <- 0L
+  expect_identical(dataset_summary(), "FileSystemDataset: 0 columns")
+  for (invalid in list("2", TRUE, NA_real_, NaN, Inf, -Inf, -1, 1.5, numeric(), c(1, 2))) {
+    dataset$num_cols <- invalid
+    expect_identical(dataset_summary(), "FileSystemDataset")
+  }
+  rm("num_cols", envir = dataset)
+  expect_identical(dataset_summary(), "FileSystemDataset")
+  makeActiveBinding("num_cols", function() stop("schema unavailable"), dataset)
+  expect_identical(dataset_summary(), "FileSystemDataset")
+  class(dataset) <- "Dataset"
+  expect_identical(dataset_summary(), "<environment>")
+  expect_identical(row_reads, 0L)
 })
 
 # R attaches utils after the profile that starts sess runs, so the workspace
