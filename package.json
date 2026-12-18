@@ -2828,7 +2828,7 @@
     "vscode-languageclient": "^12.0.0",
     "webr": "0.6.1",
     "winreg": "^1.2.5",
-    "ws": "^8.23.0"
+    "ws": "^8.23.2"
   },
   "extensionDependencies": [
     "REditorSupport.r-syntax"
