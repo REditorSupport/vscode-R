@@ -3,6 +3,7 @@ import { ensureSessionWorkspace, sessionForDocument } from './session';
 import { withRpcCancellation } from './nativeRpc';
 import { getChunks } from './rmarkdown';
 import { sessionTokens as tokens } from './sessionTokens';
+import { sessionEditorEnabled } from './sessionEditor';
 
 interface Call {
     name: string;
@@ -163,11 +164,16 @@ export class SessionSignatureHelpProvider implements vscode.SignatureHelpProvide
         position: vscode.Position,
         token: vscode.CancellationToken,
     ): Promise<vscode.SignatureHelp | undefined> {
-        if (!['r', 'rmd'].includes(document.languageId)) {
+        if (
+            !['r', 'rmd'].includes(document.languageId) ||
+            token.isCancellationRequested ||
+            document.isClosed ||
+            !sessionEditorEnabled()
+        ) {
             return;
         }
         const target = sessionForDocument(document.uri);
-        if (token.isCancellationRequested || !target || target.workspaceUnavailable) {
+        if (!target || target.workspaceUnavailable) {
             return;
         }
         let start = new vscode.Position(0, 0);
@@ -212,7 +218,8 @@ export class SessionSignatureHelpProvider implements vscode.SignatureHelpProvide
                 document.isClosed ||
                 document.version !== version ||
                 sessionForDocument(document.uri) !== target ||
-                target.workspaceUnavailable
+                target.workspaceUnavailable ||
+                !sessionEditorEnabled()
             ) {
                 return;
             }
