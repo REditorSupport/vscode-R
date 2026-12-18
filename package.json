@@ -635,6 +635,18 @@
         "enablement": "!r.webExtension"
       },
       {
+        "title": "Reindent Lines",
+        "category": "R",
+        "command": "r.reindentLines",
+        "enablement": "editorLangId == r && !editorReadonly"
+      },
+      {
+        "title": "Reindent Selected Lines",
+        "category": "R",
+        "command": "r.reindentSelectedLines",
+        "enablement": "editorLangId == r && !editorReadonly"
+      },
+      {
         "title": "Launch RStudio Addin",
         "category": "R",
         "command": "r.launchAddinPicker",
