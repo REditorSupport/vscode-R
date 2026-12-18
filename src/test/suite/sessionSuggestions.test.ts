@@ -9,6 +9,7 @@ suite('Session suggestions at the cursor', () => {
     let owner: session.Session;
     let cancellation: vscode.CancellationTokenSource;
     const provider = new LiveCompletionItemProvider();
+    const members = new LiveCompletionItemProvider('members');
     const elements = [
         { name: 'draw', type: 'closure', str: 'function' },
         { name: 'a b', type: 'double', str: 'numeric' },
@@ -40,7 +41,13 @@ suite('Session suggestions at the cursor', () => {
             language: 'r',
             content: code.replace('|', ''),
         });
-        return provider.provideCompletionItems(doc, doc.positionAt(offset), cancellation.token, {
+        const selected =
+            triggerCharacter === '$' ||
+            triggerCharacter === '@' ||
+            (!triggerCharacter && /[$@]/.test(code))
+                ? members
+                : provider;
+        return selected.provideCompletionItems(doc, doc.positionAt(offset), cancellation.token, {
             triggerKind: triggerCharacter
                 ? vscode.CompletionTriggerKind.TriggerCharacter
                 : vscode.CompletionTriggerKind.Invoke,
@@ -75,6 +82,34 @@ suite('Session suggestions at the cursor', () => {
         );
     });
 
+    test('handles manual and retriggered members without injecting session globals', async () => {
+        for (const code of ['obj$dr|aw', 'obj@dr|aw']) {
+            const items = await complete(code);
+            assert.deepStrictEqual(
+                items.map((item) => item.label),
+                elements.map((item) => item.name),
+            );
+            assert.deepStrictEqual(items[0].range, new vscode.Range(0, 4, 0, 8));
+        }
+    });
+    test('uses only the access chain to the left of a quoted partial member', async () => {
+        const request = sandbox.spy(owner, 'requester');
+        const items = await complete('f(`my value` $ a @ `b| c`)');
+        assert.strictEqual(items[0].label, 'draw');
+        assert.strictEqual(items[0].filterText, '`draw`');
+        assert.strictEqual(items[1].filterText, '`a b`');
+        sinon.assert.calledOnceWithExactly(request, {
+            method: 'completion',
+            params: { expr: '`my value`$a', trigger: '@' },
+        });
+    });
+    test('never requests members in a comment, string, namespace or call result', async () => {
+        const request = sandbox.spy(owner, 'requester');
+        for (const code of ['# x$|', '"x$|"', 'pkg::x$|', 'f()$|', 'x["a"]$|']) {
+            assert.deepStrictEqual(await complete(code, '$'), [], code);
+        }
+        sinon.assert.notCalled(request);
+    });
     test('does not use unavailable session data', async () => {
         owner.workspaceUnavailable = 'restarting';
         assert.deepStrictEqual(await complete('obj$|', '$'), []);

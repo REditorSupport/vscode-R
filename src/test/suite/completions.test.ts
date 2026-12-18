@@ -249,7 +249,7 @@ suite('Session hover and completion', () => {
             });
         });
         try {
-            const items = new LiveCompletionItemProvider().provideCompletionItems(
+            const items = new LiveCompletionItemProvider('members').provideCompletionItems(
                 document,
                 new vscode.Position(0, 2),
                 cancellation.token,
@@ -271,7 +271,7 @@ suite('Session hover and completion', () => {
     test('completion after a call result sends no request', async () => {
         const document = await openDocument();
         const token = new vscode.CancellationTokenSource().token;
-        const items = await new LiveCompletionItemProvider().provideCompletionItems(
+        const items = await new LiveCompletionItemProvider('members').provideCompletionItems(
             document,
             new vscode.Position(3, 4),
             token,

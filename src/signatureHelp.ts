@@ -2,70 +2,12 @@ import * as vscode from 'vscode';
 import { ensureSessionWorkspace, sessionForDocument } from './session';
 import { withRpcCancellation } from './nativeRpc';
 import { getChunks } from './rmarkdown';
+import { sessionTokens as tokens } from './sessionTokens';
 
-interface Token {
-    text: string;
-    start: number;
-    end: number;
-    name?: string;
-}
 interface Call {
     name: string;
     label: string;
     arguments: string[];
-}
-
-/** Only lexical structure is needed. Never evaluate a call or its default arguments. */
-function tokens(text: string): Token[] {
-    const result: Token[] = [];
-    for (let i = 0; i < text.length;) {
-        const start = i,
-            char = text[i];
-        if (/\s/.test(char)) {
-            i++;
-            continue;
-        }
-        if (char === '#') {
-            const end = text.indexOf('\n', i);
-            i = end < 0 ? text.length : end + 1;
-            continue;
-        }
-        const raw = /^[rR](["'])(-*)([([{])/.exec(text.slice(i));
-        if (raw) {
-            const closing = ')]}'['([{'.indexOf(raw[3])];
-            const delimiter = `${closing}${raw[2]}${raw[1]}`;
-            const end = text.indexOf(delimiter, i + raw[0].length);
-            i = end < 0 ? text.length : end + delimiter.length;
-        } else if ('"\'`'.includes(char)) {
-            i++;
-            while (i < text.length) {
-                if (text[i] === '\\') {
-                    i += 2;
-                } else if (text[i++] === char) {
-                    break;
-                }
-            }
-            if (char === '`' && text[i - 1] === '`') {
-                result.push({
-                    text: text.slice(start, i),
-                    start,
-                    end: i,
-                    name: text.slice(start + 1, i - 1).replace(/\\([\\`])/g, '$1'),
-                });
-                continue;
-            }
-        } else {
-            const name = /^[\p{L}_.][\p{L}\p{N}._]*/u.exec(text.slice(i))?.[0];
-            if (name) {
-                i += name.length;
-                result.push({ text: name, name, start, end: i });
-                continue;
-            }
-            i++;
-        }
-        result.push({ text: text.slice(start, i), start, end: i });
-    }
-    return result;
 }
 
 function openCall(text: string): Call | undefined {
