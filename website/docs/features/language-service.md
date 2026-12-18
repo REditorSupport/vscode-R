@@ -114,6 +114,23 @@ The R language server contributes the following features.
 The R language server provides global and scope-based autocompletion. You can
 scroll through the suggested signatures with the arrow keys.
 
+#### Member completion from a connected R session
+
+After `$` or `@`, a language extension's suggestions normally take priority
+over live members. If no higher-priority provider supplies suggestions,
+vscode-R can show names from the document's R session, marked `[session]`.
+These names describe the running object. A local binding or an assignment
+you have not run can make it different from the object in your script.
+
+If a column added in the console is missing from the list, place the cursor
+after `df$` or in the partial name and run **R: Complete from R Session**
+from the Command Palette. Pick a member to insert its name. This command
+queries the session directly, even when a language extension already
+provided other suggestions. It supports simple names and chains of `$` and
+`@` inside R code. It does not evaluate calls such as `make_data()$`.
+
+#### Global and scope-based completion
+
 Global autocompletion:
 
 ![Completion](https://user-images.githubusercontent.com/4662568/71432969-6fb3b200-2717-11ea-89a6-244cc7e38abf.gif)
