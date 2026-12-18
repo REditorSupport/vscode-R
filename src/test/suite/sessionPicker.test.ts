@@ -2,6 +2,7 @@ import * as assert from 'node:assert';
 import * as sinon from 'sinon';
 import * as vscode from 'vscode';
 import * as session from '../../session';
+import * as util from '../../util';
 import * as completions from '../../completions';
 import {
     acknowledgeEditorSelection,
@@ -103,6 +104,25 @@ suite('Complete from R Session', () => {
         await completions.completeFromSession();
         assert.strictEqual(editor.document.getText(), 'x$neSuffix');
     });
+    test('explicit member lookup remains available when automatic editor features are off', async () => {
+        sandbox.stub(util, 'config').returns({
+            get: (key: string) => key !== 'session.editorFeatures',
+        } as unknown as vscode.WorkspaceConfiguration);
+        select();
+        await completions.completeFromSession();
+        assert.strictEqual(editor.document.getText(), 'x$`new column`');
+    });
+
+    test('disabling global environment observation also disables the picker', async () => {
+        sandbox.stub(util, 'config').returns({
+            get: (key: string) => key !== 'session.watchGlobalEnvironment',
+        } as unknown as vscode.WorkspaceConfiguration);
+        select();
+        await completions.completeFromSession();
+        assert.strictEqual(editor.document.getText(), 'x$neSuffix');
+        sinon.assert.notCalled(session.sessionForDocument as sinon.SinonStub);
+    });
+
     test('cancelling the picker leaves the document unchanged', async () => {
         sandbox.stub(vscode.window, 'showQuickPick').resolves(undefined);
         await completions.completeFromSession();

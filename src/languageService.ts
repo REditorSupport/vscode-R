@@ -35,7 +35,6 @@ import {
 import { extensionContext } from './extension';
 import { CommonOptions } from 'child_process';
 import { boundSessionForDocument, onDidBindSessionDocument, Session } from './session';
-import { SessionSignatureHelpProvider } from './signatureHelp';
 import { completionMiddleware } from './completionMiddleware';
 import { connectTcpLanguageServer } from './languageServerTransport';
 import { CancellableLanguageClient } from './languageServerClient';
@@ -68,7 +67,6 @@ export class LanguageService implements Disposable {
     private readonly config: WorkspaceConfiguration;
     private readonly outputChannel: LogOutputChannel;
     private readonly pathWarnings = new Set<string>();
-    private readonly sessionSignatures = new SessionSignatureHelpProvider();
     private readonly documentStarts = new Map<string, { owner?: ClientOwner; supersede(): void }>();
     private readonly clientUpdates = new Map<string, Promise<void>>();
     private readonly listeners: Disposable[] = [];
@@ -402,14 +400,6 @@ export class LanguageService implements Disposable {
             },
             middleware: {
                 ...completionMiddleware,
-                provideSignatureHelp: async (document, position, context, token, next) => {
-                    const result = await next(document, position, context, token);
-                    // An empty LSP result still suppresses other VS Code providers.
-                    // Preserve source/package signatures, then consult this session.
-                    return result?.signatures.length
-                        ? result
-                        : this.sessionSignatures.provideSignatureHelp(document, position, token);
-                },
                 didChange: (event, next) => {
                     if (
                         event.document.uri.scheme === 'vscode-interactive-input' &&

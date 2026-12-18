@@ -15,8 +15,11 @@ and the options for the language server's formatter and linter that are detailed
 - `r.source.encoding`: an optional encoding to pass to R when executing the file
 - `r.source.focus`: keeping focus when running (editor or terminal)
 - `r.sessionWatcher`: enable R session watcher
-- `r.session.watchGlobalEnvironment`: watch the global environment to provide
-  hover, autocompletions, and workspace viewer information
+- `r.session.watchGlobalEnvironment` controls the global environment tree
+  and live editor features, including **R: Complete from R Session**.
+- `r.session.editorFeatures` controls automatic session suggestions,
+  hover and fallback signature help. The Workspace viewer and explicit
+  completion command remain available when this setting is off.
 - `r.session.emulateRStudioAPI`: emulate the RStudio API for addin support and
   other {rstudioapi} calls
 - `r.session.viewers.viewColumn`: which view column should R-related webviews be
