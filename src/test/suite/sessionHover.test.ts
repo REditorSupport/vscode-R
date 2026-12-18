@@ -4,9 +4,7 @@ import * as vscode from 'vscode';
 import * as session from '../../session';
 import * as util from '../../util';
 import { HoverProvider, LiveCompletionItemProvider } from '../../completions';
-import { CancellableLanguageClient } from '../../languageServerClient';
-import { LanguageService } from '../../languageService';
-import { mockExtensionContext } from '../common/mockvscode';
+import { completionMiddleware } from '../../completionMiddleware';
 import { SessionSignatureHelpProvider } from '../../signatureHelp';
 
 suite('Independent R session editor providers', () => {
@@ -105,37 +103,26 @@ suite('Independent R session editor providers', () => {
 
     test('empty signatures yield to the editor without consulting the session inside the client', async () => {
         const document = await open('draw(');
-        mockExtensionContext(__dirname, sandbox);
-        sandbox.stub(util, 'resolveRPath').resolves({});
-        sandbox.stub(CancellableLanguageClient.prototype, 'start').resolves();
-        const service = new LanguageService();
-        try {
-            await service['startup'];
-            const client = service['clients'].get('global');
-            const provide = client?.middleware.provideSignatureHelp;
-            assert.ok(provide);
-            const invoke = (result: vscode.SignatureHelp) =>
-                provide(
-                    document,
-                    new vscode.Position(0, 5),
-                    {
-                        triggerKind: vscode.SignatureHelpTriggerKind.Invoke,
-                        triggerCharacter: undefined,
-                        activeSignatureHelp: undefined,
-                        isRetrigger: false,
-                    },
-                    token.token,
-                    () => result,
-                );
-            const source = new vscode.SignatureHelp();
-            source.signatures = [new vscode.SignatureInformation('draw(x)')];
-            assert.strictEqual(await invoke(source), source);
-            assert.strictEqual(await invoke(new vscode.SignatureHelp()), undefined);
-            sinon.assert.notCalled(session.sessionForDocument as sinon.SinonStub);
-        } finally {
-            await service.dispose();
-            service['outputChannel'].dispose();
-        }
+        const provide = completionMiddleware.provideSignatureHelp;
+        assert.ok(provide);
+        const invoke = (result: vscode.SignatureHelp) =>
+            provide(
+                document,
+                new vscode.Position(0, 5),
+                {
+                    triggerKind: vscode.SignatureHelpTriggerKind.Invoke,
+                    triggerCharacter: undefined,
+                    activeSignatureHelp: undefined,
+                    isRetrigger: false,
+                },
+                token.token,
+                () => result,
+            );
+        const source = new vscode.SignatureHelp();
+        source.signatures = [new vscode.SignatureInformation('draw(x)')];
+        assert.strictEqual(await invoke(source), source);
+        assert.strictEqual(await invoke(new vscode.SignatureHelp()), undefined);
+        sinon.assert.notCalled(session.sessionForDocument as sinon.SinonStub);
     });
 
     for (const setting of ['session.watchGlobalEnvironment', 'session.editorFeatures']) {
