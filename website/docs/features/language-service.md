@@ -129,6 +129,19 @@ queries the session directly, even when a language extension already
 provided other suggestions. It supports simple names and chains of `$` and
 `@` inside R code. It does not evaluate calls such as `make_data()$`.
 
+#### Other live editor features
+
+A hover labeled **R session** describes the observed object. It may appear
+alongside documentation from any language extension. Signature help can
+fall back to cached function arguments when higher-priority providers
+have no answer.
+
+Turn off `r.session.editorFeatures` to keep the Workspace viewer and explicit
+member picker without automatic session suggestions, hovers or signatures.
+This is independent of `r.lsp.enabled`, which controls the bundled language
+client. Turn off `r.session.watchGlobalEnvironment` to disable both live
+editor features and the global environment tree.
+
 #### Global and scope-based completion
 
 Global autocompletion:

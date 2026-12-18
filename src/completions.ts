@@ -2,6 +2,7 @@
 import * as vscode from 'vscode';
 
 import * as session from './session';
+import { sessionEditorEnabled } from './sessionEditor';
 import { sessionPath, sessionTokens } from './sessionTokens';
 import { PipelineSourceCache } from './pipelineCompletion';
 import { withRpcCancellation } from './nativeRpc';
@@ -112,61 +113,67 @@ export class HoverProvider implements vscode.HoverProvider {
         position: vscode.Position,
         token?: vscode.CancellationToken,
     ): Promise<vscode.Hover | null> {
-        if (token?.isCancellationRequested) {
+        if (token?.isCancellationRequested || document.isClosed || !sessionEditorEnabled()) {
             return null;
         }
-        const version = document.version;
         const target = session.sessionForDocument(document.uri);
-        if (!target?.workspaceData?.globalenv) {
+        if (!target?.workspaceData?.globalenv || target.workspaceUnavailable) {
             return null;
         }
-
-        if (document.languageId === 'rmd') {
-            const chunks = getChunks(document);
-            const chunk = chunks.find(
-                (chunk) =>
-                    chunk.language === 'r' &&
-                    chunk.startLine < position.line &&
-                    chunk.endLine > position.line,
+        const startLine = rStartLine(document, position);
+        if (startLine === undefined) {
+            return null;
+        }
+        // Inspect only a name or a chain of names ending at the hovered token.
+        // A suffix of a qualified name or a call could refer to an unrelated global.
+        const start = new vscode.Position(startLine, 0);
+        const base = document.offsetAt(start);
+        const end = document.lineAt(position).range.end;
+        if (document.offsetAt(end) - base > 200_000) {
+            return null;
+        }
+        const text = document.getText(new vscode.Range(start, end));
+        const cursor = document.offsetAt(position) - base;
+        const tokens = sessionTokens(text, cursor);
+        const word = tokens.at(-1);
+        if (!word?.name || word.end < cursor || /^\s*::/.test(text.slice(word.end))) {
+            return null;
+        }
+        const path = sessionPath(tokens);
+        if (!path) {
+            return null;
+        }
+        const { symbol, expression } = path;
+        const range = new vscode.Range(
+            document.positionAt(base + path.start),
+            document.positionAt(base + word.end),
+        );
+        const hover = (summary: string) =>
+            new vscode.Hover(
+                new vscode.MarkdownString('**R session**\n\n').appendCodeblock(summary, 'r'),
+                range,
             );
-            if (!chunk) {
-                return null;
-            }
-        }
+        const version = document.version;
+        const current = () =>
+            !token?.isCancellationRequested &&
+            !document.isClosed &&
+            document.version === version &&
+            !target.workspaceUnavailable &&
+            sessionEditorEnabled() &&
+            session.sessionForDocument(document.uri) === target;
 
-        let hoverRange = document.getWordRangeAtPosition(position);
-        if (!hoverRange || target.workspaceUnavailable) {
-            return null;
-        }
-        let hoverText = null;
-
-        const symbol = document.getText(hoverRange);
-        const prefix = document
-            .lineAt(position.line)
-            .text.slice(0, hoverRange.start.character)
-            .trimEnd();
-        // Workspace snapshots already contain simple-symbol summaries and function
-        // formals. Use those while R is busy, and avoid an IPC round trip on every hover.
-        const functionHover = (): vscode.Hover | undefined => {
-            const cached = /[$@:]/.test(prefix.slice(-1))
-                ? undefined
-                : target.workspaceData.globalenv[symbol];
-            if (cached && ['closure', 'builtin'].includes(cached.type)) {
-                return new vscode.Hover(
-                    new vscode.MarkdownString().appendCodeblock(cached.str, 'r'),
-                    hoverRange,
-                );
+        // The workspace already has function formals, even when R is busy.
+        const functionHover = () => {
+            const value = symbol && target.workspaceData.globalenv[symbol];
+            if (value && ['closure', 'builtin'].includes(value.type)) {
+                return hover(value.str);
             }
         };
         const immediate = functionHover();
         if (immediate) {
             return immediate;
         }
-        if (
-            !(await ensureWorkspace(target, token)) ||
-            document.version !== version ||
-            session.sessionForDocument(document.uri) !== target
-        ) {
+        if (!(await ensureWorkspace(target, token)) || !current()) {
             return null;
         }
         const refreshed = functionHover();
@@ -174,48 +181,23 @@ export class HoverProvider implements vscode.HoverProvider {
             return refreshed;
         }
 
-        if (session.globalPipePath || target.requester) {
-            const exprRegex = /([a-zA-Z0-9._$@ ])+(?<![@$])/;
-            hoverRange = document
-                .getWordRangeAtPosition(position, exprRegex)
-                ?.with({ end: hoverRange?.end });
-            if (!hoverRange) {
-                return null;
-            }
-            const expr = document.getText(hoverRange);
-            const response = (await cancellableSessionRequest(
-                {
-                    method: 'hover',
-                    params: { expr: expr },
-                },
-                target,
-                token,
-            )) as { str: string };
-
-            if (
-                token?.isCancellationRequested ||
-                document.version !== version ||
-                session.sessionForDocument(document.uri) !== target
-            ) {
-                return null;
-            }
-            if (response) {
-                hoverText = response.str;
-            }
-        } else {
-            const symbol = document.getText(hoverRange);
-            const str = target.workspaceData.globalenv[symbol]?.str;
-
-            if (str) {
-                hoverText = str;
-            }
+        const snapshot = target.workspaceData;
+        const revision = snapshot.revision;
+        if (!session.globalPipePath && !target.requester) {
+            const summary = symbol && snapshot.globalenv[symbol]?.str;
+            return summary ? hover(summary) : null;
         }
-
-        if (hoverText) {
-            return new vscode.Hover(`\`\`\`\n${hoverText}\n\`\`\``, hoverRange);
-        }
-
-        return null;
+        const response = (await cancellableSessionRequest(
+            { method: 'hover', params: { expr: expression } },
+            target,
+            token,
+        )) as { str: string } | undefined;
+        return response?.str &&
+            current() &&
+            (revision !== undefined || target.workspaceData === snapshot) &&
+            target.workspaceData.revision === revision
+            ? hover(response.str)
+            : null;
     }
 }
 
@@ -457,7 +439,7 @@ export function registerSessionCompletionProviders(): vscode.Disposable {
 
 export async function completeFromSession(): Promise<void> {
     const editor = vscode.window.activeTextEditor;
-    if (!editor) {
+    if (!editor || !config().get<boolean>('session.watchGlobalEnvironment', true)) {
         return;
     }
     const { document, selection } = editor;
@@ -526,7 +508,7 @@ export class LiveCompletionItemProvider implements vscode.CompletionItemProvider
         completionContext: vscode.CompletionContext,
     ): Promise<vscode.CompletionItem[]> {
         const items: vscode.CompletionItem[] = [];
-        if (token.isCancellationRequested || document.isClosed) {
+        if (token.isCancellationRequested || document.isClosed || !sessionEditorEnabled()) {
             return items;
         }
         const trigger = completionContext.triggerCharacter;
@@ -541,7 +523,8 @@ export class LiveCompletionItemProvider implements vscode.CompletionItemProvider
         if (!trigger || memberTrigger) {
             const access = memberAccess(document, position, codeStartLine);
             if (this.mode === 'members') {
-                return access ? ((await readMembers(document, access, token))?.items ?? []) : [];
+                const result = access && (await readMembers(document, access, token));
+                return result && sessionEditorEnabled() ? result.items : [];
             }
             // Manual and incomplete-list retriggers have no trigger character.
             // Globals would suppress the lower-priority member fallback here.
@@ -617,6 +600,7 @@ export class LiveCompletionItemProvider implements vscode.CompletionItemProvider
             item.range = range;
         }
         return token.isCancellationRequested ||
+            !sessionEditorEnabled() ||
             document.isClosed ||
             activeSession.workspaceUnavailable ||
             activeSession.workspaceData.revision !== revision ||

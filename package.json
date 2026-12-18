@@ -306,7 +306,7 @@
         "title": "Complete from R Session",
         "category": "R",
         "command": "r.completeFromSession",
-        "enablement": "!r.webExtension && (editorLangId == r || editorLangId == rmd)"
+        "enablement": "!r.webExtension && config.r.session.watchGlobalEnvironment && (editorLangId == r || editorLangId == rmd)"
       },
       {
         "title": "Run Source",
@@ -2240,7 +2240,12 @@
         "r.session.watchGlobalEnvironment": {
           "type": "boolean",
           "default": true,
-          "markdownDescription": "Watch the global environment to provide hover, autocompletions, and workspace viewer information. Requires `#r.sessionWatcher#` to be set to `true`."
+          "markdownDescription": "Show the global environment in the Workspace viewer and enable live editor assistance, including the explicit session completion command."
+        },
+        "r.session.editorFeatures": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Use the connected R session for automatic completion, hover and fallback signature help. Turn this off to keep the Workspace viewer and **R: Complete from R Session** without automatic live suggestions. Requires `#r.session.watchGlobalEnvironment#`."
         },
         "r.session.emulateRStudioAPI": {
           "type": "boolean",
