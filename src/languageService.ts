@@ -400,12 +400,6 @@ export class LanguageService implements Disposable {
             },
             middleware: {
                 ...completionMiddleware,
-                provideSignatureHelp: async (document, position, context, token, next) => {
-                    const result = await next(document, position, context, token);
-                    // VS Code stops at any truthy result. Let the next provider
-                    // answer when the server returns an empty signature list.
-                    return result?.signatures.length ? result : undefined;
-                },
                 didChange: (event, next) => {
                     if (
                         event.document.uri.scheme === 'vscode-interactive-input' &&
