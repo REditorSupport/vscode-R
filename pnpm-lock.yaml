@@ -4,9 +4,6 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
-overrides:
-  mocha>serialize-javascript: ^7.0.5
-
 importers:
 
   .:
