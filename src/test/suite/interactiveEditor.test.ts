@@ -3268,6 +3268,19 @@ cat("\n")`;
         }
     });
 
+    async function focusInteractiveInput(notebook: vscode.NotebookDocument): Promise<void> {
+        const { inputUri } = await vscode.commands.executeCommand<{ inputUri: vscode.Uri }>(
+            'interactive.open',
+            { preserveFocus: false },
+            notebook.uri,
+        );
+        await vscode.commands.executeCommand('interactive.input.focus');
+        await until(
+            () => vscode.window.activeTextEditor?.document.uri.toString() === inputUri.toString(),
+            `Expected focus on the Interactive input for ${notebook.uri.toString()}`,
+        );
+    }
+
     test('New Persistent Interactive Session focuses its own input and preserves the previous session draft', async function () {
         if (process.platform === 'win32') {
             this.skip();
@@ -3281,17 +3294,7 @@ cat("\n")`;
             (doc) => doc.metadata.rSessionId === manifests[0].id,
         );
         assert.ok(original);
-        const originalResult = await vscode.commands.executeCommand<{ inputUri: vscode.Uri }>(
-            'interactive.open',
-            { preserveFocus: false },
-            original.uri,
-        );
-        await vscode.commands.executeCommand('interactive.input.focus');
-        await until(
-            () =>
-                vscode.window.activeTextEditor?.document.uri.toString() ===
-                originalResult.inputUri.toString(),
-        );
+        await focusInteractiveInput(original);
         const originalInput = vscode.window.activeTextEditor?.document;
         assert.strictEqual(originalInput?.uri.scheme, 'vscode-interactive-input');
         assert.ok(originalInput);
@@ -3510,27 +3513,31 @@ cat("\n")`;
     }
 
     test('exports R-formatted numeric labels to HTML and retains raw numbers in saved notebooks', async () => {
+        await vscode.commands.executeCommand('r.interactive.open', manifests[0]);
         const notebook = vscode.workspace.notebookDocuments.find(
             (doc) => doc.metadata.rSessionId === manifests[0].id,
         );
         assert.ok(notebook);
+        // Run Selection follows the focused document's binding, which can still
+        // belong to another session after r.interactive.open preserves focus.
+        await focusInteractiveInput(notebook);
+        const index = notebook.cellCount;
+        const submitted = await vscode.commands.executeCommand(
+            'r.runSelection',
+            'options(digits=7, scipen=0); data.frame(price_per_carat=c(326/0.23, 326/0.21, 1400))',
+        );
+        assert.strictEqual(submitted, true);
+        await until(
+            () =>
+                notebook.cellCount > index &&
+                notebook.cellAt(index).executionSummary?.success === true,
+        );
         const errors = sinon.stub(vscode.window, 'showErrorMessage').resolves(undefined);
         const saved = sinon.stub(vscode.window, 'showSaveDialog');
         const format = sinon
             .stub(vscode.window, 'showQuickPick')
             .resolves({ label: 'HTML report', format: 'html' } as vscode.QuickPickItem);
         try {
-            await vscode.commands.executeCommand('r.interactive.open', manifests[0]);
-            const index = notebook.cellCount;
-            await vscode.commands.executeCommand(
-                'r.runSelection',
-                'options(digits=7, scipen=0); data.frame(price_per_carat=c(326/0.23, 326/0.21, 1400))',
-            );
-            await until(
-                () =>
-                    notebook.cellCount > index &&
-                    notebook.cellAt(index).executionSummary?.success === true,
-            );
             const htmlFile = path.join(root, 'numeric.html');
             saved.resolves(vscode.Uri.file(htmlFile));
             await vscode.commands.executeCommand('r.interactive.export', notebook.uri);
