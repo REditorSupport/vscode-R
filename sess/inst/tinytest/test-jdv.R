@@ -197,7 +197,15 @@ local({
   }
   # Leave the pre-attach pipe under the fixture's ownership.
   runtime$con <- NULL
-  expect_true(env$connect(endpoint, use_rstudioapi = FALSE, plot_backend = "standard"))
+  # A relative TMPDIR is resolved at attach, even if R changes directories before View().
+  env$tempdir <- function() {
+    "relative-tmp"
+  }
+  local({
+    previous <- setwd(tempdir())
+    on.exit(setwd(previous))
+    expect_true(env$connect(endpoint, use_rstudioapi = FALSE, plot_backend = "standard"))
+  })
   expect_identical(runtime$attach_jdv$address, address)
 
   # Explicit View() shows a primitive's signature without opening a jdv tree.
@@ -207,6 +215,10 @@ local({
   expect_length(previews, 1L)
   if (length(previews)) {
     file <- previews[[1L]]$params$file
+    expect_identical(
+      dirname(file),
+      normalizePath(file.path(tempdir(), "relative-tmp", "sess"), "/")
+    )
     expect_true(endsWith(file, ".R"))
     expect_match(readLines(file), 'function.*\\.Primitive\\("sum"\\)')
     expect_identical(previews[[1L]]$params$address, address)

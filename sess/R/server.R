@@ -68,8 +68,10 @@ connect <- function(
   .sess_env$pending_responses <- list()
   .sess_env$read_buffer <- ""
 
-  .sess_env$tempdir <- file.path(tempdir(), "sess")
-  dir.create(.sess_env$tempdir, showWarnings = FALSE, recursive = TRUE)
+  # TMPDIR can be relative. Anchor session files before R changes its working directory.
+  session_dir <- file.path(tempdir(), "sess")
+  dir.create(session_dir, showWarnings = FALSE, recursive = TRUE)
+  .sess_env$tempdir <- normalizePath(session_dir, "/", mustWork = TRUE)
 
   .sess_env$latest_plot_path <- file.path(.sess_env$tempdir, "sess_plot.png")
 
