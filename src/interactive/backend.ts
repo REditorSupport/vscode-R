@@ -1,3 +1,4 @@
+import type { HtmlBundle } from './htmlBundle';
 import type { AgentSettings, Submission } from './protocol';
 
 export type BackendOwnership = 'managed' | 'adopted';
@@ -24,7 +25,8 @@ export const SOCKET_INSPECTION_METHODS = [
 ] as const;
 export type InspectionMethod =
     | (typeof INSPECTION_METHODS)[number]
-    | (typeof SOCKET_INSPECTION_METHODS)[number];
+    | (typeof SOCKET_INSPECTION_METHODS)[number]
+    | 'webr_handle_open';
 /** Inspections that can open a jdv viewer at R's current route. */
 export const VIEWER_OPENING_METHODS: ReadonlySet<InspectionMethod> = new Set([
     'workspace_view',
@@ -46,6 +48,15 @@ export interface InspectionRequest {
     /** Whether a viewer open that waited may still run, checked before it is sent. */
     current?: () => boolean;
 }
+/** Live controls attached to a retained table or list never take an R expression. */
+export function isViewerInspection(request: InspectionRequest): boolean {
+    return (
+        typeof request.params.handle_id === 'string' &&
+        request.params.handle_id.length > 0 &&
+        ['jdv_handle_request', 'jdv_handle_close', 'webr_handle_open'].includes(request.method)
+    );
+}
+
 export interface InputReply {
     value: string;
 }
@@ -68,6 +79,7 @@ export type BackendEvent = (
     | { type: 'finished'; state: 'success' | 'error' | 'interrupted' }
     | { type: 'stream'; text: string; channel: string; external?: boolean }
     | { type: 'condition' | 'input' | 'display'; data: Record<string, unknown> }
+    | { type: 'widget'; files: HtmlBundle }
     | { type: 'workspaceChanged' }
     | { type: 'notification'; method: string; params: Record<string, unknown> }
     | { type: 'clientRequest'; id: string; method: string; params: unknown }
@@ -137,7 +149,8 @@ export function inspectionMethod(value: unknown): InspectionMethod {
     if (
         typeof value !== 'string' ||
         (!(INSPECTION_METHODS as readonly string[]).includes(value) &&
-            !(SOCKET_INSPECTION_METHODS as readonly string[]).includes(value))
+            !(SOCKET_INSPECTION_METHODS as readonly string[]).includes(value) &&
+            value !== 'webr_handle_open')
     ) {
         throw new Error('Unsupported inspection method');
     }

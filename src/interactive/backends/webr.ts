@@ -1,5 +1,5 @@
 import { WebRConsole, WebRConsoleEvent } from '../../webr/console';
-import { BackendEvent, DispatchNotSentError, SessionBackend } from '../backend';
+import { BackendEvent, DispatchNotSentError, InspectionRequest, SessionBackend } from '../backend';
 import type { AgentSettings, Submission } from '../protocol';
 
 /** An R runtime managed by the session agent's Node process. */
@@ -9,8 +9,9 @@ export class WebRBackend implements SessionBackend {
         streaming: true,
         stdin: true,
         debugger: false,
-        tables: false,
-        html: false,
+        tables: true,
+        viewerInspection: true,
+        html: true,
         inspection: false,
         inspectionDeadline: false,
         interrupt: true,
@@ -21,6 +22,7 @@ export class WebRBackend implements SessionBackend {
     private readonly listeners = new Set<(event: BackendEvent) => void>();
     private console?: WebRConsole;
     private current?: string;
+    private readonly pendingViewers: Record<string, unknown>[] = [];
     private inputId = 0;
     private stopped = false;
 
@@ -95,6 +97,19 @@ export class WebRBackend implements SessionBackend {
                     data: { inputId: ++this.inputId, prompt: event.prompt },
                 });
                 break;
+            case 'viewer':
+                this.pendingViewers.push(event.data);
+                // The worker retains at most 64 handles.
+                if (this.pendingViewers.length > 64) {
+                    this.pendingViewers.shift();
+                }
+                break;
+            case 'display':
+                this.emit({ ...event, executionId });
+                break;
+            case 'widget':
+                this.emit({ type: 'widget', files: event.files, executionId });
+                break;
             case 'plot':
                 this.emit({
                     type: 'display',
@@ -132,9 +147,14 @@ export class WebRBackend implements SessionBackend {
                         this.current = undefined;
                         if (!this.stopped) {
                             this.emit({ type: 'finished', executionId: submission.id, state });
+                            // Open panels after R returns to the prompt so their first requests can run.
+                            for (const params of this.pendingViewers.splice(0)) {
+                                this.emit({ type: 'notification', method: 'webR/view', params });
+                            }
                         }
                     },
                     (error: unknown) => {
+                        this.pendingViewers.length = 0;
                         this.current = undefined;
                         if (!submitted) {
                             reject(new DispatchNotSentError(String(error)));
@@ -150,8 +170,11 @@ export class WebRBackend implements SessionBackend {
         });
     }
 
-    inspect(): Promise<never> {
-        return Promise.reject(new Error('Object inspection is unavailable for webR Interactive.'));
+    inspect(request: InspectionRequest): Promise<unknown> {
+        if (!this.console || this.stopped) {
+            return Promise.reject(new Error('webR session is closed.'));
+        }
+        return this.console.inspect(request.method, request.params);
     }
 
     replyInput(reply: { value: string }): Promise<void> {

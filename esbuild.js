@@ -30,6 +30,13 @@ function copyResources() {
         }
     }
     fs.copyFileSync(path.join(__dirname, 'node_modules/webr/LICENSE.md'), path.join(destDir, 'webr-LICENSE.md'));
+    const viewerLibrary = fs.readFileSync(path.join(__dirname, 'src/webr/resources/viewer-jsonlite.tgz'));
+    fs.writeFileSync(path.join(destDir, 'webr-viewer-jsonlite.json'), JSON.stringify(viewerLibrary.toString('base64')));
+    const jdv = fs.readFileSync(path.join(__dirname, 'src/webr/resources/viewer-jdv.tgz'));
+    fs.writeFileSync(path.join(destDir, 'webr-viewer-jdv.json'), JSON.stringify(jdv.toString('base64')));
+    const viewerSource = fs.readFileSync(path.join(__dirname, 'sess/R/interactive_viewers.R'), 'utf8')
+        .replaceAll('jdv::', 'vscodeRjdv::');
+    fs.writeFileSync(path.join(destDir, 'webr-viewers.json'), JSON.stringify(viewerSource));
     console.log('Resources copied.');
 }
 
