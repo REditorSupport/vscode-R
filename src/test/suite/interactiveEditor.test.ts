@@ -5511,6 +5511,11 @@ par(mfrow=c(1,1))`,
                     .update(limitSettings[index], value, vscode.ConfigurationTarget.Global);
             }
             confirmation.resetHistory();
+            // Starting the replacement process can also offer to install jdv.
+            confirmation.resolves(undefined);
+            const restartPrompt = confirmation
+                .withArgs(sinon.match(/^Restart R session/))
+                .resolves('Restart Session' as unknown as vscode.MessageItem);
             errors.resetHistory();
             await restartPhase('coalesced restart', () =>
                 Promise.all([
@@ -5518,7 +5523,7 @@ par(mfrow=c(1,1))`,
                     vscode.commands.executeCommand('r.interactive.restart', notebook.uri),
                 ]),
             );
-            sinon.assert.calledOnce(confirmation);
+            sinon.assert.calledOnce(restartPrompt);
             sinon.assert.notCalled(interactiveErrors);
             sinon.assert.notCalled(kernels);
             assertNodeLaunched(override.log);
