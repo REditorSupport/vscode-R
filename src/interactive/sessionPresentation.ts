@@ -23,6 +23,21 @@ export function sessionProcessLabel(manifest: SessionManifest, pending = 'starti
         : `PID ${manifest.rPid ?? pending}`;
 }
 
+const providers = {
+    r: { short: 'plain', title: 'R', name: 'Plain R' },
+    arf: { short: 'arf', title: 'arf', name: 'Headless arf' },
+    'arf-existing': { short: 'arf (attached)', title: 'arf (attached)', name: 'Attached arf' },
+    webr: { short: 'webR', title: 'webR', name: 'webR' },
+};
+
+export function sessionProviderLabel(manifest: Pick<SessionManifest, 'provider'>): string {
+    return providers[manifest.provider].title;
+}
+
+export function sessionTitle(manifest: Pick<SessionManifest, 'provider' | 'label'>): string {
+    return sessionProviderLabel(manifest) + ': ' + manifest.label;
+}
+
 /** Public session details; never include connection credentials. */
 export function sessionPresentation(
     manifest: SessionManifest,
@@ -40,19 +55,14 @@ export function sessionPresentation(
             : manifest.status === 'input'
               ? 'waiting for input'
               : manifest.status;
-    const provider = {
-        r: { short: 'plain', name: 'Plain R' },
-        arf: { short: 'arf', name: 'Headless arf' },
-        'arf-existing': { short: 'arf (attached)', name: 'Attached arf' },
-        webr: { short: 'webR', name: 'webR' },
-    }[manifest.provider];
+    const provider = providers[manifest.provider];
     const version = manifest.rVersion?.match(/^R version (\S+)/)?.[1];
     const supervision =
         manifest.supervision === 'detached' ? 'Independent process' : manifest.supervision;
     const age = sessionAge(manifest);
     return {
         state,
-        label: `R: ${manifest.label} · ${state}`,
+        label: `${sessionTitle(manifest)} · ${state}`,
         // Description is inline (and doubles as the native button tooltip); detail
         // gets a second picker row. Neither supports arbitrary multiline content.
         description: `${version ? `R ${version}` : 'R'} · ${provider.short} · ${sessionProcessLabel(manifest, 'pending')}${age ? ` · ${age}` : ''}${connected && !control ? ' · observing' : ''}`,

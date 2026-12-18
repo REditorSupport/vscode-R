@@ -1,3 +1,5 @@
+import { WebRFileError } from '../webr/filesystem';
+import { WebRFileRequests } from './webRFiles';
 import * as net from 'net';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -70,6 +72,10 @@ export class SessionAgent {
     // Retain the last successful write only while the backend is starting.
     private startupManifest: string | undefined = '';
     private backend: SessionBackend;
+    private readonly fileRequests = new WebRFileRequests();
+    private fileQueue = Promise.resolve();
+    private fileOperations = 0;
+    private fileLeaseRevision = 0;
     private unsubscribe: () => void;
     private servers: net.Server[] = [];
     private frontendRequests = new Map<number, string>();
@@ -406,6 +412,7 @@ export class SessionAgent {
         socket.on('close', () => {
             clearTimeout(authTimer);
             this.clients.delete(client);
+            this.fileRequests.disconnect(client);
             if (this.lease?.jdv?.socket === socket) {
                 this.lease.jdv = undefined;
                 this.publishLease();
@@ -442,11 +449,23 @@ export class SessionAgent {
         }
     }
 
+    // Queued file operations and paged uploads belong to a continuous controller
+    // lease. Renewing that lease or changing its jdv listener preserves both.
+    private invalidateFileLease(owner?: string): void {
+        this.fileLeaseRevision++;
+        for (const client of this.clients) {
+            if (client.authenticated && client.id === owner) {
+                this.fileRequests.disconnect(client);
+            }
+        }
+    }
+
     private renewLease(): void {
         const lease = this.lease!;
         lease.until = Date.now() + 60000;
         clearTimeout(this.leaseTimer);
         this.leaseTimer = setTimeout(() => {
+            this.invalidateFileLease(lease.client);
             this.lease = undefined;
             this.publishLease(lease.client);
         }, 60000);
@@ -517,6 +536,9 @@ export class SessionAgent {
                         throw new Error('Invalid jdv listener address');
                     }
                     const sameWindow = previous?.client === client.id;
+                    if (!sameWindow || previous.until < Date.now()) {
+                        this.invalidateFileLease(previous?.client);
+                    }
                     this.lease = {
                         client: client.id,
                         until: 0,
@@ -779,6 +801,66 @@ export class SessionAgent {
                 });
                 break;
             }
+            case 'webRFiles': {
+                const files = this.backend.webRFiles;
+                if (
+                    !files ||
+                    !this.backendReady ||
+                    this.stopping ||
+                    this.stopped ||
+                    this.current ||
+                    this.fileOperations >= 32
+                ) {
+                    throw new WebRFileError(
+                        'Unavailable',
+                        'The webR session is busy, closed, or does not support files.',
+                    );
+                }
+                this.fileOperations++;
+                const leaseRevision = this.fileLeaseRevision;
+                const operation = this.fileQueue.then(() => {
+                    if (
+                        !this.clients.has(client) ||
+                        !this.backendReady ||
+                        this.stopping ||
+                        this.stopped
+                    ) {
+                        throw new WebRFileError('Unavailable', 'The webR session is unavailable.');
+                    }
+                    return this.fileRequests.handle(client, files, params, () => {
+                        if (!this.clients.has(client)) {
+                            throw new WebRFileError('Unavailable', 'The client disconnected.');
+                        }
+                        if (leaseRevision !== this.fileLeaseRevision) {
+                            throw new WebRFileError(
+                                'NoPermissions',
+                                'Control changed during the webR file operation.',
+                            );
+                        }
+                        try {
+                            this.requireControl(client);
+                        } catch {
+                            throw new WebRFileError(
+                                'NoPermissions',
+                                'Take control of the session to change its files.',
+                            );
+                        }
+                    });
+                });
+                this.fileQueue = operation.then(
+                    () => {},
+                    () => {},
+                );
+                try {
+                    result = await operation;
+                } finally {
+                    this.fileOperations--;
+                    if (!this.fileOperations) {
+                        void this.pump();
+                    }
+                }
+                break;
+            }
             case 'asset': {
                 result = this.assets.read(String(params.id), 2 * 1024 * 1024).toString('base64');
                 break;
@@ -834,6 +916,7 @@ export class SessionAgent {
             case 'detach':
                 client.subscribed = false;
                 if (this.lease?.client === client.id) {
+                    this.invalidateFileLease(client.id);
                     this.lease = undefined;
                     clearTimeout(this.leaseTimer);
                     this.publishLease(client.id);
@@ -1197,6 +1280,7 @@ export class SessionAgent {
             this.dispatching ||
             this.closingHandles ||
             this.redispatchTimer ||
+            this.fileOperations ||
             this.current ||
             this.manifest.status === 'exited' ||
             this.manifest.status === 'unknown'
