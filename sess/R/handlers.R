@@ -114,6 +114,22 @@ get_workspace_data <- function(revision = NULL) {
       length = obj_length,
       str = if (!is.null(obj_dim)) {
         paste0(first_class, ": ", paste(obj_dim, collapse = " x "))
+      } else if (
+        obj_type == "environment" && inherits(obj, "Dataset") && inherits(obj, "ArrowObject")
+      ) {
+        # The schema supplies the column count. Asking for rows can scan the dataset.
+        count <- tryCatch(obj$num_cols, error = function(e) NULL)
+        if (
+          is.numeric(count) &&
+            length(count) == 1L &&
+            is.finite(count) &&
+            count >= 0 &&
+            count == floor(count)
+        ) {
+          paste0(first_class, ": ", sprintf("%.0f", count), if (count == 1) " column" else " columns")
+        } else {
+          first_class
+        }
       } else if (obj_type == "environment") {
         "<environment>"
       } else if (obj_type %in% c("closure", "builtin")) {
