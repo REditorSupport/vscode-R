@@ -2476,6 +2476,45 @@ suite('Interactive VS Code integration', function () {
             await vscode.commands.executeCommand('r.interactive.open', manifests[0]);
         }
     });
+    test('Workspace View opens R definitions for functions and environment methods', async () => {
+        await vscode.commands.executeCommand('r.interactive.open', manifests[0]);
+        await vscode.commands.executeCommand(
+            'r.runSelection',
+            'view_fun <- function(x) print(x); view_env <- new.env(); view_env$method <- function(y) sqrt(y)',
+        );
+        const workspace = workspaceProvider();
+        await until(() => workspace.data?.globalenv.view_env?.type === 'environment');
+        const root = (await workspace.getChildren()).find((item) => item.id === 'globalenv');
+        assert.ok(root);
+        const nodes = await workspace.getChildren(root);
+        const fun = nodes.find((node) => node.label === 'view_fun');
+        const env = nodes.find((node) => node.label === 'view_env');
+        assert.ok(fun && env);
+        const view = async (node: vscode.TreeItem, body: string): Promise<void> => {
+            await vscode.commands.executeCommand('r.workspaceViewer.view', node);
+            await until(
+                () =>
+                    vscode.window.visibleTextEditors.some(
+                        ({ document }) =>
+                            document.uri.scheme === 'file' &&
+                            document.fileName.endsWith('.R') &&
+                            document.languageId === 'r' &&
+                            document.getText().startsWith('function') &&
+                            document.getText().includes(body),
+                    ),
+                `Expected an R source preview containing ${body}`,
+            );
+        };
+        await view(fun, 'print(x)');
+        // Opening the preview can invalidate an in-flight child request.
+        let method: vscode.TreeItem | undefined;
+        await until(async () => {
+            [method] = await workspace.getChildren(env);
+            return !!method;
+        }, 'Expected view_env$method in the Workspace');
+        assert.ok(method);
+        await view(method, 'sqrt(y)');
+    });
     test('provides live function hover in Interactive inputs as well as source documents', async () => {
         await vscode.commands.executeCommand('r.interactive.open', manifests[0]);
         const notebook = vscode.workspace.notebookDocuments.find(
@@ -5227,6 +5266,26 @@ par(mfrow=c(1,1))`,
             (doc) => doc.metadata.rSessionId === original.id,
         );
         assert.ok(notebook);
+        // r.interactive.open preserves focus. Run Selection can otherwise follow
+        // the previous notebook's input, even if that session has stopped.
+        const source = await vscode.workspace.openTextDocument({
+            language: 'r',
+            content: 'cat("bound source")',
+        });
+        const focusSource = () =>
+            until(async () => {
+                await vscode.window.showTextDocument(source, {
+                    viewColumn: vscode.ViewColumn.One,
+                    preserveFocus: false,
+                });
+                return vscode.window.activeTextEditor?.document === source;
+            }, 'Expected the restart test source document to have focus');
+        await focusSource();
+        await until(
+            () => workspaceProvider().owner?.sessionId === `${original.id}:${original.generation}`,
+            'Expected the original session to own the Workspace before binding the source',
+        );
+        await vscode.commands.executeCommand('r.interactive.bindDocument');
         const beforeCode =
             'before_restart <- 42; cat("before restart"); data.frame(x=1:50); plot(1:3)';
         await vscode.commands.executeCommand('r.runSelection', beforeCode);
@@ -5269,15 +5328,6 @@ par(mfrow=c(1,1))`,
             '\n# edited after execution',
         );
         await vscode.workspace.applyEdit(edit);
-        const source = await vscode.workspace.openTextDocument({
-            language: 'r',
-            content: 'cat("bound source")',
-        });
-        await vscode.window.showTextDocument(source, {
-            viewColumn: vscode.ViewColumn.One,
-            preserveFocus: false,
-        });
-        await vscode.commands.executeCommand('r.interactive.bindDocument');
         let sawRestarting = false;
         const change = vscode.workspace.onDidChangeNotebookDocument((event) => {
             if (
@@ -5493,6 +5543,11 @@ par(mfrow=c(1,1))`,
                     .update(limitSettings[index], value, vscode.ConfigurationTarget.Global);
             }
             confirmation.resetHistory();
+            // Starting the replacement process can also offer to install jdv.
+            confirmation.resolves(undefined);
+            const restartPrompt = confirmation
+                .withArgs(sinon.match(/^Restart R session/))
+                .resolves('Restart Session' as unknown as vscode.MessageItem);
             errors.resetHistory();
             await restartPhase('coalesced restart', () =>
                 Promise.all([
@@ -5500,7 +5555,7 @@ par(mfrow=c(1,1))`,
                     vscode.commands.executeCommand('r.interactive.restart', notebook.uri),
                 ]),
             );
-            sinon.assert.calledOnce(confirmation);
+            sinon.assert.calledOnce(restartPrompt);
             sinon.assert.notCalled(interactiveErrors);
             sinon.assert.notCalled(kernels);
             assertNodeLaunched(override.log);
@@ -5553,6 +5608,12 @@ par(mfrow=c(1,1))`,
             assert.ok(restartController.label.endsWith(' · idle'));
             const afterCode =
                 'stopifnot(!exists("before_restart")); after_restart <- 7; cat("fresh process")';
+            await focusSource();
+            await until(
+                () =>
+                    workspaceProvider().owner?.sessionId === `${original.id}:${config.generation}`,
+                'Expected the replacement session to own the Workspace after restart',
+            );
             await vscode.commands.executeCommand('r.runSelection', afterCode);
             await until(() =>
                 notebook
@@ -5584,11 +5645,7 @@ par(mfrow=c(1,1))`,
             );
             // Source routing remains bound even when another window becomes active.
             await vscode.commands.executeCommand('r.interactive.open', manifests[0]);
-            await vscode.window.showTextDocument(source, {
-                viewColumn: vscode.ViewColumn.One,
-                preserveFocus: false,
-            });
-            await until(() => vscode.window.activeTextEditor?.document === source);
+            await focusSource();
             await vscode.commands.executeCommand('r.runSelection');
             await until(() =>
                 notebook

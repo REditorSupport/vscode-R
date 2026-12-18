@@ -3972,6 +3972,9 @@ async function handleNotification(message: Record<string, unknown>, socket: IpcS
             }
             break;
         }
+        case 'view_function':
+            await showFunctionSource(params.file);
+            break;
         case 'jdv/rowCount': {
             applyJdvRowCount(socket._sessionId ?? null, params);
             break;
@@ -3997,6 +4000,34 @@ async function handleNotification(message: Record<string, unknown>, socket: IpcS
         }
         default:
             console.error(`[startSessionWatcher] Unsupported notification method: ${method}`);
+    }
+}
+
+/** The View column shared by data viewers and function previews. */
+export function getObjectViewerColumn(): ViewColumn | undefined {
+    const column =
+        config().get<Record<string, string>>('session.viewers.viewColumn')?.view ?? 'Two';
+    return column === 'Disable' ? undefined : ViewColumn[column as keyof typeof ViewColumn];
+}
+
+/** Temporary support for sess's view_function until jdv can display definitions as text. */
+export async function showFunctionSource(file: unknown): Promise<void> {
+    if (typeof file !== 'string' || !file.endsWith('.R') || !path.isAbsolute(file)) {
+        return;
+    }
+    const viewColumn = getObjectViewerColumn();
+    if (viewColumn === undefined) {
+        return;
+    }
+    try {
+        await commands.executeCommand('vscode.open', Uri.file(file), {
+            preserveFocus: true,
+            preview: true,
+            viewColumn,
+        });
+    } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        void window.showWarningMessage(`Unable to open the function definition: ${message}`);
     }
 }
 

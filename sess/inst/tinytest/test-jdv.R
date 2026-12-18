@@ -118,6 +118,9 @@ local({
   # Without a transport, or with an unreachable one, View() falls back and leaves jdv alone.
   set_address(NULL)
   expect_false(sess:::.jdv_connect())
+  runtime$interactive_connected <- TRUE
+  expect_error(utils::View(sum), "viewer address")
+  runtime$interactive_connected <- previous_interactive_connected
   set_address("tcp://127.0.0.1:1")
   expect_false(sess:::.jdv_connect())
   expect_identical(jdv::jdv_connection()$state, "disconnected")
@@ -194,8 +197,33 @@ local({
   }
   # Leave the pre-attach pipe under the fixture's ownership.
   runtime$con <- NULL
-  expect_true(env$connect(endpoint, use_rstudioapi = FALSE, plot_backend = "standard"))
+  # A relative TMPDIR is resolved at attach, even if R changes directories before View().
+  env$tempdir <- function() {
+    "relative-tmp"
+  }
+  local({
+    previous <- setwd(tempdir())
+    on.exit(setwd(previous))
+    expect_true(env$connect(endpoint, use_rstudioapi = FALSE, plot_backend = "standard"))
+  })
   expect_identical(runtime$attach_jdv$address, address)
+
+  # Explicit View() shows a primitive's signature without opening a jdv tree.
+  utils::View(sum)
+  processx::poll(list(session_server), 1000L)
+  previews <- Filter(function(msg) identical(msg$method, "view_function"), read_messages())
+  expect_length(previews, 1L)
+  if (length(previews)) {
+    file <- previews[[1L]]$params$file
+    expect_identical(
+      dirname(file),
+      normalizePath(file.path(tempdir(), "relative-tmp", "sess"), "/")
+    )
+    expect_true(endsWith(file, ".R"))
+    expect_match(readLines(file), 'function.*\\.Primitive\\("sum"\\)')
+    expect_identical(previews[[1L]]$params$address, address)
+  }
+
   host_messages <- function(n, timeout = 10) {
     deadline <- Sys.time() + timeout
     repeat {

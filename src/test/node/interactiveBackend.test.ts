@@ -978,40 +978,46 @@ suite('Interactive backend contract', function () {
         }
     });
 
-    test('sends jdv row-count hints live to the listener owner without journaling them', async () => {
+    test('sends row counts and function previews only to the live listener owner', async () => {
         const address = '/tmp/hinted-jdv.sock';
         const observer = new AgentClient(client.manifest);
-        const received: { client: string; params: Record<string, unknown> }[] = [];
+        const received: { client: string; method: string; params: Record<string, unknown> }[] = [];
         const observed: SessionEvent[] = [];
-        client.on('hint', (_method: string, params: Record<string, unknown>) =>
-            received.push({ client: 'controller', params }),
+        client.on('hint', (method: string, params: Record<string, unknown>) =>
+            received.push({ client: 'controller', method, params }),
         );
         try {
             await observer.connect({ claim: false });
-            observer.on('hint', (_method: string, params: Record<string, unknown>) =>
-                received.push({ client: 'observer', params }),
+            observer.on('hint', (method: string, params: Record<string, unknown>) =>
+                received.push({ client: 'observer', method, params }),
             );
             observer.on('event', (event: SessionEvent) => observed.push(event));
             await observer.subscribe(0);
             assert.strictEqual(await claimControl(client, { jdvAddress: address }), true);
-            const hint = { view: 'v1', generation: 1, nrow: 3 };
-            // A hint for a listener the lease no longer names is dropped.
-            backend.emit({
-                type: 'notification',
-                method: 'jdv/rowCount',
-                params: { ...hint, address: '/tmp/previous-jdv.sock' },
-            });
-            backend.emit({
-                type: 'notification',
-                method: 'jdv/rowCount',
-                params: { ...hint, address },
-            });
-            await until(() => received.length > 0);
-            assert.deepStrictEqual(received, [
-                { client: 'controller', params: { ...hint, address } },
-            ]);
+            const rowCount = { view: 'v1', generation: 1, nrow: 3, address };
+            const preview = { file: '/tmp/function.R', address };
+            for (const { method, params } of [
+                { method: 'jdv/rowCount', params: rowCount },
+                { method: 'view_function', params: preview },
+            ]) {
+                // A hint for a listener the lease no longer names is dropped.
+                backend.emit({
+                    type: 'notification',
+                    method,
+                    params: { ...params, address: '/tmp/previous-jdv.sock' },
+                });
+                backend.emit({ type: 'notification', method, params });
+            }
+            await until(() => received.length >= 2);
+            // Wait for any earlier messages on the observer's separate socket.
             const snapshot = await observer.snapshot();
-            assert.ok(!JSON.stringify([observed, snapshot]).includes(address));
+            assert.deepStrictEqual(received, [
+                { client: 'controller', method: 'jdv/rowCount', params: rowCount },
+                { client: 'controller', method: 'view_function', params: preview },
+            ]);
+            const history = JSON.stringify([observed, snapshot]);
+            assert.ok(!history.includes(address));
+            assert.ok(!history.includes(preview.file));
         } finally {
             observer.close();
         }

@@ -20,7 +20,12 @@ When jdv is available, `View()` will open a tab to view the object.
 | [Apache Arrow](https://arrow.apache.org/docs/r/) tables, batches, readers, datasets, and dplyr queries | forward-only table viewer |
 | Polars DataFrame, Series, or LazyFrame | forward-only table viewer |
 | nanoarrow array stream | forward-only table viewer |
+| function or method | definition in a temporary `.R` file |
 | other R objects, including lists | tree viewer |
+
+In the Workspace, **View** opens a function definition even without jdv.
+This also works for methods inside an environment, such as an R6 object.
+The file shows a snapshot. Choose **View** again to see a changed definition.
 
 ### jdv
 
@@ -36,7 +41,7 @@ jdv, it asks during setup and installs into a vscode-R-managed library. User and
 project libraries are left alone. A source build may need system build tools.
 
 If jdv is unavailable, vscode-R leaves the session’s existing `View()` function in place.
-Workspace viewer actions explain why the VS Code viewer is unavailable.
+For data objects, Workspace **View** explains why the data viewer is unavailable.
 vscode-R does not ask again during `View()` or when reconnecting to an
 Interactive session. If an incompatible jdv is already loaded, restart R
 before using a newer copy.
@@ -64,7 +69,7 @@ jdv reads the pages, sorts and filters in R.
   they have no **Follow** button. Arrow and Polars objects stream directly from
   their packages. Only nanoarrow array streams require nanoarrow.
 - On R >= 4.6, `View(df)` follows the variable `df`: assigning a new value to it
-  updates the open view. **View** on a top-level Workspace item follows its
+  updates the open view. **View** on a top-level Workspace data object follows its
   variable in the same way; nested items and forward-only streams do not. Turn
   this off with `options(sess.dataviewer.track = FALSE)` in R, or for R
   terminals with `r.session.viewers.trackVariables`; the R option takes

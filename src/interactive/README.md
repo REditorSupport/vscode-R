@@ -93,6 +93,13 @@ cells and console input use the address R has applied when they open a viewer.
 A viewer open during handoff may fall back while R is still applying the update.
 The route is held in memory and synchronized on sess reconnect.
 
+Function previews temporarily use a vscode-R notification, `view_function`.
+The sess package writes the definition to a temporary `.R` file. The agent
+uses the listener address to deliver the path only to the controlling window
+and keeps it out of the journal. The editor opens the file directly. Once jdv
+supports a generic text view for function definitions, replace the temporary
+file and notification with that view and remove the agent's special handling.
+
 The backend attaches to arf before submitting code. Before running a submission,
 sess publishes an arf event carrying its ID, so the event's arf execution ID
 identifies that submission; a managed `user_input` acknowledgement reports the
