@@ -28,7 +28,7 @@ import { JdvHost, JdvPeer } from './jdvTransport';
 import { disposeJdvHostIfCurrentAddress } from './jdvHostLifecycle';
 import { extensionContext } from './extension';
 import * as session from './session';
-import { config, UriIcon } from './util';
+import { UriIcon } from './util';
 
 interface JdvPanel {
     readonly key: string;
@@ -124,13 +124,13 @@ export function getJdvAddress(sessionId: string, hostKey = sessionId): Promise<s
                     );
                     return;
                 }
-                const viewer = viewerColumn();
-                if (viewer) {
+                const viewColumn = session.getObjectViewerColumn();
+                if (viewColumn !== undefined) {
                     try {
                         openJdvView(
                             descriptor,
                             sessionId,
-                            viewer,
+                            viewColumn,
                             peer,
                             rowCountScope(sessionId, address),
                         );
@@ -261,31 +261,6 @@ function panelKey(sessionId: string | null, view: string): string {
     return JSON.stringify([sessionId, view]);
 }
 
-function viewerColumn(): string | undefined {
-    const viewer =
-        config().get<Record<string, string>>('session.viewers.viewColumn')?.view ?? 'Two';
-    return viewer === 'Disable' ? undefined : viewer;
-}
-
-/** Function definitions use the same View column as the data viewer. */
-export async function showFunctionSource(file: unknown): Promise<void> {
-    const viewer = viewerColumn();
-    if (!viewer || typeof file !== 'string' || !file.endsWith('.R') || !path.isAbsolute(file)) {
-        return;
-    }
-    try {
-        await vscode.commands.executeCommand('vscode.open', Uri.file(file), {
-            preserveFocus: true,
-            preview: true,
-            viewColumn: ViewColumn[viewer as keyof typeof ViewColumn],
-        });
-    } catch (error) {
-        void window.showWarningMessage(
-            `Unable to open the function definition: ${errorMessage(error)}`,
-        );
-    }
-}
-
 function errorMessage(error: unknown): string {
     if (error instanceof JdvRequestError) {
         return `${error.message} (${error.code})`;
@@ -296,7 +271,7 @@ function errorMessage(error: unknown): string {
 function openJdvView(
     descriptor: JdvDescriptor,
     sessionId: string | null,
-    viewer: string,
+    viewColumn: ViewColumn,
     peer: JdvPeer,
     hintScope: string,
 ): void {
@@ -361,7 +336,7 @@ function openJdvView(
         title,
         {
             preserveFocus: true,
-            viewColumn: ViewColumn[viewer as keyof typeof ViewColumn],
+            viewColumn,
         },
         {
             enableScripts: true,

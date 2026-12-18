@@ -151,6 +151,16 @@ suite('Session Communication', () => {
         }
     });
 
+    test('function previews respect the disabled View column', async () => {
+        const command = sandbox.stub(vscode.commands, 'executeCommand').resolves();
+        sandbox.stub(util, 'config').returns({
+            get: (key: string) =>
+                key === 'session.viewers.viewColumn' ? { view: 'Disable' } : undefined,
+        } as unknown as vscode.WorkspaceConfiguration);
+        await session.showFunctionSource(path.join(os.tmpdir(), 'function.R'));
+        sinon.assert.neverCalledWith(command, 'vscode.open');
+    });
+
     test('replacing an Interactive process moves document bindings while old viewers keep the old requester', async () => {
         const previous = session.registerSessionTransport('restart-old', 'host', '/project', () =>
             Promise.resolve('old'),
