@@ -97,6 +97,8 @@ export async function activate(
         // create R terminal
         'r.createRTerm': rTerminal.createRTerm,
 
+        'r.completeFromSession': completions.completeFromSession,
+
         // run code from editor in terminal
         'r.nrow': () => rTerminal.runSelectionOrWord(['nrow']),
         'r.length': () => rTerminal.runSelectionOrWord(['length']),
@@ -349,14 +351,7 @@ export async function activate(
         rWorkspace = new workspaceViewer.WorkspaceDataProvider();
     }
 
-    const liveTriggerCharacters = ['', '[', '(', ',', '$', '@', '"', "'"];
-    context.subscriptions.push(
-        vscode.languages.registerCompletionItemProvider(
-            ['r', 'rmd'],
-            new completions.LiveCompletionItemProvider(),
-            ...liveTriggerCharacters,
-        ),
-    );
+    context.subscriptions.push(completions.registerSessionCompletionProviders());
     // Lower selector priority lets languageserver retain source-local definitions
     // and package documentation. Fall back to the owning session's live functions.
     context.subscriptions.push(

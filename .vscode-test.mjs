@@ -32,7 +32,7 @@ export default defineConfig([
 	{
 		...common,
 		label: 'provider-tests',
-		files: 'out/test/suite/**/!(interactiveEditor|interactiveInputFeatures|completionMiddleware).test.js',
+		files: 'out/test/suite/**/!(interactiveEditor|interactiveInputFeatures|completionMiddleware|sessionPicker).test.js',
 		mocha: { ...common.mocha, require: './out/test/common/extensionSetup.js' },
 		launchArgs: testProfile('provider-tests', false)
 	},
@@ -48,7 +48,8 @@ export default defineConfig([
 		label: 'editor-command-tests',
 		files: [
 			'out/test/suite/interactiveInputFeatures.test.js',
-			'out/test/suite/completionMiddleware.test.js'
+			'out/test/suite/completionMiddleware.test.js',
+			'out/test/suite/sessionPicker.test.js'
 		],
 		mocha: { ...common.mocha, require: './out/test/common/extensionSetup.js' },
 		launchArgs: testProfile('editor-command-tests', false)
