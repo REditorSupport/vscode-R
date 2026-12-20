@@ -253,7 +253,7 @@ export interface JdvObjectDescriptor {
 
 const REPRESENTATION_TYPE = /^[a-z0-9][a-z0-9_-]*(\.[a-z0-9][a-z0-9_-]*)+$/;
 const LANGUAGE = /^[!-~]{1,64}$/;
-/** A lowercase media type without parameters, as in RFC 6838. */
+/** A lowercase media type without parameters, as in RFC 6838; jdv also caps it at 255 bytes. */
 const MEDIA_TYPE = /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/;
 
 /**
@@ -289,6 +289,7 @@ export function parseObjectDescriptor(value: unknown): JdvObjectDescriptor {
             item.type.length > 128 ||
             !REPRESENTATION_TYPE.test(item.type) ||
             typeof item.media_type !== 'string' ||
+            item.media_type.length > 255 ||
             !MEDIA_TYPE.test(item.media_type) ||
             !('data' in item)
         ) {

@@ -72,6 +72,21 @@ suite('jdv object views', () => {
         });
     });
 
+    test('accepts media types up to the length jdv produces', () => {
+        const longest = `${'a'.repeat(127)}/${'b'.repeat(127)}`;
+        const other = { type: 'example.data', data: null };
+        assert.doesNotThrow(() =>
+            parseObjectDescriptor(
+                descriptor({ representations: [source, { ...other, media_type: longest }] }),
+            ),
+        );
+        assert.throws(() =>
+            parseObjectDescriptor(
+                descriptor({ representations: [source, { ...other, media_type: `${longest}b` }] }),
+            ),
+        );
+    });
+
     test('rejects descriptors that break the object view rules', () => {
         const invalid: Record<string, unknown>[] = [
             descriptor({ access: 'random' }),
