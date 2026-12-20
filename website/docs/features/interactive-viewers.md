@@ -29,8 +29,8 @@ The jdv data viewer and its preparation at session startup are new in vscode-R 3
 :::
 
 The [jdv](https://cran.r-project.org/package=jdv) package can serve `View()` for
-data frames, matrices, lists and Arrow data. vscode-R checks for a compatible
-copy (0.1.1 or later) when it starts or attaches a terminal session, starts R
+data frames, matrices, lists, functions and Arrow data. vscode-R checks for a
+compatible copy (0.1.1.9000 or later) when it starts or attaches a terminal session, starts R
 Interactive, or explicitly adopts an existing arf session. If it needs to install
 jdv, it asks during setup and installs into a vscode-R-managed library. User and
 project libraries are left alone. A source build may need system build tools.
@@ -65,7 +65,8 @@ jdv reads the pages, sorts and filters in R.
   their packages. Only nanoarrow array streams require nanoarrow.
 - On R >= 4.6, `View(df)` follows the variable `df`: assigning a new value to it
   updates the open view. **View** on a top-level Workspace item follows its
-  variable in the same way; nested items and forward-only streams do not. Turn
+  variable in the same way; nested items, forward-only streams, and functions
+  do not. Turn
   this off with `options(sess.dataviewer.track = FALSE)` in R, or for R
   terminals with `r.session.viewers.trackVariables`; the R option takes
   precedence. **Follow** in the viewer toolbar pauses and resumes following; it
@@ -105,6 +106,14 @@ to a positive number.
 ### List viewer
 
 The list viewer supports collapsing nodes.
+
+### Functions
+
+Functions and methods open in a read-only editor. The editor shows R source
+when available and plain text otherwise. Each tab keeps the value shown when you
+opened it: reassigning the variable leaves the tab unchanged, even when variable
+tracking is enabled. Open the function again to see its new definition in a
+separate tab.
 
 ## Plot viewer
 
