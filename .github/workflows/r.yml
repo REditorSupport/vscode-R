@@ -59,7 +59,10 @@ jobs:
         run: remotes::install_version("covr", version = "4.0.0", dependencies = NA, upgrade = "never")
         shell: Rscript {0}
       - name: Verify jdv for the VS Code viewer
-        run: stopifnot(packageVersion("jdv") >= "0.1.1.9000")
+        run: |
+          stopifnot(packageVersion("jdv") >= "0.1.1.9000")
+          # Earlier development builds share the version number.
+          stopifnot("host" %in% names(formals(jdv::jdv_connect)))
         shell: Rscript {0}
       - name: Prepare sess package
         run: node scripts/prepare-sess.js

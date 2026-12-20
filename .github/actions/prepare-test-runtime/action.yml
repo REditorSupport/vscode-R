@@ -46,6 +46,8 @@ runs:
         version <- packageVersion("jdv")
         message("jdv ", version)
         stopifnot(version >= "0.1.1.9000")
+        # Earlier development builds share the version number.
+        stopifnot("host" %in% names(formals(jdv::jdv_connect)))
       shell: Rscript {0}
     - name: Compile test files
       run: pnpm run clean && pnpm exec tsc
