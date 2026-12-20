@@ -85,10 +85,13 @@ workspace_length <- function(object) {
 
 # The tables of other packages that the data viewer opens, described from the
 # metadata they already hold, as jdv lists them in its resource tree. An entry
-# with `dim` or `length` calls that package method, so it matches only the
-# package's own classes as the first class. Other entries are described by
-# class alone. Nothing here may scan data, run a query, or resolve a schema:
-# the Workspace view is refreshed after every top-level command.
+# with `dim` or `length` calls that generic, so it matches only the package's
+# own classes as the first class, which keeps out subclasses defined elsewhere.
+# Other entries are described by class alone. The generics dispatch as usual,
+# so a method that replaces the package's own can still run other code, as in
+# jdv. The package methods read only stored metadata; nothing here may scan
+# data, run a query, or resolve a schema, since the Workspace view is
+# refreshed after every top-level command.
 workspace_foreign_tables <- list(
   # Tables and record batches are materialized. A reader holds its schema and
   # reports unknown rows without reading a batch.
@@ -119,14 +122,21 @@ workspace_foreign_tables <- list(
   list(package = "nanoarrow", classes = "nanoarrow_array_stream")
 )
 
-# Non-negative whole numbers as doubles, the first possibly NA, or NULL.
+# Non-negative whole numbers that a double holds exactly, the first possibly
+# NA, or NULL.
 workspace_counts <- function(values, n) {
   if (!typeof(values) %in% c("integer", "double") || is.object(values) || length(values) != n) {
     return(NULL)
   }
   values <- as.double(values)
   known <- if (n > 1L && is.na(values[[1L]])) values[-1L] else values
-  if (anyNA(known) || !all(is.finite(known)) || any(known < 0) || any(known != floor(known))) {
+  if (
+    anyNA(known) ||
+      !all(is.finite(known)) ||
+      any(known < 0) ||
+      any(known != floor(known)) ||
+      any(known > 2^53 - 1)
+  ) {
     return(NULL)
   }
   values

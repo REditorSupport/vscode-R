@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- The Workspace viewer describes Arrow and Polars objects by their class and the size they already store, such as `Table: 150 x 5` or `FileSystemDataset: ? x 3`, instead of `<environment>`. Row counts that would need a scan or a query are shown as `?`.
+- The Workspace viewer now shows the class and available dimensions of Arrow and Polars objects. For example, an Arrow dataset appears as `FileSystemDataset: ? x 3` without scanning for a row count. Polars lazy frames show only their class to avoid resolving the schema.
 
 ## 3.6.0 - 2026-12-13
 

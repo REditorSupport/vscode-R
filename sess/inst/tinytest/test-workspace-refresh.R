@@ -187,7 +187,8 @@ local({
       calls <<- c(calls, "names.polars_lazy_frame")
       stop("resolving the schema reads the file")
     },
-    dim.RecordBatch = function(x) "unknown"
+    dim.RecordBatch = function(x) "unknown",
+    dim.polars_data_frame = function(x) c(2^53, 1)
   )
   previous <- mget(intersect(names(methods), ls(.GlobalEnv)), .GlobalEnv)
   list2env(methods, .GlobalEnv)
@@ -200,32 +201,35 @@ local({
     class(object) <- c(classes, "R6")
     object
   }
-  loaded <- function(package) {
-    TRUE
-  }
-  describe <- function(object) {
-    sess:::workspace_foreign_str(object, loaded)
+  # Only the package that owns the class counts as loaded.
+  describe <- function(object, package) {
+    sess:::workspace_foreign_str(object, function(name) identical(name, package))
   }
 
-  expect_identical(describe(fake(c("Table", "ArrowTabular", "ArrowObject"))), "Table: 150 x 5")
   expect_identical(
-    describe(fake(c("RecordBatchReader", "ArrowObject"))),
+    describe(fake(c("Table", "ArrowTabular", "ArrowObject")), "arrow"),
+    "Table: 150 x 5"
+  )
+  expect_identical(
+    describe(fake(c("RecordBatchReader", "ArrowObject")), "arrow"),
     "RecordBatchReader: ? x 2"
   )
   expect_identical(
-    describe(fake(c("FileSystemDataset", "Dataset", "ArrowObject"))),
+    describe(fake(c("FileSystemDataset", "Dataset", "ArrowObject")), "arrow"),
     "FileSystemDataset: ? x 3"
   )
-  expect_identical(describe(fake("polars_series")), "polars_series, length 3")
-  expect_identical(describe(fake("polars_lazy_frame")), "polars_lazy_frame")
-  # Counts that are not plain non-negative whole numbers leave the class alone.
-  expect_identical(describe(fake(c("RecordBatch", "ArrowTabular"))), "RecordBatch")
+  expect_identical(describe(fake("polars_series"), "polars"), "polars_series, length 3")
+  expect_identical(describe(fake("polars_lazy_frame"), "polars"), "polars_lazy_frame")
+  # Counts that are not non-negative whole numbers held exactly leave the class alone.
+  expect_identical(describe(fake(c("RecordBatch", "ArrowTabular")), "arrow"), "RecordBatch")
+  expect_identical(describe(fake("polars_data_frame"), "polars"), "polars_data_frame")
   # A subclass defined elsewhere may replace the package method, so it is not read.
-  expect_null(describe(fake(c("my_table", "Table", "ArrowTabular"))))
-  expect_null(describe(data.frame(a = 1)))
-  expect_null(describe(new.env()))
+  expect_null(describe(fake(c("my_table", "Table", "ArrowTabular")), "arrow"))
+  expect_null(describe(data.frame(a = 1), "arrow"))
+  expect_null(describe(new.env(), "arrow"))
   # Without the package loaded, nothing is recognized.
-  expect_null(sess:::workspace_foreign_str(fake("Table"), function(package) FALSE))
+  expect_null(describe(fake("Table"), "polars"))
+  expect_null(describe(fake("polars_lazy_frame"), "arrow"))
   expect_identical(calls, character())
 })
 
