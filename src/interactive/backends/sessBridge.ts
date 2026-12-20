@@ -36,7 +36,7 @@ export class SessBridge {
         { socket: net.Socket; id: unknown; timer: NodeJS.Timeout }
     >();
     private counter = 0;
-    private jdvRoute?: { revision: number; address?: string };
+    private jdvRoute?: { revision: number; address?: string; view_kinds?: readonly string[] };
     private appliedJdvRevision?: number;
     /** A revision that R rejected or did not acknowledge in time. */
     private failedJdvRevision?: number;
@@ -230,8 +230,13 @@ export class SessBridge {
             }
         });
     }
-    setJdvRoute(revision: number, address?: string): void {
-        this.jdvRoute = { revision, address };
+    setJdvRoute(revision: number, address?: string, viewKinds?: readonly string[]): void {
+        // The view kinds belong to this listener, so they are sent only with its address.
+        this.jdvRoute = {
+            revision,
+            address,
+            view_kinds: address === undefined ? undefined : viewKinds,
+        };
         this.pushJdvRoute();
     }
 

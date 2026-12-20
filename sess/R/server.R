@@ -669,7 +669,28 @@ connect <- function(
 
 # Both the terminal attach reply and Interactive route updates feed the next open.
 .set_jdv_route <- function(jdv) {
+  if (is.list(jdv) && !is.null(jdv[["view_kinds"]])) {
+    jdv[["view_kinds"]] <- .jdv_route_view_kinds(jdv[["view_kinds"]])
+  }
   .sess_env$attach_jdv <- jdv
+}
+
+# The view kinds that the host at the route's address displays, as jdv_connect()
+# takes them, or NULL when the host declared none or the declaration is
+# malformed. jdv sends a newer kind, such as object views, only to a host that
+# declares it, since older hosts reject it; jdv requires "grid" and "tree".
+.jdv_route_view_kinds <- function(kinds) {
+  if (is.character(kinds)) {
+    kinds <- as.list(kinds)
+  }
+  if (!is.list(kinds) || !length(kinds) || !all(vapply(kinds, .ipc_json_string, logical(1L)))) {
+    return(NULL)
+  }
+  kinds <- unique(unlist(kinds, use.names = FALSE))
+  if (!all(c("grid", "tree") %in% kinds)) {
+    return(NULL)
+  }
+  kinds
 }
 
 #' Poll the IPC connection for incoming messages (internal)
@@ -763,7 +784,11 @@ dispatch_message <- function(line) {
           if (!is.numeric(p$revision) || length(p$revision) != 1L || is.na(p$revision)) {
             stop("Invalid jdv route revision")
           }
-          .set_jdv_route(list(address = p$address, revision = p$revision))
+          .set_jdv_route(list(
+            address = p$address,
+            revision = p$revision,
+            view_kinds = p$view_kinds
+          ))
           TRUE
         },
         "jdv_handle_request" = function(p) handle_jdv_request(p),

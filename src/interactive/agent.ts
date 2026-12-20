@@ -61,7 +61,7 @@ export class SessionAgent {
     private lease?: {
         client: string;
         until: number;
-        jdv?: { socket: net.Socket; address: string };
+        jdv?: { socket: net.Socket; address: string; viewKinds?: string[] };
     };
     private leaseRevision = 0;
     private leaseTimer?: NodeJS.Timeout;
@@ -418,7 +418,7 @@ export class SessionAgent {
     private publishLease(lostClient?: string): void {
         const revision = ++this.leaseRevision;
         const jdv = this.lease?.jdv;
-        this.backend.setJdvRoute?.(revision, jdv?.address);
+        this.backend.setJdvRoute?.(revision, jdv?.address, jdv?.viewKinds);
         if (lostClient !== undefined) {
             for (const client of this.clients) {
                 if (client.authenticated && client.id === lostClient && !client.socket.destroyed) {
@@ -514,6 +514,14 @@ export class SessionAgent {
                     if (address !== undefined && (typeof address !== 'string' || !address.trim())) {
                         throw new Error('Invalid jdv listener address');
                     }
+                    const viewKinds = params.jdvViewKinds;
+                    if (
+                        viewKinds !== undefined &&
+                        (!Array.isArray(viewKinds) ||
+                            viewKinds.some((kind) => typeof kind !== 'string' || !kind))
+                    ) {
+                        throw new Error('Invalid jdv view kinds');
+                    }
                     const sameWindow = previous?.client === client.id;
                     this.lease = {
                         client: client.id,
@@ -521,7 +529,12 @@ export class SessionAgent {
                         // Helper connections can renew control without replacing the listener.
                         jdv:
                             address !== undefined
-                                ? { socket: client.socket, address }
+                                ? {
+                                      socket: client.socket,
+                                      address,
+                                      // A listener without a declaration displays only the older kinds.
+                                      viewKinds: viewKinds as string[] | undefined,
+                                  }
                                 : sameWindow
                                   ? previous.jdv
                                   : undefined,

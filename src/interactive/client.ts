@@ -4,6 +4,7 @@ import { randomUUID } from 'crypto';
 import { JsonLines } from './framing';
 import { AGENT_PROTOCOL, AgentSnapshot, SessionEvent, SessionManifest } from './protocol';
 import { MessagePage, pageReference } from './messagePages';
+import { JDV_HOST_VIEW_KINDS } from '../jdvAdapter';
 
 /** A request whose reply did not arrive in time; the agent may still have handled it. */
 export class AgentRequestTimeout extends Error {}
@@ -291,7 +292,13 @@ export class AgentClient extends EventEmitter {
                 boolean | { accepted: boolean; leaseRevision: number }
             >(
                 'claim',
-                { force, jdvAddress: listener?.address, leaseRevision: true },
+                {
+                    force,
+                    jdvAddress: listener?.address,
+                    // Declared with the listener, which displays them; none without one.
+                    jdvViewKinds: listener ? JDV_HOST_VIEW_KINDS : undefined,
+                    leaseRevision: true,
+                },
                 timeout,
             ).catch((error: unknown) => {
                 if (error instanceof AgentRequestTimeout) {

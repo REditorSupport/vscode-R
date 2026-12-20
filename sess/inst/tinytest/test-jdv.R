@@ -20,6 +20,20 @@ local({
   expect_identical(dim_calls, 0L)
 })
 
+# The view kinds a host declares with its address reach jdv as a character
+# vector, or not at all when the declaration is missing or malformed.
+local({
+  kinds <- sess:::.jdv_route_view_kinds
+  expect_identical(kinds(list("grid", "tree", "object")), c("grid", "tree", "object"))
+  expect_identical(kinds(c("tree", "grid", "grid")), c("tree", "grid"))
+  expect_null(kinds(NULL))
+  expect_null(kinds(list()))
+  expect_null(kinds(list("grid", "object")))
+  expect_null(kinds(list("grid", "tree", "")))
+  expect_null(kinds(list("grid", "tree", 1)))
+  expect_null(kinds("grid, tree"))
+})
+
 # View() uses jdv over a persistent connection to the viewer host when jdv is installed.
 if (!requireNamespace("jdv", quietly = TRUE)) {
   exit_file("jdv is not installed")
@@ -189,13 +203,18 @@ local({
     request <- read_messages()[[1L]]
     expect_identical(request$id, id)
     expect_identical(request$method, "attach")
-    send(list(jsonrpc = "2.0", id = id, result = list(jdv = list(address = address))))
+    send(list(
+      jsonrpc = "2.0",
+      id = id,
+      result = list(jdv = list(address = address, view_kinds = list("grid", "tree", "object")))
+    ))
     sess:::.await_attach(con, id)
   }
   # Leave the pre-attach pipe under the fixture's ownership.
   runtime$con <- NULL
   expect_true(env$connect(endpoint, use_rstudioapi = FALSE, plot_backend = "standard"))
   expect_identical(runtime$attach_jdv$address, address)
+  expect_identical(runtime$attach_jdv$view_kinds, c("grid", "tree", "object"))
   host_messages <- function(n, timeout = 10) {
     deadline <- Sys.time() + timeout
     repeat {
@@ -270,7 +289,10 @@ local({
   messages <- host_messages(4L)
   expect_identical(messages[[1L]]$method, "hello")
   expect_identical(messages[[1L]]$params$producer$name, "jdv")
+  # The connection declares the view kinds that the host declared with its address.
+  expect_true("object" %in% unlist(messages[[1L]]$params$view_kinds))
   expect_identical(runtime$jdv_address, address)
+  expect_identical(runtime$jdv_view_kinds, c("grid", "tree", "object"))
   connection <- jdv::jdv_connection()
   expect_identical(connection$state, "connected")
   expect_true(connection$persistent)
@@ -448,7 +470,52 @@ local({
     expect_identical(wait_generations("arrow", 1L), 1L)
   }
 
+  # Functions open as object views with their source. jdv cannot follow them, so
+  # View(<symbol>) retries without the binding and opens the view once.
+  viewed_function <- function(x) {
+    x + 1
+  }
+  utils::View(viewed_function)
+  expect_identical(wait_generations("viewed_function", 2L, timeout = 1), 1L)
+  object_view <- Filter(
+    function(open) identical(open$title, "viewed_function"),
+    lapply(opens(), `[[`, "params")
+  )[[1L]]
+  expect_identical(object_view$kind, "object")
+  expect_identical(object_view$access, "snapshot")
+  expect_identical(object_view$representations[[1L]]$type, "jdv.source")
+  expect_identical(object_view$representations[[1L]]$metadata$language, "r")
+  expect_true(grepl("x + 1", object_view$representations[[1L]]$data, fixed = TRUE))
+  # A method inside an environment opens from the Workspace view the same way.
+  methods_env <- new.env()
+  methods_env$method <- function() {
+    "method body"
+  }
+  assign("workspace_methods", methods_env, envir = .GlobalEnv)
+  on.exit(rm(list = "workspace_methods", envir = .GlobalEnv), add = TRUE)
+  request_view(
+    "workspace_view",
+    list(name = "workspace_methods", path = list(list(kind = "name", value = "method")))
+  )
+  expect_identical(wait_generations("workspace_methods$method", 1L), 1L)
+  method_view <- Filter(
+    function(open) identical(open$title, "workspace_methods$method"),
+    lapply(opens(), `[[`, "params")
+  )[[1L]]
+  expect_identical(method_view$kind, "object")
+
+  # The declaration is fixed when a connection starts, so a host that changes it,
+  # here to none, gets a new connection, and an unchanged one keeps it.
   configured <- runtime$attach_jdv
+  declared_session <- jdv::jdv_connection()$session
+  expect_true(sess:::.jdv_connect())
+  expect_identical(jdv::jdv_connection()$session, declared_session)
+  runtime$attach_jdv <- list(address = address)
+  expect_true(sess:::.jdv_connect())
+  expect_false(identical(jdv::jdv_connection()$session, declared_session))
+  expect_null(runtime$jdv_view_kinds)
+  runtime$attach_jdv <- configured
+
   runtime$attach_jdv <- list(unavailable = list(code = "listener_failed", message = "No listener"))
   expect_false(sess:::.jdv_connect())
   runtime$attach_jdv <- configured

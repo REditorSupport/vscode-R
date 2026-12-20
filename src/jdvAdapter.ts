@@ -5,6 +5,13 @@
 
 export type JsonObject = Record<string, unknown>;
 
+/**
+ * The view kinds this host displays, declared to R with the viewer address. jdv
+ * sends a kind such as `object` only to a host that declares it, because older
+ * hosts reject a descriptor of a kind they do not know.
+ */
+export const JDV_HOST_VIEW_KINDS: readonly string[] = ['grid', 'tree', 'object'];
+
 /** Capability flags of a descriptor; parseDescriptor() fills omitted flags with false. */
 export interface JdvCapabilities {
     seek: boolean;
