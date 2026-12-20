@@ -165,3 +165,94 @@ local({
   expect_identical(result$status, 0L, info = result$stderr)
   expect_identical(result$stdout, "a")
 })
+
+# Tables of other packages are described from metadata they already hold:
+# never the rows of a dataset or a query, and nothing of a lazy frame.
+local({
+  calls <- character()
+  methods <- list(
+    dim.Table = function(x) c(150L, 5L),
+    dim.RecordBatchReader = function(x) c(NA, 2L),
+    dim.FileSystemDataset = function(x) {
+      calls <<- c(calls, "dim.FileSystemDataset")
+      stop("counting rows scans the dataset")
+    },
+    names.FileSystemDataset = function(x) c("a", "b", "c"),
+    length.polars_series = function(x) 3L,
+    dim.polars_lazy_frame = function(x) {
+      calls <<- c(calls, "dim.polars_lazy_frame")
+      stop("resolving the schema reads the file")
+    },
+    names.polars_lazy_frame = function(x) {
+      calls <<- c(calls, "names.polars_lazy_frame")
+      stop("resolving the schema reads the file")
+    },
+    dim.RecordBatch = function(x) "unknown"
+  )
+  previous <- mget(intersect(names(methods), ls(.GlobalEnv)), .GlobalEnv)
+  list2env(methods, .GlobalEnv)
+  on.exit({
+    rm(list = names(methods), envir = .GlobalEnv)
+    list2env(previous, envir = .GlobalEnv)
+  })
+  fake <- function(classes) {
+    object <- new.env(parent = emptyenv())
+    class(object) <- c(classes, "R6")
+    object
+  }
+  loaded <- function(package) {
+    TRUE
+  }
+  describe <- function(object) {
+    sess:::workspace_foreign_str(object, loaded)
+  }
+
+  expect_identical(describe(fake(c("Table", "ArrowTabular", "ArrowObject"))), "Table: 150 x 5")
+  expect_identical(
+    describe(fake(c("RecordBatchReader", "ArrowObject"))),
+    "RecordBatchReader: ? x 2"
+  )
+  expect_identical(
+    describe(fake(c("FileSystemDataset", "Dataset", "ArrowObject"))),
+    "FileSystemDataset: ? x 3"
+  )
+  expect_identical(describe(fake("polars_series")), "polars_series, length 3")
+  expect_identical(describe(fake("polars_lazy_frame")), "polars_lazy_frame")
+  # Counts that are not plain non-negative whole numbers leave the class alone.
+  expect_identical(describe(fake(c("RecordBatch", "ArrowTabular"))), "RecordBatch")
+  # A subclass defined elsewhere may replace the package method, so it is not read.
+  expect_null(describe(fake(c("my_table", "Table", "ArrowTabular"))))
+  expect_null(describe(data.frame(a = 1)))
+  expect_null(describe(new.env()))
+  # Without the package loaded, nothing is recognized.
+  expect_null(sess:::workspace_foreign_str(fake("Table"), function(package) FALSE))
+  expect_identical(calls, character())
+})
+
+# The Workspace view describes such tables at the root and below it.
+# requireNamespace() loads the package that the description requires.
+if (requireNamespace("nanoarrow", quietly = TRUE)) {
+  local({
+    env <- sess:::.sess_env
+    previous_snapshot <- env$workspace_snapshot
+    previous_revision <- env$workspace_revision
+    symbol <- "workspace_refresh_stream"
+    previous <- mget(intersect(symbol, ls(.GlobalEnv)), .GlobalEnv)
+    on.exit({
+      rm(list = intersect(symbol, ls(.GlobalEnv)), envir = .GlobalEnv)
+      list2env(previous, envir = .GlobalEnv)
+      env$workspace_snapshot <- previous_snapshot
+      env$workspace_revision <- previous_revision
+    })
+    # An environment-backed object of a loaded package, otherwise shown as <environment>.
+    stream <- new.env(parent = emptyenv())
+    class(stream) <- "nanoarrow_array_stream"
+    assign(symbol, stream, .GlobalEnv)
+    expect_identical(sess:::get_workspace_data()$globalenv[[symbol]]$str, "nanoarrow_array_stream")
+    # A class matched by itself also covers subclasses, named by their first class.
+    class(stream) <- c("sess_test_stream", "nanoarrow_array_stream")
+    assign(symbol, list(s = stream), .GlobalEnv)
+    children <- sess:::get_workspace_children(symbol)$children
+    expect_identical(children[[1L]]$str, "$ s: sess_test_stream")
+  })
+}

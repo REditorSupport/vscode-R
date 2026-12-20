@@ -83,6 +83,85 @@ workspace_length <- function(object) {
   if (has_method) NULL else length(object)
 }
 
+# The tables of other packages that the data viewer opens, described from the
+# metadata they already hold, as jdv lists them in its resource tree. An entry
+# with `dim` or `length` calls that package method, so it matches only the
+# package's own classes as the first class. Other entries are described by
+# class alone. Nothing here may scan data, run a query, or resolve a schema:
+# the Workspace view is refreshed after every top-level command.
+workspace_foreign_tables <- list(
+  # Tables and record batches are materialized. A reader holds its schema and
+  # reports unknown rows without reading a batch.
+  list(
+    package = "arrow",
+    classes = c("Table", "RecordBatch", "RecordBatchReader", "RecordBatchStreamReader"),
+    dim = function(x) dim(x)
+  ),
+  # dim() of a dataset or a query can scan or run the query to count rows, so
+  # only the columns are counted. names() reads the stored schema or the
+  # columns the query selected.
+  list(
+    package = "arrow",
+    classes = c(
+      "Dataset",
+      "FileSystemDataset",
+      "InMemoryDataset",
+      "UnionDataset",
+      "arrow_dplyr_query"
+    ),
+    dim = function(x) c(NA, length(names(x)))
+  ),
+  list(package = "polars", classes = "polars_data_frame", dim = function(x) dim(x)),
+  list(package = "polars", classes = "polars_series", length = function(x) length(x)),
+  # Resolving the schema of a lazy frame can read a file or remote storage,
+  # and reading the schema of a stream can wait on its producer.
+  list(package = "polars", classes = "polars_lazy_frame"),
+  list(package = "nanoarrow", classes = "nanoarrow_array_stream")
+)
+
+# Non-negative whole numbers as doubles, the first possibly NA, or NULL.
+workspace_counts <- function(values, n) {
+  if (!typeof(values) %in% c("integer", "double") || is.object(values) || length(values) != n) {
+    return(NULL)
+  }
+  values <- as.double(values)
+  known <- if (n > 1L && is.na(values[[1L]])) values[-1L] else values
+  if (anyNA(known) || !all(is.finite(known)) || any(known < 0) || any(known != floor(known))) {
+    return(NULL)
+  }
+  values
+}
+
+# The Workspace description of a table of another package, such as
+# "Table: 150 x 5" or "FileSystemDataset: ? x 3", or NULL for other objects.
+# A package that is not loaded is never loaded for this.
+workspace_foreign_str <- function(object, loaded = isNamespaceLoaded) {
+  classes <- class(object)
+  for (entry in workspace_foreign_tables) {
+    calls <- !is.null(entry$dim) || !is.null(entry$length)
+    matched <- if (calls) classes[[1L]] %in% entry$classes else any(entry$classes %in% classes)
+    if (!matched || !loaded(entry$package)) {
+      next
+    }
+    first_class <- classes[[1L]]
+    if (!is.null(entry$dim)) {
+      dims <- workspace_counts(tryCatch(entry$dim(object), error = function(e) NULL), 2L)
+      if (!is.null(dims)) {
+        counts <- ifelse(is.na(dims), "?", sprintf("%.0f", dims))
+        return(paste0(first_class, ": ", paste(counts, collapse = " x ")))
+      }
+    }
+    if (!is.null(entry$length)) {
+      size <- workspace_counts(tryCatch(entry$length(object), error = function(e) NULL), 1L)
+      if (!is.null(size)) {
+        return(paste0(first_class, ", length ", sprintf("%.0f", size)))
+      }
+    }
+    return(first_class)
+  }
+  NULL
+}
+
 get_workspace_data <- function(revision = NULL) {
   env <- .GlobalEnv
   all_names <- workspace_env_names(env)
@@ -108,11 +187,14 @@ get_workspace_data <- function(revision = NULL) {
       attr(obj, "dim", exact = TRUE)
     }
     first_class <- if (length(obj_class)) obj_class[[1]] else obj_type
+    foreign_str <- workspace_foreign_str(obj)
     info <- list(
       class = class(obj),
       type = obj_type,
       length = obj_length,
-      str = if (!is.null(obj_dim)) {
+      str = if (!is.null(foreign_str)) {
+        foreign_str
+      } else if (!is.null(obj_dim)) {
         paste0(first_class, ": ", paste(obj_dim, collapse = " x "))
       } else if (obj_type == "environment") {
         "<environment>"
@@ -339,6 +421,10 @@ workspace_format_values <- function(values) {
 }
 
 workspace_child_summary <- function(object) {
+  foreign_str <- workspace_foreign_str(object)
+  if (!is.null(foreign_str)) {
+    return(foreign_str)
+  }
   if (is.atomic(object) || inherits(object, "POSIXlt")) {
     size <- length(object)
     type <- if (is.object(object)) {

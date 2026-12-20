@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The Workspace viewer describes Arrow and Polars objects by their class and the size they already store, such as `Table: 150 x 5` or `FileSystemDataset: ? x 3`, instead of `<environment>`. Row counts that would need a scan or a query are shown as `?`.
+
 ## 3.6.0 - 2026-12-13
 
 ### Compatibility and upgrade notes
