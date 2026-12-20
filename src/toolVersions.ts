@@ -1,7 +1,7 @@
 // Minimum versions of the CRAN packages vscode-R can install into its managed tool library.
 // Shared by consent eligibility and R package preparation.
 export const TOOL_MINIMUM_VERSIONS = {
-    // TODO: Use the CRAN release of jdv that adds host view kinds once it is out.
+    // TODO: Use 0.1.2, the CRAN release of jdv that adds host view kinds.
     jdv: '0.1.1.9000',
     jgd: '0.1.0',
     // The first release that exports the document position and range helpers used by sess.

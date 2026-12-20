@@ -590,7 +590,7 @@ handle_plot_latest <- function(params) {
 
 # The oldest jdv release whose handle API and protocol sess implements, including
 # the view kinds a host declares to jdv_connect().
-# TODO: Use the CRAN release of jdv that adds host view kinds once it is out.
+# TODO: Use 0.1.2, the CRAN release of jdv that adds host view kinds.
 .jdv_min_version <- "0.1.1.9000"
 
 # Whether the jdv namespace loads and is a supported version. An older
@@ -613,11 +613,7 @@ handle_plot_latest <- function(params) {
 }
 
 .jdv_supported <- function() {
-  isNamespaceLoaded("jdv") &&
-    package_version(getNamespaceVersion("jdv")) >= .jdv_min_version &&
-    # TODO: Drop this check with the CRAN release. Earlier development builds
-    # share the version number but have no host argument.
-    "host" %in% names(formals(jdv::jdv_connect))
+  isNamespaceLoaded("jdv") && package_version(getNamespaceVersion("jdv")) >= .jdv_min_version
 }
 
 # Make sure jdv has a persistent connection to the viewer host of the client
