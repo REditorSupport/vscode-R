@@ -613,7 +613,11 @@ handle_plot_latest <- function(params) {
 }
 
 .jdv_supported <- function() {
-  isNamespaceLoaded("jdv") && package_version(getNamespaceVersion("jdv")) >= .jdv_min_version
+  isNamespaceLoaded("jdv") &&
+    package_version(getNamespaceVersion("jdv")) >= .jdv_min_version &&
+    # TODO: Drop this check with the CRAN release. Earlier development builds
+    # share the version number but have no host argument.
+    "host" %in% names(formals(jdv::jdv_connect))
 }
 
 # Make sure jdv has a persistent connection to the viewer host of the client
@@ -631,9 +635,13 @@ handle_plot_latest <- function(params) {
   tryCatch(
     {
       connection <- jdv::jdv_connection()
+      # The session id tells the connection sess opened from one that the user
+      # opened to the same address after disconnecting it.
       owned <- identical(connection$state, "connected") &&
         is.character(.sess_env$jdv_address) &&
-        identical(connection$address, .sess_env$jdv_address)
+        identical(connection$address, .sess_env$jdv_address) &&
+        !is.null(connection$session) &&
+        identical(connection$session, .sess_env$jdv_session)
       # jdv_connect() can finish cleaning up a closing transport after its peer
       # disconnected. It still refuses a transport that is in use.
       if (!owned && !connection$state %in% c("disconnected", "closing")) {
@@ -650,7 +658,8 @@ handle_plot_latest <- function(params) {
       if (owned) {
         # The declaration is fixed when the connection starts.
         if (
-          identical(address, connection$address) && identical(view_kinds, .sess_env$jdv_view_kinds)
+          identical(address, connection$address) &&
+            .jdv_same_view_kinds(view_kinds, .sess_env$jdv_view_kinds)
         ) {
           return(TRUE)
         }
@@ -658,13 +667,25 @@ handle_plot_latest <- function(params) {
       }
       # An explicit address leaves discovery.json and the `jdv.address` option of
       # other jdv hosts the user may run alone.
-      jdv::jdv_connect(address, host = if (!is.null(view_kinds)) list(view_kinds = view_kinds))
+      connection <- jdv::jdv_connect(
+        address,
+        host = if (!is.null(view_kinds)) list(view_kinds = view_kinds)
+      )
       .sess_env$jdv_address <- address
+      .sess_env$jdv_session <- connection$session
       .sess_env$jdv_view_kinds <- view_kinds
       TRUE
     },
     error = function(e) FALSE
   )
+}
+
+# Whether two declarations are the same: both absent, or the same set of kinds.
+.jdv_same_view_kinds <- function(a, b) {
+  if (is.null(a) || is.null(b)) {
+    return(is.null(a) && is.null(b))
+  }
+  setequal(a, b)
 }
 
 # The current route, with the listener `address` and the `view_kinds` it
@@ -693,12 +714,19 @@ handle_plot_latest <- function(params) {
     return(invisible(NULL))
   }
   address <- .sess_env$jdv_address
+  session <- .sess_env$jdv_session
   .sess_env$jdv_address <- NULL
+  .sess_env$jdv_session <- NULL
   .sess_env$jdv_view_kinds <- NULL
   if (isNamespaceLoaded("jdv")) {
     try(
       {
-        if (identical(jdv::jdv_connection()$address, address)) {
+        connection <- jdv::jdv_connection()
+        if (
+          identical(connection$address, address) &&
+            !is.null(session) &&
+            identical(connection$session, session)
+        ) {
           jdv::jdv_disconnect()
         }
       },

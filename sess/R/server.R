@@ -683,7 +683,13 @@ connect <- function(
   if (is.character(kinds)) {
     kinds <- as.list(kinds)
   }
-  if (!is.list(kinds) || !length(kinds) || !all(vapply(kinds, .ipc_json_string, logical(1L)))) {
+  # A JSON object arrives as a named list.
+  if (
+    !is.list(kinds) ||
+      !is.null(names(kinds)) ||
+      !length(kinds) ||
+      !all(vapply(kinds, .ipc_json_string, logical(1L)))
+  ) {
     return(NULL)
   }
   kinds <- unique(unlist(kinds, use.names = FALSE))
@@ -787,7 +793,7 @@ dispatch_message <- function(line) {
           .set_jdv_route(list(
             address = p$address,
             revision = p$revision,
-            view_kinds = p$view_kinds
+            view_kinds = p[["view_kinds"]]
           ))
           TRUE
         },

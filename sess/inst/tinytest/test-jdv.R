@@ -32,6 +32,8 @@ local({
   expect_null(kinds(list("grid", "tree", "")))
   expect_null(kinds(list("grid", "tree", 1)))
   expect_null(kinds("grid, tree"))
+  # A JSON object is not a list of kinds.
+  expect_null(kinds(list(a = "grid", b = "tree", c = "object")))
 })
 
 # View() uses jdv over a persistent connection to the viewer host when jdv is installed.
@@ -147,7 +149,8 @@ local({
   expect_identical(jdv::jdv_connection()$state, "embedded")
   jdv::jdv_disconnect()
 
-  # A minimal viewer host: it records every line that jdv sends.
+  # A minimal viewer host: it records every line that jdv sends, over one
+  # connection after another.
   received <- tempfile(fileext = ".jsonl")
   port <- NULL
   for (candidate in sample(20000:60000, 20L)) {
@@ -159,11 +162,14 @@ local({
         "
       args <- commandArgs(TRUE)
       server <- serverSocket(as.integer(args[1L]))
-      connection <- socketAccept(server, blocking = TRUE, open = 'r+')
       repeat {
-        line <- readLines(connection, n = 1L)
-        if (!length(line)) break
-        cat(line, '\\n', file = args[2L], append = TRUE, sep = '')
+        connection <- socketAccept(server, blocking = TRUE, open = 'r+')
+        repeat {
+          line <- readLines(connection, n = 1L)
+          if (!length(line)) break
+          cat(line, '\\n', file = args[2L], append = TRUE, sep = '')
+        }
+        close(connection)
       }
     ",
         candidate,
@@ -505,16 +511,41 @@ local({
   expect_identical(method_view$kind, "object")
 
   # The declaration is fixed when a connection starts, so a host that changes it,
-  # here to none, gets a new connection, and an unchanged one keeps it.
+  # here to none, gets a new connection, and an unchanged one, in any order,
+  # keeps it.
   configured <- runtime$attach_jdv
   declared_session <- jdv::jdv_connection()$session
+  runtime$attach_jdv$view_kinds <- c("object", "tree", "grid")
   expect_true(sess:::.jdv_connect())
   expect_identical(jdv::jdv_connection()$session, declared_session)
   runtime$attach_jdv <- list(address = address)
-  expect_true(sess:::.jdv_connect())
+  hellos <- function() {
+    Filter(function(message) identical(message$method, "hello"), host_messages(0L))
+  }
+  expect_length(hellos(), 1L)
+  utils::View(viewed_function, "undeclared")
+  wait_generations("undeclared", 1L)
   expect_false(identical(jdv::jdv_connection()$session, declared_session))
   expect_null(runtime$jdv_view_kinds)
+  # The new connection does not declare object views, so the function opens as a tree.
+  expect_length(hellos(), 2L)
+  expect_false("object" %in% unlist(hellos()[[2L]]$params$view_kinds))
+  undeclared <- Filter(
+    function(open) identical(open$title, "undeclared"),
+    lapply(opens(), `[[`, "params")
+  )
+  expect_identical(undeclared[[1L]]$kind, "tree")
   runtime$attach_jdv <- configured
+
+  # A connection that the user opens to the same address after disconnecting the
+  # one of sess is not taken over or closed.
+  jdv::jdv_disconnect()
+  user_session <- jdv::jdv_connect(address)$session
+  expect_false(sess:::.jdv_connect())
+  expect_identical(jdv::jdv_connection()$session, user_session)
+  sess:::.jdv_release()
+  expect_identical(jdv::jdv_connection()$session, user_session)
+  jdv::jdv_disconnect()
 
   runtime$attach_jdv <- list(unavailable = list(code = "listener_failed", message = "No listener"))
   expect_false(sess:::.jdv_connect())
