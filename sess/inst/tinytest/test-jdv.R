@@ -550,6 +550,8 @@ local({
   runtime$attach_jdv <- list(unavailable = list(code = "listener_failed", message = "No listener"))
   expect_false(sess:::.jdv_connect())
   runtime$attach_jdv <- configured
+  expect_true(sess:::.jdv_connect())
+  expect_identical(jdv::jdv_connection()$state, "connected")
   # Disconnecting clears the attach address and releases the owned jdv connection.
   sess:::.transport_disconnect(silent = TRUE)
   expect_null(runtime$attach_jdv)
