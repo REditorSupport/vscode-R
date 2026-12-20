@@ -20,6 +20,7 @@ When jdv is available, `View()` will open a tab to view the object.
 | [Apache Arrow](https://arrow.apache.org/docs/r/) tables, batches, readers, datasets, and dplyr queries | forward-only table viewer |
 | Polars DataFrame, Series, or LazyFrame | forward-only table viewer |
 | nanoarrow array stream | forward-only table viewer |
+| functions, unevaluated expressions, symbols, and formulas | read-only editor |
 | other R objects, including lists | tree viewer |
 
 ### jdv
@@ -30,7 +31,8 @@ The jdv data viewer and its preparation at session startup are new in vscode-R 3
 
 The [jdv](https://cran.r-project.org/package=jdv) package can serve `View()` for
 data frames, matrices, lists, functions and Arrow data. vscode-R checks for a
-compatible copy (0.1.1.9000 or later) when it starts or attaches a terminal session, starts R
+compatible copy (0.1.1.9000 or later; until it reaches CRAN, install it from
+<https://eitsupi.r-universe.dev> and restart R) when it starts or attaches a terminal session, starts R
 Interactive, or explicitly adopts an existing arf session. If it needs to install
 jdv, it asks during setup and installs into a vscode-R-managed library. User and
 project libraries are left alone. A source build may need system build tools.
@@ -65,8 +67,8 @@ jdv reads the pages, sorts and filters in R.
   their packages. Only nanoarrow array streams require nanoarrow.
 - On R >= 4.6, `View(df)` follows the variable `df`: assigning a new value to it
   updates the open view. **View** on a top-level Workspace item follows its
-  variable in the same way; nested items, forward-only streams, and functions
-  do not. Turn
+  variable in the same way; nested items, forward-only streams, and objects
+  shown in a read-only editor do not. Turn
   this off with `options(sess.dataviewer.track = FALSE)` in R, or for R
   terminals with `r.session.viewers.trackVariables`; the R option takes
   precedence. **Follow** in the viewer toolbar pauses and resumes following; it
@@ -107,13 +109,13 @@ to a positive number.
 
 The list viewer supports collapsing nodes.
 
-### Functions
+### Read-only editor
 
-Functions and methods open in a read-only editor. The editor shows R source
-when available and plain text otherwise. Each tab keeps the value shown when you
-opened it: reassigning the variable leaves the tab unchanged, even when variable
-tracking is enabled. Open the function again to see its new definition in a
-separate tab.
+Functions and methods, as well as unevaluated expressions, symbols, and
+formulas, open in a read-only editor. The editor shows R source when available
+and plain text otherwise. Each tab keeps the value shown when you opened it:
+reassigning the variable leaves the tab unchanged, even when variable tracking
+is enabled. Open the object again to see its new value in a separate tab.
 
 ## Plot viewer
 

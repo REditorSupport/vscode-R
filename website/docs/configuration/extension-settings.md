@@ -88,7 +88,7 @@ default. Set it to `500` to keep the previous behavior.
 - `r.session.viewers.trackVariables`: with [jdv](../features/interactive-viewers.md#jdv)
   and R >= 4.6, update the data viewer when the variable passed to `View()` is
   reassigned. Applies to R terminals started or attached after the setting is
-  changed. Functions open as snapshots and are not updated.
+  changed. Objects shown in a read-only editor, such as functions, are not updated.
 
 ## R Markdown Settings
 

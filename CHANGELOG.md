@@ -4,7 +4,7 @@
 
 ### Compatibility and upgrade notes
 
-- The VS Code viewers now require jdv 0.1.1.9000 or later.
+- The VS Code data and list viewers now require jdv 0.1.1.9000 or later.
 
 ### New features
 
