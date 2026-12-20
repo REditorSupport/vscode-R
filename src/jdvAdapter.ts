@@ -124,20 +124,10 @@ export function parseDescriptor(value: unknown): JdvDescriptor {
     ) {
         throw new Error('Invalid jdv view descriptor');
     }
-    // An omitted capabilities object or flag means false.
-    const supplied = value.capabilities === undefined ? {} : value.capabilities;
-    if (
-        !isObject(supplied) ||
-        CAPABILITY_NAMES.some((name) => name in supplied && typeof supplied[name] !== 'boolean')
-    ) {
-        throw new Error('Invalid jdv view descriptor capabilities');
-    }
-    const capabilities = Object.fromEntries(
-        CAPABILITY_NAMES.map((name) => [name, supplied[name] === true]),
-    );
+    const capabilities = parseCapabilities(value.capabilities);
     value.capabilities = capabilities;
     if (value.kind === 'grid') {
-        validateGridDescriptor(value, capabilities as unknown as JdvCapabilities);
+        validateGridDescriptor(value, capabilities);
     }
     const descriptor = value as unknown as JdvDescriptor;
     // `reason` is optional and may gain values; keep only a string.
@@ -151,6 +141,20 @@ export function parseDescriptor(value: unknown): JdvDescriptor {
         delete descriptor.tracking;
     }
     return descriptor;
+}
+
+/** Validate a `capabilities` object; an omitted object or flag means false. */
+function parseCapabilities(value: unknown): JdvCapabilities {
+    const supplied = value === undefined ? {} : value;
+    if (
+        !isObject(supplied) ||
+        CAPABILITY_NAMES.some((name) => name in supplied && typeof supplied[name] !== 'boolean')
+    ) {
+        throw new Error('Invalid jdv view descriptor capabilities');
+    }
+    return Object.fromEntries(
+        CAPABILITY_NAMES.map((name) => [name, supplied[name] === true]),
+    ) as unknown as JdvCapabilities;
 }
 
 function validateGridDescriptor(value: JsonObject, capabilities: JdvCapabilities): void {
@@ -249,6 +253,8 @@ export interface JdvObjectDescriptor {
 
 const REPRESENTATION_TYPE = /^[a-z0-9][a-z0-9_-]*(\.[a-z0-9][a-z0-9_-]*)+$/;
 const LANGUAGE = /^[!-~]{1,64}$/;
+/** A lowercase media type without parameters, as in RFC 6838. */
+const MEDIA_TYPE = /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/;
 
 /**
  * Validate the params of a `view/open` of kind `object`. Only `snapshot` access is
@@ -270,6 +276,7 @@ export function parseObjectDescriptor(value: unknown): JdvObjectDescriptor {
     if (value.access !== 'snapshot' || value.encoding !== 'jdv-json') {
         throw invalid('access or encoding');
     }
+    parseCapabilities(value.capabilities);
     if (!Array.isArray(value.representations) || value.representations.length === 0) {
         throw invalid('representations');
     }
@@ -282,7 +289,7 @@ export function parseObjectDescriptor(value: unknown): JdvObjectDescriptor {
             item.type.length > 128 ||
             !REPRESENTATION_TYPE.test(item.type) ||
             typeof item.media_type !== 'string' ||
-            item.media_type === '' ||
+            !MEDIA_TYPE.test(item.media_type) ||
             !('data' in item)
         ) {
             throw invalid('representation');
@@ -330,6 +337,8 @@ export function parseObjectDescriptor(value: unknown): JdvObjectDescriptor {
 /** What a host shows of an object view: the first representation it can display. */
 export interface ObjectViewText {
     text: string;
+    /** The representation type, such as `jdv.source`. */
+    type: string;
     /** `metadata.language`, a display hint only. */
     language?: string;
     truncated: boolean;
@@ -340,28 +349,43 @@ export function objectViewText(descriptor: JdvObjectDescriptor): ObjectViewText 
     const shown = descriptor.representations.find((item) => item.media_type === 'text/plain')!;
     return {
         text: shown.data as string,
+        type: shown.type,
         language: shown.metadata?.language,
         truncated: shown.metadata?.truncated === true,
     };
 }
 
 /**
- * A file name for the editor tab. Only R source gets the `.R` extension, which
- * selects the R language; anything else is shown as plain text.
+ * A file name for the editor tab. Its extension selects the language: R source
+ * gets `.R` and everything else `.txt`, whatever the title ends with.
  */
-export function objectViewFileName(title: string, language?: string, truncated = false): string {
+export function objectViewFileName(title: string, shown: ObjectViewText): string {
     // eslint-disable-next-line no-control-regex
-    let name = title.replace(/[\u0000-\u001f\u007f/\\:*?"<>|]/g, '_').trim();
-    if (name.length > 100) {
-        name = `${name.slice(0, 100)}…`;
+    const characters = Array.from(title.replace(/[\u0000-\u001f\u007f/\\:*?"<>|]/g, '_').trim());
+    let name = characters.slice(0, 100).join('');
+    if (characters.length > 100) {
+        name += '…';
     }
     if (!name || name === '.' || name === '..') {
         name = 'View';
     }
-    if (truncated) {
+    if (shown.truncated) {
         name += ' (truncated)';
     }
-    return language === 'r' ? `${name}.R` : name;
+    return shown.type === 'jdv.source' && shown.language === 'r' ? `${name}.R` : `${name}.txt`;
+}
+
+/**
+ * Whether an object view replaces an open panel with the same view id: only a
+ * newer generation from the same R connection does. View ids are not unique
+ * across connections.
+ */
+export function objectViewReplaces(
+    panel: { peer: unknown; generation: number },
+    peer: unknown,
+    generation: number,
+): boolean {
+    return panel.peer === peer && generation > panel.generation;
 }
 
 // ---------------------------------------------------------------------------

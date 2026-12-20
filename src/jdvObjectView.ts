@@ -44,7 +44,7 @@ export async function showObjectView(
     // A host-issued id keeps documents of the same title apart.
     const uri = vscode.Uri.from({
         scheme: OBJECT_VIEW_SCHEME,
-        path: `/${nextId++}/${objectViewFileName(title, shown.language, shown.truncated)}`,
+        path: `/${nextId++}/${objectViewFileName(title, shown)}`,
     });
     const key = uri.toString();
     contents.set(key, shown.text);

@@ -1,5 +1,10 @@
 import * as assert from 'node:assert/strict';
-import { objectViewFileName, objectViewText, parseObjectDescriptor } from '../../jdvAdapter';
+import {
+    objectViewFileName,
+    objectViewReplaces,
+    objectViewText,
+    parseObjectDescriptor,
+} from '../../jdvAdapter';
 
 const source = {
     type: 'jdv.source',
@@ -38,6 +43,7 @@ suite('jdv object views', () => {
         assert.equal(parsed.parent, 'v-1');
         assert.deepEqual(objectViewText(parsed), {
             text: 'function(x) x + 1',
+            type: 'jdv.source',
             language: 'r',
             truncated: false,
         });
@@ -60,6 +66,7 @@ suite('jdv object views', () => {
         assert.equal(parsed.title, null);
         assert.deepEqual(objectViewText(parsed), {
             text: '<b>not markup</b>',
+            type: 'example.note',
             language: undefined,
             truncated: true,
         });
@@ -71,11 +78,17 @@ suite('jdv object views', () => {
             descriptor({ access: undefined }),
             descriptor({ encoding: 'arrow-ipc' }),
             descriptor({ generation: 0 }),
+            descriptor({ capabilities: { refresh: 1 } }),
             descriptor({ representations: [] }),
             descriptor({ representations: [{ ...source, type: 'source' }] }),
             descriptor({ representations: [{ ...source, type: 'Jdv.Source' }] }),
             descriptor({ representations: [source, { ...source, data: 'again' }] }),
             descriptor({ representations: [{ ...source, data: 1 }] }),
+            descriptor({ representations: [source, { ...source, media_type: '???' }] }),
+            descriptor({ representations: [{ ...source, media_type: 'Text/Plain' }] }),
+            descriptor({
+                representations: [{ ...source, media_type: 'text/plain; charset=utf-8' }],
+            }),
             descriptor({ representations: [{ type: 'jdv.source', media_type: 'text/plain' }] }),
             descriptor({ representations: [{ ...source, metadata: { language: '' } }] }),
             descriptor({ representations: [{ ...source, metadata: { language: 'r lang' } }] }),
@@ -89,12 +102,32 @@ suite('jdv object views', () => {
         }
     });
 
-    test('names the editor tab from the title', () => {
-        assert.equal(objectViewFileName('f', 'r'), 'f.R');
-        assert.equal(objectViewFileName('x$method', 'r'), 'x$method.R');
-        assert.equal(objectViewFileName('a/b:c', 'python'), 'a_b_c');
-        assert.equal(objectViewFileName('`+`', undefined, true), '`+` (truncated)');
-        assert.equal(objectViewFileName('..', 'r'), 'View.R');
-        assert.equal(objectViewFileName('x'.repeat(120)).length, 101);
+    test('names the editor tab from the title and the shown representation', () => {
+        const r = { text: '', type: 'jdv.source', language: 'r', truncated: false };
+        const text = { text: '', type: 'jdv.text', truncated: false };
+        assert.equal(objectViewFileName('f', r), 'f.R');
+        assert.equal(objectViewFileName('x$method', r), 'x$method.R');
+        assert.equal(objectViewFileName('a/b:c', text), 'a_b_c.txt');
+        // Only R source is shown as R, and a title cannot choose another language.
+        assert.equal(objectViewFileName('f', { ...r, type: 'example.code' }), 'f.txt');
+        assert.equal(objectViewFileName('note.js', text), 'note.js.txt');
+        assert.equal(
+            objectViewFileName('`+`', { ...text, truncated: true }),
+            '`+` (truncated).txt',
+        );
+        assert.equal(objectViewFileName('..', r), 'View.R');
+        // A long title is cut between code points, so it stays valid in a URI.
+        const long = objectViewFileName(`${'x'.repeat(99)}\u{1F600}y`, text);
+        assert.equal(long, `${'x'.repeat(99)}\u{1F600}….txt`);
+        assert.doesNotThrow(() => encodeURIComponent(long));
+    });
+
+    test('replaces only a newer generation of a panel of the same connection', () => {
+        const peer = {};
+        assert.equal(objectViewReplaces({ peer, generation: 1 }, peer, 2), true);
+        assert.equal(objectViewReplaces({ peer, generation: 2 }, peer, 2), false);
+        assert.equal(objectViewReplaces({ peer, generation: 2 }, peer, 1), false);
+        // View ids repeat across R connections.
+        assert.equal(objectViewReplaces({ peer, generation: 1 }, {}, 2), false);
     });
 });

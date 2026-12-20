@@ -12,6 +12,7 @@ import {
     JdvDescriptor,
     JdvObjectDescriptor,
     cellOpenParams,
+    objectViewReplaces,
     JdvRequestError,
     JdvTracking,
     JsonObject,
@@ -119,7 +120,7 @@ export function getJdvAddress(sessionId: string, hostKey = sessionId): Promise<s
         host = JdvHost.create({
             viewOpen: (peer, params) => {
                 if (params.kind === 'object') {
-                    openObjectView(params, sessionId, peer, rowCountScope(sessionId, address));
+                    openObjectView(params, sessionId, peer);
                     return;
                 }
                 let descriptor: JdvDescriptor;
@@ -284,38 +285,42 @@ function errorMessage(error: unknown): string {
 /**
  * Show an object view, such as the source of a function, in a read-only editor.
  * Its `view/open` carries everything to display, so R releases the view at once.
- * It reuses the view id of a panel when R replaced that view, as View() with the
- * same title does, so the outdated panel is closed.
+ * A newer generation of a view that a panel of the same connection shows, as
+ * View() with the same title makes, replaces it, so that panel is closed.
  */
-function openObjectView(
-    params: JsonObject,
-    sessionId: string | null,
-    peer: JdvPeer,
-    hintScope: string,
-): void {
+function openObjectView(params: JsonObject, sessionId: string | null, peer: JdvPeer): void {
+    const { view, generation } = params;
+    const identified =
+        typeof view === 'string' &&
+        view !== '' &&
+        typeof generation === 'number' &&
+        Number.isSafeInteger(generation) &&
+        generation > 0;
+    const existing = identified ? panels.get(panelKey(sessionId, view)) : undefined;
+    const replaced =
+        existing &&
+        objectViewReplaces(
+            { peer: existing.peer, generation: existing.descriptor.generation },
+            peer,
+            generation as number,
+        )
+            ? existing
+            : undefined;
+    // Replaced in R: the panel's generation no longer exists, so it must not close it again.
+    if (replaced) {
+        replaced.closed = 'This view was replaced in R.';
+    }
+    if (identified) {
+        void peer.request('view/close', { view, generation }).catch(() => undefined);
+    }
     let descriptor: JdvObjectDescriptor;
     try {
         descriptor = parseObjectDescriptor(params);
     } catch (e) {
         void window.showErrorMessage(`Unable to open the viewer: ${errorMessage(e)}`);
-        if (typeof params.view === 'string' && Number.isSafeInteger(params.generation)) {
-            void peer
-                .request('view/close', { view: params.view, generation: params.generation })
-                .catch(() => undefined);
-        }
         return;
     }
-    const { view, generation } = descriptor;
-    void peer.request('view/close', { view, generation }).catch(() => undefined);
-    const existing = panels.get(panelKey(sessionId, view));
-    if (existing) {
-        if (existing.hintScope === hintScope && generation < existing.descriptor.generation) {
-            return;
-        }
-        // The panel's generation was replaced in R, so it must not close the view again.
-        existing.closed = 'This view was replaced in R.';
-        existing.panel.dispose();
-    }
+    replaced?.panel.dispose();
     const viewer = viewerColumn();
     if (!viewer) {
         return;
@@ -326,7 +331,7 @@ function openObjectView(
             : panels.get(panelKey(sessionId, descriptor.parent));
     const title =
         (typeof descriptor.title === 'string' ? viewTitle(descriptor.title) : undefined) ??
-        parent?.childTitle ??
+        (parent?.peer === peer ? parent.childTitle : undefined) ??
         'View';
     showObjectView(descriptor, title, ViewColumn[viewer as keyof typeof ViewColumn]).catch(
         (error: unknown) => {
