@@ -43,6 +43,9 @@ jobs:
       - uses: r-lib/actions/setup-r@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05 # v2
         with:
           use-public-rspm: true
+          # TODO: Drop the R-universe repository once jdv with host view kinds
+          # is on CRAN. sess needs a newer jdv than CRAN has.
+          extra-repositories: https://eitsupi.r-universe.dev
       - uses: r-lib/actions/setup-r-dependencies@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05 # v2
         with:
           working-directory: sess
@@ -54,6 +57,9 @@ jobs:
         # covr 4.0.0 Suggests itself, which conflicts with an exact pak pin
         # when setup-r-dependencies includes all suggested dependencies.
         run: remotes::install_version("covr", version = "4.0.0", dependencies = NA, upgrade = "never")
+        shell: Rscript {0}
+      - name: Verify jdv for the VS Code viewer
+        run: stopifnot(packageVersion("jdv") >= "0.1.1.9000")
         shell: Rscript {0}
       - name: Prepare sess package
         run: node scripts/prepare-sess.js

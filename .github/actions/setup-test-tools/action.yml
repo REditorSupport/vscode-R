@@ -15,6 +15,9 @@ runs:
     - uses: r-lib/actions/setup-r@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05 # v2
       with:
         use-public-rspm: true
+        # TODO: Drop the R-universe repository once jdv with host view kinds is
+        # on CRAN. sess needs a newer jdv than CRAN has.
+        extra-repositories: https://eitsupi.r-universe.dev
     - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
     - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:

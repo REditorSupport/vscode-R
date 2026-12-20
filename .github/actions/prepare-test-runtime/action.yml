@@ -41,6 +41,12 @@ runs:
         }
         stopifnot(packageVersion("httpgd") >= "2.0.1")
       shell: Rscript {0}
+    - name: Verify jdv for the VS Code viewer
+      run: |
+        version <- packageVersion("jdv")
+        message("jdv ", version)
+        stopifnot(version >= "0.1.1.9000")
+      shell: Rscript {0}
     - name: Compile test files
       run: pnpm run clean && pnpm exec tsc
       shell: bash
