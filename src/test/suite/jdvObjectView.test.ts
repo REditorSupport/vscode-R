@@ -126,12 +126,6 @@ class FakeProducer {
     }
 }
 
-function objectViewDocuments(): vscode.TextDocument[] {
-    return vscode.workspace.textDocuments.filter(
-        (document) => document.uri.scheme === OBJECT_VIEW_SCHEME,
-    );
-}
-
 function tabs(): vscode.Tab[] {
     return vscode.window.tabGroups.all.flatMap((group) => group.tabs);
 }
@@ -140,6 +134,20 @@ function objectViewTabs(): vscode.Tab[] {
     return tabs().filter(
         (tab) =>
             tab.input instanceof vscode.TabInputText && tab.input.uri.scheme === OBJECT_VIEW_SCHEME,
+    );
+}
+
+function tabUri(tab: vscode.Tab): vscode.Uri {
+    return (tab.input as vscode.TabInputText).uri;
+}
+
+async function tabText(tab: vscode.Tab): Promise<string> {
+    return (await vscode.workspace.openTextDocument(tabUri(tab))).getText();
+}
+
+function viewerPanelTabs(label: string): vscode.Tab[] {
+    return tabs().filter(
+        (tab) => tab.input instanceof vscode.TabInputWebview && tab.label === label,
     );
 }
 
@@ -156,12 +164,15 @@ suite('jdv object views', () => {
     });
 
     teardown(async () => {
-        await vscode.window.tabGroups.close(objectViewTabs());
-        producer?.dispose();
-        producer = undefined;
-        disposeJdvHost(HOST_KEY);
-        await session.shutdownSessionWatcher();
-        sandbox.restore();
+        try {
+            await vscode.window.tabGroups.close([...objectViewTabs(), ...viewerPanelTabs('swap')]);
+        } finally {
+            producer?.dispose();
+            producer = undefined;
+            disposeJdvHost(HOST_KEY);
+            await session.shutdownSessionWatcher();
+            sandbox.restore();
+        }
     });
 
     test('keeps each snapshot readable after R releases it', async () => {
@@ -171,26 +182,29 @@ suite('jdv object views', () => {
         await waitFor(() => (producer!.closes('v-1', 1) === 1 ? true : undefined), 'close');
         producer.openObject('v-2', 1, 'f', 'function(x) x + 2');
         await waitFor(() => (producer!.closes('v-2', 1) === 1 ? true : undefined), 'close');
-        const documents = await waitFor(() => {
-            const found = objectViewDocuments();
+        const opened = await waitFor(() => {
+            const found = objectViewTabs();
             return found.length === 2 ? found : undefined;
-        }, 'two object view documents');
-        assert.notStrictEqual(documents[0].uri.toString(), documents[1].uri.toString());
-        assert.deepStrictEqual(documents.map((document) => document.languageId).sort(), ['r', 'r']);
-        assert.deepStrictEqual(documents.map((document) => document.getText()).sort(), [
-            'function(x) x + 1',
-            'function(x) x + 2',
-        ]);
+        }, 'two object view tabs');
+        assert.notStrictEqual(tabUri(opened[0]).toString(), tabUri(opened[1]).toString());
+        assert.ok(opened.every((tab) => tabUri(tab).path.endsWith('/f.R')));
+        const texts = await Promise.all(opened.map(tabText));
+        assert.deepStrictEqual([...texts].sort(), ['function(x) x + 1', 'function(x) x + 2']);
+        for (const tab of opened) {
+            const document = await vscode.workspace.openTextDocument(tabUri(tab));
+            assert.strictEqual(document.languageId, 'r');
+        }
 
-        // Closing one tab leaves the other document readable.
-        const first = objectViewTabs().find(
-            (tab) =>
-                (tab.input as vscode.TabInputText).uri.toString() === documents[0].uri.toString(),
-        );
-        assert.ok(first);
-        await vscode.window.tabGroups.close(first);
-        const remaining = await vscode.workspace.openTextDocument(documents[1].uri);
-        assert.strictEqual(remaining.getText(), documents[1].getText());
+        // Closing one tab leaves the other one and its text.
+        const kept = tabUri(opened[1]).toString();
+        const keptText = texts[1];
+        assert.strictEqual(await vscode.window.tabGroups.close(opened[0]), true);
+        const remaining = await waitFor(() => {
+            const found = objectViewTabs();
+            return found.length === 1 ? found : undefined;
+        }, 'one object view tab');
+        assert.strictEqual(tabUri(remaining[0]).toString(), kept);
+        assert.strictEqual(await tabText(remaining[0]), keptText);
     });
 
     test('replaces a tree panel of the same view with an object view', async () => {
@@ -208,18 +222,20 @@ suite('jdv object views', () => {
             class: ['list'],
             type: 'list',
         });
-        const panelTab = () =>
-            tabs().find(
-                (tab) => tab.input instanceof vscode.TabInputWebview && tab.label === 'swap',
-            );
-        await waitFor(panelTab, 'the tree panel');
-        producer.openObject('v-swap', 2, 'swap', 'function(x) x + 1');
-        const document = await waitFor(
-            () => objectViewDocuments().find((candidate) => candidate.uri.path.endsWith('/swap.R')),
-            'the object view document',
+        await waitFor(
+            () => (viewerPanelTabs('swap').length === 1 ? true : undefined),
+            'the tree panel',
         );
-        assert.strictEqual(document.getText(), 'function(x) x + 1');
-        await waitFor(() => (panelTab() ? undefined : true), 'the tree panel to close');
+        producer.openObject('v-swap', 2, 'swap', 'function(x) x + 1');
+        const tab = await waitFor(
+            () => objectViewTabs().find((candidate) => tabUri(candidate).path.endsWith('/swap.R')),
+            'the object view tab',
+        );
+        assert.strictEqual(await tabText(tab), 'function(x) x + 1');
+        await waitFor(
+            () => (viewerPanelTabs('swap').length === 0 ? true : undefined),
+            'the tree panel to close',
+        );
         await waitFor(() => (producer!.closes('v-swap', 2) === 1 ? true : undefined), 'close');
         // Let a stray close of the replaced generation arrive before counting it.
         await new Promise((resolve) => setTimeout(resolve, 200));
