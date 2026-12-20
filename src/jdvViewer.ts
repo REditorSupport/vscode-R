@@ -10,6 +10,7 @@ import * as vscode from 'vscode';
 import { Uri, ViewColumn, window } from 'vscode';
 import {
     JdvDescriptor,
+    JdvObjectDescriptor,
     cellOpenParams,
     JdvRequestError,
     JdvTracking,
@@ -18,12 +19,14 @@ import {
     canRefresh,
     gridColumnDefs,
     parseDescriptor,
+    parseObjectDescriptor,
     parseTracking,
     revealsPanel,
     viewTitle,
 } from './jdvAdapter';
 import { fetchGridPage } from './jdvGrid';
 import { SequentialStream } from './jdvArrow';
+import { showObjectView } from './jdvObjectView';
 import { JdvHost, JdvPeer } from './jdvTransport';
 import { disposeJdvHostIfCurrentAddress } from './jdvHostLifecycle';
 import { extensionContext } from './extension';
@@ -115,6 +118,10 @@ export function getJdvAddress(sessionId: string, hostKey = sessionId): Promise<s
         let address = '';
         host = JdvHost.create({
             viewOpen: (peer, params) => {
+                if (params.kind === 'object') {
+                    openObjectView(params, sessionId, peer, rowCountScope(sessionId, address));
+                    return;
+                }
                 let descriptor: JdvDescriptor;
                 try {
                     descriptor = parseDescriptor(params);
@@ -272,6 +279,60 @@ function errorMessage(error: unknown): string {
         return `${error.message} (${error.code})`;
     }
     return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Show an object view, such as the source of a function, in a read-only editor.
+ * Its `view/open` carries everything to display, so R releases the view at once.
+ * It reuses the view id of a panel when R replaced that view, as View() with the
+ * same title does, so the outdated panel is closed.
+ */
+function openObjectView(
+    params: JsonObject,
+    sessionId: string | null,
+    peer: JdvPeer,
+    hintScope: string,
+): void {
+    let descriptor: JdvObjectDescriptor;
+    try {
+        descriptor = parseObjectDescriptor(params);
+    } catch (e) {
+        void window.showErrorMessage(`Unable to open the viewer: ${errorMessage(e)}`);
+        if (typeof params.view === 'string' && Number.isSafeInteger(params.generation)) {
+            void peer
+                .request('view/close', { view: params.view, generation: params.generation })
+                .catch(() => undefined);
+        }
+        return;
+    }
+    const { view, generation } = descriptor;
+    void peer.request('view/close', { view, generation }).catch(() => undefined);
+    const existing = panels.get(panelKey(sessionId, view));
+    if (existing) {
+        if (existing.hintScope === hintScope && generation < existing.descriptor.generation) {
+            return;
+        }
+        // The panel's generation was replaced in R, so it must not close the view again.
+        existing.closed = 'This view was replaced in R.';
+        existing.panel.dispose();
+    }
+    const viewer = viewerColumn();
+    if (!viewer) {
+        return;
+    }
+    const parent =
+        descriptor.parent === undefined
+            ? undefined
+            : panels.get(panelKey(sessionId, descriptor.parent));
+    const title =
+        (typeof descriptor.title === 'string' ? viewTitle(descriptor.title) : undefined) ??
+        parent?.childTitle ??
+        'View';
+    showObjectView(descriptor, title, ViewColumn[viewer as keyof typeof ViewColumn]).catch(
+        (error: unknown) => {
+            void window.showErrorMessage(`Unable to open the viewer: ${errorMessage(error)}`);
+        },
+    );
 }
 
 function openJdvView(
