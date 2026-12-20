@@ -20,7 +20,7 @@ When jdv is available, `View()` will open a tab to view the object.
 | [Apache Arrow](https://arrow.apache.org/docs/r/) tables, batches, readers, datasets, and dplyr queries | forward-only table viewer |
 | Polars DataFrame, Series, or LazyFrame | forward-only table viewer |
 | nanoarrow array stream | forward-only table viewer |
-| functions, unevaluated expressions, symbols, and formulas | read-only editor |
+| functions, symbols, formulas, and calls such as `quote(x + 1)` | read-only editor |
 | other R objects, including lists | tree viewer |
 
 ### jdv
@@ -111,8 +111,8 @@ The list viewer supports collapsing nodes.
 
 ### Read-only editor
 
-Functions and methods, as well as unevaluated expressions, symbols, and
-formulas, open in a read-only editor. The editor shows R source when available
+Functions and methods, as well as symbols, formulas, and calls such as
+`quote(x + 1)`, open in a read-only editor. The editor shows R source when available
 and plain text otherwise. Each tab keeps the value shown when you opened it:
 reassigning the variable leaves the tab unchanged, even when variable tracking
 is enabled. Open the object again to see its new value in a separate tab.
