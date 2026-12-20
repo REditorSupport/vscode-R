@@ -92,6 +92,9 @@ workspace_length <- function(object) {
 # jdv. The package methods read only stored metadata; nothing here may scan
 # data, run a query, or resolve a schema, since the Workspace view is
 # refreshed after every top-level command.
+# Only the summary follows jdv's resource tree, which lists these objects as
+# leaves. R6 objects such as Arrow Tables stay expandable as environments, so
+# users can still open their methods from the Workspace view.
 workspace_foreign_tables <- list(
   # Tables and record batches are materialized. A reader holds its schema and
   # reports unknown rows without reading a batch.
