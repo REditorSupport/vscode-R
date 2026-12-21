@@ -246,7 +246,7 @@ local({
   expect_identical(calls, character())
 
   # A method bound in the global environment is not called, and an active
-  # binding of that name is not forced by the method lookup, on any refresh.
+  # binding of that name is not forced by the method lookup, on repeated calls.
   assign(
     "dim.Table",
     function(x) {
