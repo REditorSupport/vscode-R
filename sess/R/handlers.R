@@ -91,9 +91,9 @@ workspace_length <- function(object) {
 # out unrelated classes of the same name. Other entries are described by class
 # alone. The package methods read only stored metadata; nothing here may scan
 # data, run a query, or resolve a schema, since the Workspace view is
-# refreshed after every top-level command. A method that the user defines in
-# place of the package's own is not called (see workspace_user_method()), but
-# a method registered by another package still dispatches as usual, as in jdv.
+# refreshed after every top-level command. A method bound in the global
+# environment is not called (see workspace_user_method()); other methods that
+# replace the package's own still dispatch as usual, as in jdv.
 # Only the summary follows jdv's resource tree, which lists these objects as
 # leaves. R6 objects such as Arrow Tables stay expandable as environments, so
 # users can still open their methods from the Workspace view.
@@ -141,30 +141,26 @@ workspace_foreign_tables <- list(
   list(package = "nanoarrow", classes = "nanoarrow_array_stream")
 )
 
-# Whether dispatching `generic` on `classes` may find a method that is not
-# registered by a package: any binding of the method name in the global
-# environment or in an attached environment that is not a package, or an
-# active binding in an attached package. Such a method could run arbitrary
-# code, or an active binding could be forced by the method lookup itself.
-# exists() and bindingIsActive() force nothing. Exported package functions may
-# be lazy-load promises, which belong to the package like its registered
-# methods.
+# Whether the global environment binds a method that dispatching `generic` on
+# `classes` would look up, such as `dim.Table`. Such a method could run user
+# code, and the method lookup would force an active binding of that name before
+# any method is called. exists() forces nothing. A failed check, for example
+# on a class name too long for a variable name, counts as a binding.
+# Known limitation: only the global environment is checked, and only the
+# generic called here. The lookup still forces an active binding of a method
+# name in an attached environment or in the S3 registry, and one that the
+# package method's own calls look up, such as names.Schema. jdv has the same
+# limitation.
 workspace_user_method <- function(generic, classes) {
   methods <- paste0(generic, ".", c(classes, "default"))
-  env <- .GlobalEnv
-  while (!identical(env, emptyenv())) {
-    package <- startsWith(environmentName(env), "package:")
-    for (method in methods) {
-      if (
-        exists(method, envir = env, mode = "any", inherits = FALSE) &&
-          (!package || bindingIsActive(method, env))
-      ) {
-        return(TRUE)
-      }
-    }
-    env <- parent.env(env)
-  }
-  FALSE
+  tryCatch(
+    any(vapply(
+      methods,
+      function(method) exists(method, envir = .GlobalEnv, mode = "any", inherits = FALSE),
+      logical(1)
+    )),
+    error = function(e) TRUE
+  )
 }
 
 # Non-negative whole numbers that a double holds exactly, the first possibly

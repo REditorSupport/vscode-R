@@ -199,7 +199,7 @@ local({
   registry <- get(".__S3MethodsTable__.", envir = .BaseNamespaceEnv, inherits = FALSE)
   previous <- mget(intersect(names(methods), ls(registry, all.names = TRUE)), registry)
   list2env(methods, registry)
-  user_methods <- c("dim.Table", "dim.RecordBatch")
+  user_methods <- "dim.Table"
   previous_user <- mget(intersect(user_methods, ls(.GlobalEnv, all.names = TRUE)), .GlobalEnv)
   on.exit({
     rm(list = names(methods), envir = registry)
@@ -245,8 +245,8 @@ local({
   expect_null(describe(fake("polars_lazy_frame"), "arrow"))
   expect_identical(calls, character())
 
-  # A method that the user defines in place of the package's own is not called,
-  # and an active binding of that name is not forced by the method lookup.
+  # A method bound in the global environment is not called, and an active
+  # binding of that name is not forced by the method lookup, on any refresh.
   assign(
     "dim.Table",
     function(x) {
@@ -258,18 +258,21 @@ local({
   expect_identical(describe(table, "arrow"), "Table")
   rm(list = "dim.Table", envir = .GlobalEnv)
   makeActiveBinding(
-    "dim.RecordBatch",
+    "dim.Table",
     function() {
-      call("active dim.RecordBatch")
+      call("active dim.Table")
       stop("forced")
     },
     .GlobalEnv
   )
-  expect_identical(
-    describe(fake(c("RecordBatch", "ArrowTabular", "ArrowObject")), "arrow"),
-    "RecordBatch"
-  )
+  expect_identical(describe(table, "arrow"), "Table")
+  expect_identical(describe(table, "arrow"), "Table")
+  rm(list = "dim.Table", envir = .GlobalEnv)
   expect_identical(calls, character())
+  # A check that fails, here on a method name over the limit for a variable
+  # name, leaves the class alone instead of failing the whole view.
+  long <- fake(c("Table", "ArrowTabular", "ArrowObject", strrep("a", 10000L)))
+  expect_identical(describe(long, "arrow"), "Table")
 })
 
 # The Workspace view describes such tables at the root and below it.

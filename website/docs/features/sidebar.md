@@ -16,6 +16,15 @@ Lists, environments, pairlists, S4 and R6 objects, and data frames can be
 expanded recursively. Large objects load 500 items at a time; select the `...`
 row to load the next group.
 
+When arrow or polars is loaded, their tables are described by their class and
+the dimensions they already store, such as `FileSystemDataset: ? x 3`, without
+scanning data or resolving a schema. The viewer refreshes after every command,
+so it skips these dimensions when the global environment defines a method such
+as `dim.Table`. It does not check methods elsewhere. An active binding named
+like such a method in an attached environment, or like a method that the
+package's own method calls internally (for example `names.Schema`), is still
+evaluated on each refresh.
+
 <img width="314" alt="workspace viewer" src="https://user-images.githubusercontent.com/4662568/122624302-2b1d9280-d0d2-11eb-9d7b-9e7291748d84.png">
 
 ## Help pages viewer
