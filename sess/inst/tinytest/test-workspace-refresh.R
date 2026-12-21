@@ -170,31 +170,42 @@ local({
 # never the rows of a dataset or a query, and nothing of a lazy frame.
 local({
   calls <- character()
+  call <- function(name) {
+    calls <<- c(calls, name)
+  }
+  # The package methods are registered, as a package registers them.
   methods <- list(
-    dim.Table = function(x) c(150L, 5L),
+    dim.ArrowTabular = function(x) c(150L, 5L),
     dim.RecordBatchReader = function(x) c(NA, 2L),
-    dim.FileSystemDataset = function(x) {
-      calls <<- c(calls, "dim.FileSystemDataset")
+    dim.Dataset = function(x) {
+      call("dim.Dataset")
       stop("counting rows scans the dataset")
     },
-    names.FileSystemDataset = function(x) c("a", "b", "c"),
+    names.Dataset = function(x) {
+      call("names.Dataset")
+      c("a", "b", "c")
+    },
     length.polars_series = function(x) 3L,
     dim.polars_lazy_frame = function(x) {
-      calls <<- c(calls, "dim.polars_lazy_frame")
+      call("dim.polars_lazy_frame")
       stop("resolving the schema reads the file")
     },
     names.polars_lazy_frame = function(x) {
-      calls <<- c(calls, "names.polars_lazy_frame")
+      call("names.polars_lazy_frame")
       stop("resolving the schema reads the file")
     },
-    dim.RecordBatch = function(x) "unknown",
     dim.polars_data_frame = function(x) c(2^53, 1)
   )
-  previous <- mget(intersect(names(methods), ls(.GlobalEnv)), .GlobalEnv)
-  list2env(methods, .GlobalEnv)
+  registry <- get(".__S3MethodsTable__.", envir = .BaseNamespaceEnv, inherits = FALSE)
+  previous <- mget(intersect(names(methods), ls(registry, all.names = TRUE)), registry)
+  list2env(methods, registry)
+  user_methods <- c("dim.Table", "dim.RecordBatch")
+  previous_user <- mget(intersect(user_methods, ls(.GlobalEnv, all.names = TRUE)), .GlobalEnv)
   on.exit({
-    rm(list = names(methods), envir = .GlobalEnv)
-    list2env(previous, envir = .GlobalEnv)
+    rm(list = names(methods), envir = registry)
+    list2env(previous, envir = registry)
+    rm(list = intersect(user_methods, ls(.GlobalEnv, all.names = TRUE)), envir = .GlobalEnv)
+    list2env(previous_user, envir = .GlobalEnv)
   })
   fake <- function(classes) {
     object <- new.env(parent = emptyenv())
@@ -205,11 +216,9 @@ local({
   describe <- function(object, package) {
     sess:::workspace_foreign_str(object, function(name) identical(name, package))
   }
+  table <- fake(c("Table", "ArrowTabular", "ArrowObject"))
 
-  expect_identical(
-    describe(fake(c("Table", "ArrowTabular", "ArrowObject")), "arrow"),
-    "Table: 150 x 5"
-  )
+  expect_identical(describe(table, "arrow"), "Table: 150 x 5")
   expect_identical(
     describe(fake(c("RecordBatchReader", "ArrowObject")), "arrow"),
     "RecordBatchReader: ? x 2"
@@ -218,18 +227,48 @@ local({
     describe(fake(c("FileSystemDataset", "Dataset", "ArrowObject")), "arrow"),
     "FileSystemDataset: ? x 3"
   )
+  expect_identical(calls, "names.Dataset")
+  calls <- character()
   expect_identical(describe(fake("polars_series"), "polars"), "polars_series, length 3")
   expect_identical(describe(fake("polars_lazy_frame"), "polars"), "polars_lazy_frame")
   # Counts that are not non-negative whole numbers held exactly leave the class alone.
-  expect_identical(describe(fake(c("RecordBatch", "ArrowTabular")), "arrow"), "RecordBatch")
   expect_identical(describe(fake("polars_data_frame"), "polars"), "polars_data_frame")
   # A subclass defined elsewhere may replace the package method, so it is not read.
-  expect_null(describe(fake(c("my_table", "Table", "ArrowTabular")), "arrow"))
+  expect_null(describe(fake(c("my_table", "Table", "ArrowTabular", "ArrowObject")), "arrow"))
+  # An unrelated class with the name of an Arrow class is not an Arrow object.
+  expect_null(describe(fake("Dataset"), "arrow"))
+  expect_null(describe(fake("Table"), "arrow"))
   expect_null(describe(data.frame(a = 1), "arrow"))
   expect_null(describe(new.env(), "arrow"))
   # Without the package loaded, nothing is recognized.
-  expect_null(describe(fake("Table"), "polars"))
+  expect_null(describe(table, "polars"))
   expect_null(describe(fake("polars_lazy_frame"), "arrow"))
+  expect_identical(calls, character())
+
+  # A method that the user defines in place of the package's own is not called,
+  # and an active binding of that name is not forced by the method lookup.
+  assign(
+    "dim.Table",
+    function(x) {
+      call("dim.Table")
+      c(1L, 1L)
+    },
+    .GlobalEnv
+  )
+  expect_identical(describe(table, "arrow"), "Table")
+  rm(list = "dim.Table", envir = .GlobalEnv)
+  makeActiveBinding(
+    "dim.RecordBatch",
+    function() {
+      call("active dim.RecordBatch")
+      stop("forced")
+    },
+    .GlobalEnv
+  )
+  expect_identical(
+    describe(fake(c("RecordBatch", "ArrowTabular", "ArrowObject")), "arrow"),
+    "RecordBatch"
+  )
   expect_identical(calls, character())
 })
 

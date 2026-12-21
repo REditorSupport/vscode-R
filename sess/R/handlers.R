@@ -85,13 +85,15 @@ workspace_length <- function(object) {
 
 # The tables of other packages that the data viewer opens, described from the
 # metadata they already hold, as jdv lists them in its resource tree. An entry
-# with `dim` or `length` calls that generic, so it matches only the package's
-# own classes as the first class, which keeps out subclasses defined elsewhere.
-# Other entries are described by class alone. The generics dispatch as usual,
-# so a method that replaces the package's own can still run other code, as in
-# jdv. The package methods read only stored metadata; nothing here may scan
+# with `dim` or `length` calls `generic`, so it matches only the
+# package's own classes as the first class, which keeps out subclasses defined
+# elsewhere, and an entry with `inherits` also requires that class, which keeps
+# out unrelated classes of the same name. Other entries are described by class
+# alone. The package methods read only stored metadata; nothing here may scan
 # data, run a query, or resolve a schema, since the Workspace view is
-# refreshed after every top-level command.
+# refreshed after every top-level command. A method that the user defines in
+# place of the package's own is not called (see workspace_user_method()), but
+# a method registered by another package still dispatches as usual, as in jdv.
 # Only the summary follows jdv's resource tree, which lists these objects as
 # leaves. R6 objects such as Arrow Tables stay expandable as environments, so
 # users can still open their methods from the Workspace view.
@@ -101,6 +103,8 @@ workspace_foreign_tables <- list(
   list(
     package = "arrow",
     classes = c("Table", "RecordBatch", "RecordBatchReader", "RecordBatchStreamReader"),
+    inherits = "ArrowObject",
+    generic = "dim",
     dim = function(x) dim(x)
   ),
   # dim() of a dataset or a query can scan or run the query to count rows, so
@@ -108,22 +112,60 @@ workspace_foreign_tables <- list(
   # columns the query selected.
   list(
     package = "arrow",
-    classes = c(
-      "Dataset",
-      "FileSystemDataset",
-      "InMemoryDataset",
-      "UnionDataset",
-      "arrow_dplyr_query"
-    ),
+    classes = c("Dataset", "FileSystemDataset", "InMemoryDataset", "UnionDataset"),
+    inherits = "ArrowObject",
+    generic = "names",
     dim = function(x) c(NA, length(names(x)))
   ),
-  list(package = "polars", classes = "polars_data_frame", dim = function(x) dim(x)),
-  list(package = "polars", classes = "polars_series", length = function(x) length(x)),
+  list(
+    package = "arrow",
+    classes = "arrow_dplyr_query",
+    generic = "names",
+    dim = function(x) c(NA, length(names(x)))
+  ),
+  list(
+    package = "polars",
+    classes = "polars_data_frame",
+    generic = "dim",
+    dim = function(x) dim(x)
+  ),
+  list(
+    package = "polars",
+    classes = "polars_series",
+    generic = "length",
+    length = function(x) length(x)
+  ),
   # Resolving the schema of a lazy frame can read a file or remote storage,
   # and reading the schema of a stream can wait on its producer.
   list(package = "polars", classes = "polars_lazy_frame"),
   list(package = "nanoarrow", classes = "nanoarrow_array_stream")
 )
+
+# Whether dispatching `generic` on `classes` may find a method that is not
+# registered by a package: any binding of the method name in the global
+# environment or in an attached environment that is not a package, or an
+# active binding in an attached package. Such a method could run arbitrary
+# code, or an active binding could be forced by the method lookup itself.
+# exists() and bindingIsActive() force nothing. Exported package functions may
+# be lazy-load promises, which belong to the package like its registered
+# methods.
+workspace_user_method <- function(generic, classes) {
+  methods <- paste0(generic, ".", c(classes, "default"))
+  env <- .GlobalEnv
+  while (!identical(env, emptyenv())) {
+    package <- startsWith(environmentName(env), "package:")
+    for (method in methods) {
+      if (
+        exists(method, envir = env, mode = "any", inherits = FALSE) &&
+          (!package || bindingIsActive(method, env))
+      ) {
+        return(TRUE)
+      }
+    }
+    env <- parent.env(env)
+  }
+  FALSE
+}
 
 # Non-negative whole numbers that a double holds exactly, the first possibly
 # NA, or NULL.
@@ -153,10 +195,16 @@ workspace_foreign_str <- function(object, loaded = isNamespaceLoaded) {
   for (entry in workspace_foreign_tables) {
     calls <- !is.null(entry$dim) || !is.null(entry$length)
     matched <- if (calls) classes[[1L]] %in% entry$classes else any(entry$classes %in% classes)
+    if (!is.null(entry$inherits)) {
+      matched <- matched && inherits(object, entry$inherits)
+    }
     if (!matched || !loaded(entry$package)) {
       next
     }
     first_class <- classes[[1L]]
+    if (calls && workspace_user_method(entry$generic, classes)) {
+      return(first_class)
+    }
     if (!is.null(entry$dim)) {
       dims <- workspace_counts(tryCatch(entry$dim(object), error = function(e) NULL), 2L)
       if (!is.null(dims)) {
