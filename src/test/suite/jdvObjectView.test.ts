@@ -31,6 +31,7 @@ async function waitFor<T>(value: () => T | undefined, what: string, timeout = 10
 class FakeProducer {
     readonly closed: string[] = [];
     private buffer = '';
+    private receivedFrames = 0;
     /** Responses to view/close that are held back, as while R evaluates code. */
     private held?: string[];
 
@@ -118,6 +119,8 @@ class FakeProducer {
     }
 
     private receive(message: Record<string, unknown>): void {
+        // The host sends no more frames than the declared limit without acknowledgement.
+        this.send('ack', { frames: ++this.receivedFrames });
         if (typeof message.id !== 'string' || typeof message.method !== 'string') {
             return;
         }
