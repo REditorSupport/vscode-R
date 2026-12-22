@@ -83,11 +83,6 @@ function doesLineEndInOperator(text: string) {
     return endingOperatorIndex >= 0 || spacesOnlyIndex >= 0;
 }
 
-interface Lines {
-    startLine: number;
-    endLine: number;
-}
-
 // Blanks or a comment, the start of a raw string, a `%op%`, a word, or one character.
 const rToken = /(\s+|#[^]*)|[rR](["'])(-*)([([{|])|%[^%]*%|([\p{L}\p{N}._]+)|[^]/uy;
 const closingBracket: Record<string, string> = { '(': ')', '[': ']', '{': '}', '|': '|' };
@@ -96,10 +91,16 @@ const headerWords = ['if', 'for', 'while', 'function', '\\'];
 const operators = '+!$^&*-=:~|/?<>%@';
 const unfinishedWords = [...headerWords, 'else', 'repeat'];
 
+interface Lines {
+    startLine: number;
+    endLine: number;
+}
+
 // The position after the string that `end` closes, or 0 if it doesn't close in the text.
 function skipString(text: string, start: number, end: string): number {
     if (end.length > 1) {
-        return text.indexOf(end, start) < 0 ? 0 : text.indexOf(end, start) + end.length;
+        const at = text.indexOf(end, start);
+        return at < 0 ? 0 : at + end.length;
     }
     for (let i = start; i < text.length; i++) {
         if (text[i] === '\\') {
@@ -112,31 +113,27 @@ function skipString(text: string, start: number, end: string): number {
 }
 
 /**
- * Reads lines as R code, and finds the innermost statement in a block that has the given line and
- * shares no line with the code around it. Blank lines and comments above a statement belong to it.
+ * Reads the selected lines as R code, and finds the innermost statement in a `{` block that has the
+ * given line and shares no line with the code around it. Blank lines and comments above a statement
+ * belong to it.
  * @param line The line to find the statement of.
  * @param getLine A function that returns the string at the given line of the document.
- * @param lineCount The number of lines in the document.
- * @param from The line to start reading at, in or above the block.
- * @returns undefined if there is no such statement, or the lines cannot be R code.
+ * @param selected The lines to read.
+ * @returns The lines of the statement. If there is none, or they can't be R code, those selected.
  */
-export function findStatement(
+export function narrowToStatement(
     line: number,
     getLine: (line: number) => string,
-    lineCount: number,
-    from: number,
-): Lines | undefined {
+    selected: Lines,
+): Lines {
     // The open brackets: what closes each, whether it is the `(` of an `if (` etc., and where the
     // statement around it starts.
     const open: { close: string; header: boolean; start: number }[] = [];
-    // Where the current statement starts, or Infinity if it is not one to find: the first, which
-    // may have started above, and those that start in the middle of a line.
-    let start = Infinity;
+    let start = Infinity; // of the current statement, if that is at the start of a line
     let ended: Lines | undefined; // the statement that ended last, unless an `else` follows
-    const hasLine = (s?: Lines) => !!s && s.startLine <= line && line <= s.endLine;
     let stringEnd = ''; // what closes the current string: its quote, or `)"` and the like
     let previous = ''; // the last token
-    for (let l = from; l < lineCount; l++) {
+    for (let l = selected.startLine; l <= selected.endLine; l++) {
         const text = getLine(l);
         let last = ''; // the last token on this line
         let i = 0;
@@ -151,11 +148,7 @@ export function findStatement(
                 continue;
             }
             rToken.lastIndex = i;
-            const match = rToken.exec(text);
-            if (!match) {
-                break;
-            }
-            const [token, blank, quote, dashes, bracket, word] = match;
+            const [token, blank, quote, dashes, bracket, word] = rToken.exec(text)!;
             i += token.length;
             if (blank) {
                 continue;
@@ -163,11 +156,11 @@ export function findStatement(
             if (last === '"' && word && word !== 'else' && word !== 'in') {
                 // No other word can follow a string. One above must still be being typed, and the
                 // quote that opens the next string was read as its end.
-                return undefined;
+                return selected;
             }
             if (ended && token === 'else') {
                 start = ended.startLine;
-            } else if (hasLine(ended)) {
+            } else if (ended && ended.startLine <= line && line <= ended.endLine) {
                 return ended;
             }
             ended = undefined;
@@ -186,22 +179,19 @@ export function findStatement(
             } else if (token === ')' || token === ']' || token === '}') {
                 const opening = open.pop();
                 if (opening?.close !== token) {
-                    return undefined;
+                    return selected;
                 }
                 start = opening.start;
                 last = opening.header ? 'if' : token; // what the header is for is still to come
             }
             previous = token;
         }
-        const inBlock = !open.length || open[open.length - 1].close === '}';
+        const inBlock = open[open.length - 1]?.close === '}';
         const unfinished = !last || operators.includes(last[0]) || unfinishedWords.includes(last);
         if (inBlock && !stringEnd && !unfinished) {
             ended = { startLine: start, endLine: l };
             start = l + 1;
         }
-        if (!open.length && l >= line && start > line && !hasLine(ended)) {
-            return undefined; // no statement that is still to end can have the given line
-        }
     }
-    return hasLine(ended) ? ended : undefined;
+    return selected;
 }

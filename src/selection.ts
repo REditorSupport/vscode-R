@@ -2,7 +2,7 @@
 
 import { commands, Position, Range, TextEditor, window, workspace } from 'vscode';
 
-import { findStatement, LineCache } from './lineCache';
+import { LineCache, narrowToStatement } from './lineCache';
 
 export function getWordOrSelection(): string | undefined {
     const textEditor = window.activeTextEditor;
@@ -248,7 +248,7 @@ export function extendSelection(
     let flagAbort = false;
     const unmatched = { 0: [] as string[], 1: [] as string[] };
     let quoteChar = '';
-    let joinedBrace: number | undefined;
+    let joinedBrace = false;
     while (!flagAbort && !(flagsFinish[0] && flagsFinish[1])) {
         const { nextChar, nextPos, isEndOfCodeLine, isEndOfFile } = getNextChar(
             poss[lookingForward ? 1 : 0],
@@ -266,7 +266,7 @@ export function extendSelection(
             getLineFromCache(nextPos.line - 1).endsWith('{')
         ) {
             // Going on to the line above only because it seems to end in an operator.
-            joinedBrace = nextPos.line - 1;
+            joinedBrace = true;
         }
         if (quoteChar === '') {
             if (isQuote(nextChar)) {
@@ -312,21 +312,15 @@ export function extendSelection(
             }
         }
     }
-    if (joinedBrace !== undefined) {
-        // A `#` in a string, as in `test_that("works (#123)", {`, can make a line look like it ends
-        // in an operator and a comment, which joins the first statement of the block to the whole
-        // call (#2049). Reading the lines as R code tells whether the `{` ends its line.
-        const from = flagAbort ? joinedBrace : poss[0].line;
-        const statement = findStatement(line, getLine, lineCount, from);
-        if (statement) {
-            return statement;
-        }
-    }
     if (flagAbort) {
         return { startLine: line, endLine: line };
     }
 
-    return { startLine: poss[0].line, endLine: poss[1].line };
+    const selected = { startLine: poss[0].line, endLine: poss[1].line };
+    // A `#` in a string, as in `test_that("works (#123)", {`, can make a line look like it ends in
+    // an operator and a comment, which joins the first statement of the block to the whole call
+    // (#2049). Reading the lines as R code tells whether the `{` ends its line.
+    return joinedBrace ? narrowToStatement(line, getLine, selected) : selected;
 }
 
 /**
