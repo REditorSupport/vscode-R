@@ -10,8 +10,12 @@ import { mockExtensionContext } from '../common/mockvscode';
 
 const HOST_KEY = 'jdv-object-view-test';
 
-async function waitFor<T>(value: () => T | undefined, what: string): Promise<T> {
-    const deadline = Date.now() + 10000;
+async function waitFor<T>(
+    value: () => T | undefined,
+    what: string,
+    timeout = 10000,
+): Promise<T> {
+    const deadline = Date.now() + timeout;
     for (;;) {
         const current = value();
         if (current !== undefined) {
@@ -31,6 +35,8 @@ async function waitFor<T>(value: () => T | undefined, what: string): Promise<T> 
 class FakeProducer {
     readonly closed: string[] = [];
     private buffer = '';
+    /** Responses to view/close that are held back, as while R evaluates code. */
+    private held?: string[];
 
     private constructor(private readonly socket: net.Socket) {
         socket.setEncoding('utf8');
@@ -98,6 +104,18 @@ class FakeProducer {
         });
     }
 
+    holdCloseResponses(): void {
+        this.held = [];
+    }
+
+    releaseCloseResponses(): void {
+        const held = this.held ?? [];
+        this.held = undefined;
+        for (const response of held) {
+            this.socket.write(response);
+        }
+    }
+
     closes(view: string, generation: number): number {
         const key = `${view}@${generation}`;
         return this.closed.filter((closed) => closed === key).length;
@@ -110,7 +128,12 @@ class FakeProducer {
         const params = (message.params ?? {}) as Record<string, unknown>;
         if (message.method === 'view/close') {
             this.closed.push(`${String(params.view)}@${String(params.generation)}`);
-            this.socket.write(JSON.stringify({ id: message.id, result: {} }) + '\n');
+            const response = JSON.stringify({ id: message.id, result: {} }) + '\n';
+            if (this.held) {
+                this.held.push(response);
+            } else {
+                this.socket.write(response);
+            }
         } else {
             this.socket.write(
                 JSON.stringify({
@@ -205,6 +228,55 @@ suite('jdv object views', () => {
         }, 'one object view tab');
         assert.strictEqual(tabUri(remaining[0]).toString(), kept);
         assert.strictEqual(await tabText(remaining[0]), keptText);
+    });
+
+    test('releases a burst of views and shows R source as R whatever the titles are', async function () {
+        this.timeout(60000);
+        producer = await FakeProducer.connect(await getJdvAddress(HOST_KEY));
+        // More views than the host may have pending requests, while R is too busy to
+        // answer. VS Code has a file name pattern for the first title.
+        const titles = ['Dockerfile', ...Array.from({ length: 32 }, (_value, i) => `f${i + 2}`)];
+        producer.holdCloseResponses();
+        titles.forEach((title, index) => {
+            producer!.openObject(`v-${index + 1}`, 1, title, `function(x) x + ${index + 1}`);
+        });
+        const opened = await waitFor(
+            () => {
+                const found = objectViewTabs();
+                return found.length === titles.length ? found : undefined;
+            },
+            'a tab for every object view',
+            30000,
+        );
+        producer.releaseCloseResponses();
+        await waitFor(
+            () => (producer!.closed.length >= titles.length ? true : undefined),
+            'a close for every object view',
+        );
+        // Let a repeated close arrive before counting them.
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        assert.deepStrictEqual(
+            [...producer.closed].sort(),
+            titles.map((_title, index) => `v-${index + 1}@1`).sort(),
+        );
+
+        for (const name of ['Dockerfile.R', 'f2.R']) {
+            const tab = opened.find((candidate) => tabUri(candidate).path.endsWith(`/${name}`));
+            assert.ok(tab, name);
+            const document = await waitFor(
+                () =>
+                    vscode.workspace.textDocuments.find(
+                        (candidate) =>
+                            candidate.uri.toString() === tabUri(tab).toString() &&
+                            candidate.languageId === 'r',
+                    ),
+                `${name} to be shown as R`,
+            );
+            assert.strictEqual(
+                document.getText(),
+                `function(x) x + ${titles.indexOf(name.slice(0, -2)) + 1}`,
+            );
+        }
     });
 
     test('replaces a tree panel of the same view with an object view', async () => {
