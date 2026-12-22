@@ -31,7 +31,7 @@ The jdv data viewer and its preparation at session startup are new in vscode-R 3
 
 The [jdv](https://cran.r-project.org/package=jdv) package can serve `View()` for
 data frames, matrices, lists, functions and Arrow data. vscode-R checks for a
-compatible copy (0.1.1.9000 or later) when it starts or attaches a terminal
+compatible copy (0.1.2 or later) when it starts or attaches a terminal
 session, starts R Interactive, or explicitly adopts an existing arf session. If it needs to install
 jdv, it asks during setup and installs into a vscode-R-managed library. User and
 project libraries are left alone. A source build may need system build tools.

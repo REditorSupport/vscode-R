@@ -590,8 +590,7 @@ handle_plot_latest <- function(params) {
 
 # The oldest jdv release whose handle API and protocol sess implements, including
 # the view kinds a host declares to jdv_connect().
-# TODO: Use 0.1.2, the CRAN release of jdv that adds host view kinds.
-.jdv_min_version <- "0.1.1.9000"
+.jdv_min_version <- "0.1.2"
 
 # Whether the jdv namespace loads and is a supported version. An older
 # development build can load but lack parts of the API, such as

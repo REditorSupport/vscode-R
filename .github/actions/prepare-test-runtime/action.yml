@@ -45,7 +45,7 @@ runs:
       run: |
         version <- packageVersion("jdv")
         message("jdv ", version)
-        stopifnot(version >= "0.1.1.9000")
+        stopifnot(version >= "0.1.2")
       shell: Rscript {0}
     - name: Compile test files
       run: pnpm run clean && pnpm exec tsc
