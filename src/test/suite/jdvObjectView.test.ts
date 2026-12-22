@@ -10,11 +10,7 @@ import { mockExtensionContext } from '../common/mockvscode';
 
 const HOST_KEY = 'jdv-object-view-test';
 
-async function waitFor<T>(
-    value: () => T | undefined,
-    what: string,
-    timeout = 10000,
-): Promise<T> {
+async function waitFor<T>(value: () => T | undefined, what: string, timeout = 10000): Promise<T> {
     const deadline = Date.now() + timeout;
     for (;;) {
         const current = value();
