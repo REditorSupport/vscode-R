@@ -17,7 +17,7 @@ expanded recursively. Large objects load 500 items at a time; select the `...`
 row to load the next group.
 
 A variable that cannot be read is shown as `(unavailable)`. It can be removed but
-not viewed until you assign a readable value to it.
+not viewed until a refresh reads it successfully.
 
 Refreshing the workspace viewer evaluates delayed assignments, such as those
 created by `delayedAssign()`. If the evaluation fails, later refreshes try again,
