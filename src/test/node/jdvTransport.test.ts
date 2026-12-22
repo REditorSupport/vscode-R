@@ -21,7 +21,7 @@ class FakeSocket extends EventEmitter {
     }
 }
 
-function connection() {
+function connection(limits: JsonObject = {}) {
     const socket = new FakeSocket();
     const reasons: string[] = [];
     const notifications: JsonObject[] = [];
@@ -45,6 +45,7 @@ function connection() {
                         queue_bytes: 10485760,
                         max_request_bytes: 10485760,
                         max_message_bytes: 10485760,
+                        ...limits,
                     },
                 },
             }) + '\n',
@@ -231,6 +232,26 @@ suite('jdv view closes', () => {
                 closesOf(socket).map((frame) => frame.params),
                 views,
             );
+        } finally {
+            peer.close('test complete');
+        }
+    });
+
+    test('does not send more closes than the request queue of R holds', async () => {
+        const { socket, peer } = connection({ queue_messages: 2 });
+        try {
+            for (let index = 1; index <= 5; index++) {
+                peer.closeView(`v-${index}`, 1);
+            }
+            // An acknowledged frame can still wait in the queue of R.
+            reply(socket);
+            await settle();
+            assert.equal(closesOf(socket).length, 2);
+            for (let answered = 0; answered < 5; answered++) {
+                reply(socket, { id: closesOf(socket)[answered].id, result: {} });
+                await settle();
+                assert.equal(closesOf(socket).length, Math.min(answered + 3, 5));
+            }
         } finally {
             peer.close('test complete');
         }

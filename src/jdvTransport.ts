@@ -30,6 +30,7 @@ export interface JdvResponse {
 interface ProducerLimits {
     maxUnackedFrames: number;
     maxUnackedBytes: number;
+    queueMessages: number;
     maxRequestBytes: number;
 }
 
@@ -173,7 +174,8 @@ export class JdvPeer {
     /**
      * Release a view generation in R. Unlike `request`, this waits for a free slot
      * instead of failing when too many requests are pending, since a lost close
-     * leaves the view registered in R. Closing the connection releases all views.
+     * leaves the view registered in R. R also rejects requests beyond the queue size
+     * of its hello, so that bounds the slots as well. Closing the connection releases all views.
      */
     closeView(view: string, generation: number): void {
         if (this.closed) {
@@ -184,10 +186,11 @@ export class JdvPeer {
     }
 
     private sendQueuedCloses(): void {
+        const slots = Math.min(MAX_LIVE_REQUESTS, this.limits?.queueMessages ?? MAX_LIVE_REQUESTS);
         while (
             !this.closed &&
             this.queuedCloses.length > 0 &&
-            this.pending.size < MAX_LIVE_REQUESTS &&
+            this.pending.size < slots &&
             this.liveCloses < MAX_LIVE_CLOSES
         ) {
             this.liveCloses++;
@@ -379,6 +382,7 @@ export class JdvPeer {
         this.limits = {
             maxUnackedFrames: limits.max_unacked_frames as number,
             maxUnackedBytes: limits.max_unacked_bytes as number,
+            queueMessages: limits.queue_messages as number,
             maxRequestBytes: limits.max_request_bytes as number,
         };
         this.rejectOversizedQueuedRequests();
