@@ -149,9 +149,10 @@ workspace_foreign_tables <- list(
 # on a class name too long for a variable name, counts as a binding.
 # Any binding counts, even one that is not a function.
 # Known limitation: only the global environment is checked, and only for the
-# generic called here. Method lookup can still force active bindings outside
-# the global environment, or during nested calls such as names.Schema, even
-# when the nested method name is bound in the global environment.
+# generic called here and for `$` on the object itself, which package methods
+# use to read its fields. Method lookup can still force active bindings outside
+# the global environment, or during other nested calls such as names.Schema,
+# even when the nested method name is bound in the global environment.
 workspace_user_method <- function(generic, classes) {
   methods <- paste0(generic, ".", c(classes, "default"))
   tryCatch(
@@ -199,7 +200,10 @@ workspace_foreign_str <- function(object, loaded = isNamespaceLoaded) {
       next
     }
     first_class <- classes[[1L]]
-    if (calls && workspace_user_method(entry$generic, classes)) {
+    if (
+      calls &&
+        (workspace_user_method(entry$generic, classes) || workspace_user_method("$", classes))
+    ) {
       return(first_class)
     }
     if (!is.null(entry$dim)) {

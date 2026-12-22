@@ -199,7 +199,7 @@ local({
   registry <- get(".__S3MethodsTable__.", envir = .BaseNamespaceEnv, inherits = FALSE)
   previous <- mget(intersect(names(methods), ls(registry, all.names = TRUE)), registry)
   list2env(methods, registry)
-  user_methods <- "dim.Table"
+  user_methods <- c("dim.Table", "$.Table")
   previous_user <- mget(intersect(user_methods, ls(.GlobalEnv, all.names = TRUE)), .GlobalEnv)
   on.exit({
     rm(list = names(methods), envir = registry)
@@ -268,6 +268,17 @@ local({
   expect_identical(describe(table, "arrow"), "Table")
   expect_identical(describe(table, "arrow"), "Table")
   rm(list = "dim.Table", envir = .GlobalEnv)
+  # Package methods read fields with `$`, whose lookup would force this one.
+  makeActiveBinding(
+    "$.Table",
+    function() {
+      call("active $.Table")
+      stop("forced")
+    },
+    .GlobalEnv
+  )
+  expect_identical(describe(table, "arrow"), "Table")
+  rm(list = "$.Table", envir = .GlobalEnv)
   expect_identical(calls, character())
   # A check that fails, here on a method name over the limit for a variable
   # name, leaves the class alone instead of failing the whole view.
