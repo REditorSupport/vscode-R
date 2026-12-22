@@ -15,20 +15,7 @@ local({
   } else {
     Sys.getenv("VSCODE_R_SESS_REPO", unset = "")
   }
-  if (!nzchar(repo)) {
-    configured <- getOption("repos")
-    repo <- if ("CRAN" %in% names(configured)) {
-      configured[["CRAN"]]
-    } else if (length(configured)) {
-      configured[[1L]]
-    } else {
-      ""
-    }
-  }
   library_arg <- if (length(args) >= 3L) args[3L] else ""
-  if (!length(repo) || is.na(repo) || !nzchar(repo) || identical(repo, "@CRAN@")) {
-    repo <- "https://cloud.r-project.org"
-  }
 
   if (!file.exists(file.path(pkg_path, "DESCRIPTION"))) {
     stop(paste("DESCRIPTION file not found in", pkg_path))
@@ -71,7 +58,7 @@ local({
   installer$sess_install(
     pkg_path,
     library,
-    repo,
+    if (nzchar(repo)) repo,
     interactive = identical(Sys.getenv("VSCODE_R_SESS_INTERACTIVE"), "1")
   )
   if ("sess" %in% loadedNamespaces()) {

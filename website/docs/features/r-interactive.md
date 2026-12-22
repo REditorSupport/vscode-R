@@ -41,7 +41,7 @@ Runtime availability and version (Node.js 22+) are checked before installation o
 
 ### Native R packages and project libraries
 
-The extension installs its bundled pure R sess into a private, content-addressed library when starting an arf Interactive session. It does not replace your installed sess package. Missing Imports are installed from the configured R repository; no global repository settings are changed. Installation diagnostics appear in the **R Interactive** output channel.
+The extension installs its bundled pure R sess into a private, content-addressed library when starting an arf Interactive session. It does not replace your installed sess package. Missing Imports are installed from the configured R repositories; no global repository settings are changed. Installation diagnostics appear in the **R Interactive** output channel.
 
 That private library is used only to load the bridge; it is not added to your session's `.libPaths()` or `R_LIBS`. Package installation follows ordinary R behavior: `install.packages()` defaults to the first library in `.libPaths()`, usually your user library. Startup files can customize that order, and an explicit `lib=` still takes precedence. The extension does not force a user-library destination over a project library.
 

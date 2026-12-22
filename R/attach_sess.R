@@ -249,24 +249,13 @@ vscode_r_prepare_sess <- function(
         ) {
           stop("Could not clear the previous vscode-R managed sess completion marker.")
         }
-        configured <- getOption("repos")
-        repo <- if ("CRAN" %in% names(configured)) {
-          configured[["CRAN"]]
-        } else if (length(configured)) {
-          configured[[1L]]
-        } else {
-          "https://cloud.r-project.org"
-        }
-        if (!length(repo) || is.na(repo) || !nzchar(repo) || identical(repo, "@CRAN@")) {
-          repo <- "https://cloud.r-project.org"
-        }
         dir.create(managed_library, recursive = TRUE, showWarnings = FALSE)
         if (file.access(managed_library, 2L) != 0L) {
           stop("The vscode-R managed sess library is not writable.")
         }
         installer <- new.env(parent = baseenv())
         sys.source(installer_helper, envir = installer)
-        installer$sess_install(pkg_path, managed_library, repo)
+        installer$sess_install(pkg_path, managed_library)
         ns <- sess_load_namespace(managed_library, expected)
         ready_temporary <- tempfile(pattern = ".ready-", tmpdir = lock_parent)
         on.exit(unlink(ready_temporary), add = TRUE)

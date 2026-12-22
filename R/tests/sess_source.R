@@ -351,6 +351,91 @@ local({
   ))
 })
 
+# Dependencies come from the configured repositories.
+local({
+  installer <- new.env(parent = baseenv())
+  sys.source(file.path("R", "sess-package-install.R"), installer)
+  cloud <- "https://cloud.r-project.org"
+  cases <- list(
+    list(c(P3M = "https://p", CRAN = "https://c"), c(P3M = "https://p", CRAN = "https://c")),
+    list(c("https://a", "https://b"), c("https://a", "https://b")),
+    list(list(P3M = "https://p", CRAN = "https://c"), c(P3M = "https://p", CRAN = "https://c")),
+    # An unset CRAN mirror still provides the dependencies.
+    list(c(extra = "https://e", CRAN = "@CRAN@"), c(extra = "https://e", CRAN = cloud)),
+    list(c("@CRAN@", "https://b"), c(cloud, "https://b")),
+    # A placeholder that was not the CRAN entry does not add an external repository.
+    list(c("https://internal", "@CRAN@"), "https://internal"),
+    list(c(CRAN = "https://internal", extra = "@CRAN@"), c(CRAN = "https://internal")),
+    list(c(P3M = "https://p", CRAN = NA), c(P3M = "https://p")),
+    list(c(CRAN = "@CRAN@"), c(CRAN = cloud)),
+    list(c(CRAN = ""), c(CRAN = cloud)),
+    list(NA, c(CRAN = cloud)),
+    list(NULL, c(CRAN = cloud))
+  )
+  for (case in cases) {
+    stopifnot(identical(installer$sess_resolve_repositories(case[[1L]]), case[[2L]]))
+  }
+})
+
+# The Interactive installer script passes all of them unless one is given explicitly.
+local({
+  staged <- file.path(root, "configured-repositories")
+  package <- file.path(staged, "sess")
+  dir.create(package, recursive = TRUE)
+  writeLines(
+    c(
+      "Package: sess",
+      "Version: 1.0.0",
+      "Imports: sessmissingfixture",
+      paste0(field, ": ", stable)
+    ),
+    file.path(package, "DESCRIPTION")
+  )
+  record <- file.path(staged, "repositories.rds")
+  stopifnot(file.copy(file.path("R", "sess_source.R"), staged))
+  # Set the option in the script: some R builds override R_REPOSITORIES.
+  writeLines(
+    c(
+      "options(repos = c(P3M = 'https://p.invalid', CRAN = 'https://c.invalid'))",
+      readLines(file.path("R", "install_sess.R"))
+    ),
+    file.path(staged, "install_sess.R")
+  )
+  writeLines(
+    c(
+      readLines(file.path("R", "sess-package-install.R")),
+      "sess_install_dependencies <- function(packages, library, repos) {",
+      "  saveRDS(repos, Sys.getenv('VSCODE_R_TEST_REPOSITORIES'))",
+      "  stop('recorded repositories')",
+      "}"
+    ),
+    file.path(staged, "sess-package-install.R")
+  )
+  Sys.setenv(
+    VSCODE_R_SESS_PKG_PATH = package,
+    VSCODE_R_SESS_LIBRARY = file.path(staged, "library"),
+    VSCODE_R_SESS_INTERACTIVE = "1",
+    VSCODE_R_TEST_REPOSITORIES = record
+  )
+  on.exit(Sys.unsetenv("VSCODE_R_TEST_REPOSITORIES"), add = TRUE)
+  requested <- function(explicit) {
+    unlink(record)
+    Sys.setenv(VSCODE_R_SESS_REPO = explicit)
+    output <- suppressWarnings(system2(
+      r_binary,
+      shQuote(c("--vanilla", "--slave", paste0("--file=", file.path(staged, "install_sess.R")))),
+      stdout = TRUE,
+      stderr = TRUE
+    ))
+    if (!file.exists(record)) {
+      stop(paste(output, collapse = "\n"))
+    }
+    readRDS(record)
+  }
+  stopifnot(identical(requested(""), c(P3M = "https://p.invalid", CRAN = "https://c.invalid")))
+  stopifnot(identical(requested("https://explicit.invalid"), "https://explicit.invalid"))
+})
+
 Sys.unsetenv(c(
   "VSCODE_R_SESS_PKG_PATH",
   "VSCODE_R_SESS_REPO",

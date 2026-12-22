@@ -14,6 +14,7 @@
 ### Bug fixes
 
 - A variable that cannot be read, such as a `delayedAssign()` whose expression fails, no longer prevents the Workspace viewer from listing the other variables. It is shown as `(unavailable)`. (#2076)
+- Installing the packages that sess needs now uses all configured R repositories instead of only the one named `CRAN`. On Linux, for example, binary packages from Posit Public Package Manager are used when rig configures it.
 
 ## 3.6.0 - 2026-12-13
 
