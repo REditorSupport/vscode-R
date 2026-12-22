@@ -303,6 +303,12 @@
         "enablement": "!r.webExtension"
       },
       {
+        "title": "Complete from R Session",
+        "category": "R",
+        "command": "r.completeFromSession",
+        "enablement": "!r.webExtension && (editorLangId == r || editorLangId == rmd)"
+      },
+      {
         "title": "Run Source",
         "category": "R",
         "command": "r.runSource",
@@ -1166,6 +1172,10 @@
     ],
     "menus": {
       "commandPalette": [
+        {
+          "command": "r.completeFromSession",
+          "when": "!r.webExtension && (editorLangId == r || editorLangId == rmd)"
+        },
         {
           "command": "r.htmlViewer.back",
           "when": "activeWebviewPanelId == 'r.htmlViewer'"

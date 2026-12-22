@@ -2,6 +2,7 @@
 import * as vscode from 'vscode';
 
 import * as session from './session';
+import { sessionPath, sessionTokens } from './sessionTokens';
 import { PipelineSourceCache } from './pipelineCompletion';
 import { withRpcCancellation } from './nativeRpc';
 import { globalRHelp } from './extension';
@@ -300,7 +301,245 @@ export class StaticCompletionItemProvider implements vscode.CompletionItemProvid
     }
 }
 
+// Restrict live inspection to names and $/@ paths. Scope, dispatch and
+// inference belong to the language tools.
+interface MemberAccess {
+    expression: string;
+    symbol?: string;
+    operator: '$' | '@';
+    range: vscode.Range;
+}
+
+// Scan from a known boundary. Cutting off the prefix can start the scan
+// inside a multiline string or in the middle of another receiver.
+function sessionRegion(
+    document: vscode.TextDocument,
+    position: vscode.Position,
+    startLine: number,
+) {
+    const start = new vscode.Position(startLine, 0);
+    const base = document.offsetAt(start);
+    const end = document.lineAt(position).range.end;
+    if (document.offsetAt(end) - base > 200_000) {
+        return;
+    }
+    const text = document.getText(new vscode.Range(start, end));
+    const cursor = document.offsetAt(position) - base;
+    return { base, text, cursor, tokens: sessionTokens(text, cursor) };
+}
+
+function memberAccess(
+    document: vscode.TextDocument,
+    position: vscode.Position,
+    startLine: number,
+): MemberAccess | 'tooLong' | undefined {
+    const region = sessionRegion(document, position, startLine);
+    if (!region) {
+        return 'tooLong';
+    }
+    const { base, text, cursor, tokens } = region;
+    let last = tokens.at(-1);
+    if (last?.start === cursor && !last.name && !last.text.startsWith('`')) {
+        tokens.pop();
+        last = tokens.at(-1);
+    }
+    const word =
+        last && (last.name || last.text.startsWith('`')) && last.end >= cursor
+            ? tokens.pop()
+            : undefined;
+    const trailingOperator = tokens.pop();
+    const operator = trailingOperator?.text;
+    if ((operator !== '$' && operator !== '@') || word?.text.includes('\n')) {
+        return;
+    }
+    const path = sessionPath(tokens, text, trailingOperator);
+    if (!path) {
+        return;
+    }
+    return {
+        expression: path.expression,
+        symbol: path.symbol,
+        operator,
+        range: word
+            ? new vscode.Range(
+                  document.positionAt(base + word.start),
+                  // An unfinished quoted name absorbs the rest of the line.
+                  // Only a complete name has a known end beyond the cursor.
+                  word.name === undefined ? position : document.positionAt(base + word.end),
+              )
+            : new vscode.Range(position, position),
+    };
+}
+
+function rStartLine(document: vscode.TextDocument, position: vscode.Position) {
+    if (document.languageId === 'r') {
+        return 0;
+    }
+    if (document.languageId === 'rmd') {
+        const chunk = getChunks(document).find(
+            (c) => c.language === 'r' && c.startLine < position.line && position.line < c.endLine,
+        );
+        if (chunk) {
+            return chunk.startLine + 1;
+        }
+    }
+    return undefined;
+}
+
+async function readMembers(
+    document: vscode.TextDocument,
+    access: MemberAccess,
+    token: vscode.CancellationToken,
+) {
+    const target = session.sessionForDocument(document.uri);
+    if (!target || target.workspaceUnavailable || token.isCancellationRequested) {
+        return;
+    }
+    const version = document.version;
+    const { requester, socket } = target;
+    const snapshot = target.workspaceData;
+    const revision = snapshot.revision;
+    const current = () =>
+        !token.isCancellationRequested &&
+        !document.isClosed &&
+        document.version === version &&
+        session.sessionForDocument(document.uri) === target &&
+        !target.workspaceUnavailable &&
+        target.requester === requester &&
+        target.socket === socket &&
+        target.workspaceData.revision === revision &&
+        (revision !== undefined || target.workspaceData === snapshot);
+    const { expression, operator, symbol, range } = access;
+    let items: vscode.CompletionItem[] = [];
+    if (session.globalPipePath || requester) {
+        const response = (await cancellableSessionRequest(
+            { method: 'completion', params: { expr: expression, trigger: operator } },
+            target,
+            token,
+        )) as RObjectElement[] | undefined;
+        if (response) {
+            items = getCompletionItemsFromElements(response, '[session]');
+        }
+    } else if (symbol) {
+        const object = target.workspaceData.globalenv[symbol];
+        const names = operator === '$' ? object?.names : object?.slots;
+        if (names) {
+            items = getCompletionItems(
+                names,
+                vscode.CompletionItemKind.Text,
+                '[session]',
+                new vscode.MarkdownString().appendText('Element of ' + expression),
+                true,
+            );
+        }
+    }
+    if (!current()) {
+        return;
+    }
+    const quoted = document.getText(range).startsWith('`');
+    for (const item of items) {
+        item.range = range;
+        if (quoted && typeof item.label === 'string') {
+            item.filterText = ToRStringLiteral(item.label, '`');
+        }
+    }
+    return { items, current };
+}
+
+export function registerSessionCompletionProviders(): vscode.Disposable {
+    return vscode.Disposable.from(
+        vscode.languages.registerCompletionItemProvider(
+            ['r', 'rmd'],
+            new LiveCompletionItemProvider(),
+            // Return an empty list on member triggers so the editor can discard
+            // any previously shown globals before asking the fallback provider.
+            '$',
+            '@',
+            '[',
+            '(',
+            ',',
+            '"',
+            "'",
+        ),
+        // A wildcard scores lower than an R selector. An independent language
+        // extension's results take precedence without inspecting them.
+        vscode.languages.registerCompletionItemProvider(
+            '*',
+            new LiveCompletionItemProvider('members'),
+            '$',
+            '@',
+        ),
+    );
+}
+
+export async function completeFromSession(): Promise<void> {
+    const editor = vscode.window.activeTextEditor;
+    if (!editor) {
+        return;
+    }
+    const { document, selection } = editor;
+    const start = rStartLine(document, selection.active);
+    const access =
+        start === undefined ? undefined : memberAccess(document, selection.active, start);
+    if (access === 'tooLong') {
+        void vscode.window.showInformationMessage(
+            'Session completion can scan up to 200,000 UTF-16 code units from the start of the file or R chunk through the end of this line.',
+        );
+        return;
+    }
+    if (!access || editor.selections.length !== 1 || !selection.isEmpty) {
+        void vscode.window.showInformationMessage(
+            'Place one cursor after $ or @, or in a member name, to complete from R.',
+        );
+        return;
+    }
+    const source = new vscode.CancellationTokenSource();
+    const onChange = vscode.workspace.onDidChangeTextDocument((event) => {
+        if (event.document === document && event.contentChanges.length) {
+            source.cancel();
+        }
+    });
+    try {
+        const result = await readMembers(document, access, source.token);
+        if (source.token.isCancellationRequested) {
+            return;
+        }
+        if (!result?.items.length) {
+            void vscode.window.showInformationMessage(
+                'No live members are available for this expression in the current R session.',
+            );
+            return;
+        }
+        const samePosition = () =>
+            vscode.window.activeTextEditor === editor &&
+            editor.selections.length === 1 &&
+            editor.selection.isEqual(selection) &&
+            result.current();
+        if (!samePosition()) {
+            return;
+        }
+        const choices = result.items.map((item) => ({
+            label: typeof item.label === 'string' ? item.label : item.label.label,
+        }));
+        const choice = await vscode.window.showQuickPick(
+            choices,
+            {
+                title: 'Complete from R Session',
+                placeHolder: access.expression + access.operator,
+            },
+            source.token,
+        );
+        if (choice && samePosition()) {
+            await editor.edit((edit) => edit.replace(access.range, rName(choice.label)));
+        }
+    } finally {
+        onChange.dispose();
+        source.dispose();
+    }
+}
+
 export class LiveCompletionItemProvider implements vscode.CompletionItemProvider {
+    constructor(private readonly mode: 'ordinary' | 'members' = 'ordinary') {}
     private readonly pipelineSources = new WeakMap<vscode.TextDocument, PipelineSourceCache>();
 
     async provideCompletionItems(
@@ -310,33 +549,36 @@ export class LiveCompletionItemProvider implements vscode.CompletionItemProvider
         completionContext: vscode.CompletionContext,
     ): Promise<vscode.CompletionItem[]> {
         const items: vscode.CompletionItem[] = [];
+        if (token.isCancellationRequested || document.isClosed) {
+            return items;
+        }
+        const trigger = completionContext.triggerCharacter;
+        const memberTrigger = trigger === '$' || trigger === '@';
+        if (trigger && memberTrigger !== (this.mode === 'members')) {
+            return items;
+        }
+        const codeStartLine = rStartLine(document, position);
+        if (codeStartLine === undefined) {
+            return items;
+        }
+        if (!trigger || memberTrigger) {
+            const member = memberAccess(document, position, codeStartLine);
+            const access = member === 'tooLong' ? undefined : member;
+            if (this.mode === 'members') {
+                return access ? ((await readMembers(document, access, token))?.items ?? []) : [];
+            }
+            // Manual and incomplete-list retriggers have no trigger character.
+            // Globals would suppress the lower-priority member fallback here.
+            if (access) {
+                return [];
+            }
+        }
         const version = document.version;
         const range = getRmdCompletionRange(document, position);
         const activeSession = session.sessionForDocument(document.uri);
-        if (
-            token.isCancellationRequested ||
-            document.isClosed ||
-            !activeSession?.workspaceData?.globalenv ||
-            activeSession.workspaceUnavailable
-        ) {
+        if (!activeSession?.workspaceData?.globalenv || activeSession.workspaceUnavailable) {
             return items;
         }
-
-        let codeStartLine = 0;
-        if (document.languageId === 'rmd') {
-            const chunks = getChunks(document);
-            const chunk = chunks.find(
-                (chunk) =>
-                    chunk.language === 'r' &&
-                    chunk.startLine < position.line &&
-                    chunk.endLine > position.line,
-            );
-            if (!chunk) {
-                return items;
-            }
-            codeStartLine = chunk.startLine + 1;
-        }
-
         // Existing metadata stays usable while R is busy. The document lookup
         // starts dirty refreshes in the background; only an empty cache must wait.
         if (!Object.keys(activeSession.workspaceData.globalenv).length) {
@@ -349,7 +591,6 @@ export class LiveCompletionItemProvider implements vscode.CompletionItemProvider
             }
         }
         const revision = activeSession.workspaceData.revision;
-        const trigger = completionContext.triggerCharacter;
 
         if (trigger === undefined) {
             const globalenv: session.GlobalEnv = activeSession.workspaceData.globalenv;
@@ -366,54 +607,6 @@ export class LiveCompletionItemProvider implements vscode.CompletionItemProvider
                 item.documentation = new vscode.MarkdownString(`\`\`\`r\n${obj.str}\n\`\`\``);
                 items.push(item);
             });
-        } else if (trigger === '$' || trigger === '@') {
-            const symbolPosition = new vscode.Position(position.line, position.character - 1);
-            if (session.globalPipePath || activeSession.requester) {
-                const re = /([a-zA-Z0-9._$@ ])+(?<![@$])/;
-                const exprRange = document
-                    .getWordRangeAtPosition(symbolPosition, re)
-                    ?.with({ end: symbolPosition });
-                if (exprRange) {
-                    const expr = document.getText(exprRange);
-                    const response = (await cancellableSessionRequest(
-                        {
-                            method: 'completion',
-                            params: { expr: expr, trigger: trigger },
-                        },
-                        activeSession,
-                        token,
-                    )) as RObjectElement[];
-
-                    if (response) {
-                        items.push(...getCompletionItemsFromElements(response, '[session]'));
-                    }
-                }
-            } else {
-                const symbolRange = document.getWordRangeAtPosition(symbolPosition);
-                const symbol = document.getText(symbolRange);
-                const doc = new vscode.MarkdownString('Element of `' + symbol + '`');
-                const obj = activeSession.workspaceData.globalenv[symbol];
-                let names: string[] | undefined;
-                if (obj !== undefined) {
-                    if (completionContext.triggerCharacter === '$') {
-                        names = obj.names;
-                    } else if (completionContext.triggerCharacter === '@') {
-                        names = obj.slots;
-                    }
-                }
-
-                if (names) {
-                    items.push(
-                        ...getCompletionItems(
-                            names,
-                            vscode.CompletionItemKind.Variable,
-                            '[session]',
-                            doc,
-                            true,
-                        ),
-                    );
-                }
-            }
         }
 
         if (
