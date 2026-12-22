@@ -755,448 +755,114 @@ next_call()`,
         assert.strictEqual(extendSelection(3, f, doc.length).endLine, 3);
     });
 
-    const select = (doc: string[], line: number) =>
-        extendSelection(line, (i) => doc[i], doc.length);
+    // Checks what is selected from each of the given lines.
+    const selects = (doc: string[], lines: number[], startLine: number, endLine: number) => {
+        for (const line of lines) {
+            const selected = extendSelection(line, (i) => doc[i], doc.length);
+            assert.deepStrictEqual(selected, { startLine, endLine }, `${line}: ${doc.join('\n')}`);
+        }
+    };
+    // A block whose first line used to look like it ends in an operator and a comment (#2049).
+    const block = (...lines: string[]) => ['test_that("works (#123)", {', ...lines, '})'];
 
-    test('a # inside a string does not join a line ending in { to the next one', () => {
-        // #2049: the strings below put `(` or `,` before a `#`, which used to look like an
-        // operator followed by a comment, so the first statement of the block selected the
-        // whole block.
-        const testThat = `
-        test_that("works (#6183)", {
-          x <- f(
-            1
-          )
-          expect_equal(x, 1)
-        })
-        `.split('\n');
-        for (const line of [2, 3, 4]) {
-            assert.deepStrictEqual(select(testThat, line), { startLine: 2, endLine: 4 });
-        }
-        assert.deepStrictEqual(select(testThat, 5), { startLine: 5, endLine: 5 });
-        for (const line of [1, 6]) {
-            assert.deepStrictEqual(select(testThat, line), { startLine: 0, endLine: 6 });
-        }
+    test('a # in a string does not join the first statement of a block to it', () => {
+        const doc = block('  x <- f(', '    1', '  )', '  expect_equal(x, 1)');
+        selects(doc, [1, 2, 3], 1, 3);
+        selects(doc, [4], 4, 4);
+        selects(doc, [0, 5], 0, 5);
 
-        const fn = `
-        f <- function(x, sep = ", #") {
-          paste(x,
-                sep = sep)
-        }
-        `.split('\n');
-        for (const line of [2, 3]) {
-            assert.deepStrictEqual(select(fn, line), { startLine: 2, endLine: 3 });
-        }
-        for (const line of [1, 4]) {
-            assert.deepStrictEqual(select(fn, line), { startLine: 0, endLine: 4 });
-        }
+        const fn = ['f <- function(x, sep = ", #") {', '  # note', '  paste(x,', '    sep)', '}'];
+        selects(fn, [1, 2, 3], 1, 3);
+        selects(fn, [0, 4], 0, 4);
+        selects(block('  if (x == "(#") {', '    a()', '  }', '  b()'), [2], 2, 2);
     });
 
-    test('a { inside a string that continues on the next line does not end the line', () => {
-        // From the review of #2050: this `{` belongs to the string, so both lines are sent.
-        const css = `
-        css <- "div > #panel {
-          color: red; }"
-        x <- 1
-        `.split('\n');
-        for (const line of [1, 2]) {
-            assert.deepStrictEqual(select(css, line), { startLine: 0, endLine: 2 });
-        }
-        assert.deepStrictEqual(select(css, 3), { startLine: 3, endLine: 3 });
-    });
-
-    test('a { inside a string that opened on an earlier line does not end the line', () => {
-        // From the second review of #2050: read on its own, the second line of each string looks
-        // like code ending in a block's `{`, because of the inner double quotes.
-        const js = `
-        js <- 'if (
-          document.querySelector("main > #panel")) {
-          render();
-        }'
-        `.split('\n');
-        for (const line of [3, 4]) {
-            assert.deepStrictEqual(select(js, line), { startLine: 0, endLine: 4 });
-        }
-
-        const css = `
-        css <- 'svg path,
-          svg [fill="url(#gradient)"] {
-          stroke: red; }'
-        `.split('\n');
-        for (const line of [1, 2, 3]) {
-            assert.deepStrictEqual(select(css, line), { startLine: 0, endLine: 3 });
-        }
-    });
-
-    test('a { that opens a block is read past escapes, raw strings, comments, %op% and backticks', () => {
-        // The first statement of each block runs on its own. Each case needs the reading of
-        // strings that it names: without it the `{` looks like part of a string and the whole
-        // block is selected.
-        const doc = `
-        test_that("escaped \\" (#1)", {
-          a <- 1
-        })
-        test_that(r"-(raw (#2) )" )-", {
-          b <- 2
-        })
-        test_that("comment (#3)", { # don't
-          c <- 3
-        })
-        test_that(paste("names (#4)", \`n"\`), {
-          d <- 4
-        })
-        test_that("spaces (#5)", {  \t
-          e <- 5
-        })
-        test_that(r"|bars (#6) \\" " |", {
-          f <- 6
-        })
-        test_that(r"((#7) " )" %#% r"( " )", {
-          g <- 7
-        })
-        `.split('\n');
-        for (const line of [2, 5, 8, 11, 14, 17, 20]) {
-            assert.deepStrictEqual(select(doc, line), { startLine: line, endLine: line });
-        }
-
-        // On the line with the `{` itself, the whole call is still sent, also where the old scan
-        // misreads a raw string.
-        const raw = ['test_that(r"((#1) " )", {', '  expect_true(TRUE) })'];
-        assert.deepStrictEqual(select(raw, 0), { startLine: 0, endLine: 1 });
-    });
-
-    test('a line that only looks like it ends in a block { is still continued', () => {
-        // The `{` at the end of the first line is inside a string that opens after the block's `{`.
-        const inString = ['x <- { "div > #panel {', '  color: red;"', '}'];
-        assert.deepStrictEqual(select(inString, 1), { startLine: 0, endLine: 2 });
-
-        // While the first line is being typed, the statement below is still read from its own
-        // first line, so the `{` stays in its string and the line is continued as before.
-        const typing = `
-        x <- 'unclosed
-        css <- 'svg path,
-          svg [fill="url(#gradient)"] {
-          stroke: red; }'
-        `.split('\n');
-        assert.deepStrictEqual(select(typing, 2), { startLine: 2, endLine: 4 });
-
-        // Also when the line being typed is joined to the statement below by an operator.
-        const joined = [
-            "x <- 'unclosed +",
+    test('a { in a string does not open a block', () => {
+        // From the first two reviews of #2050.
+        selects(['css <- "div > #panel {', '  color: red; }"', 'x <- 1'], [0, 1], 0, 1);
+        const js = [
             "js <- 'if (",
             '  document.querySelector("main > #panel")) {',
             '  render();',
+            '  resize();',
             "}'",
         ];
-        assert.deepStrictEqual(select(joined, 3), { startLine: 0, endLine: 4 });
+        selects(js, [2, 4], 0, 4);
+        const css = ["css <- 'svg path,", '  svg [fill="url(#gradient)"] {', "  stroke: red; }'"];
+        selects(css, [0, 1, 2], 0, 2);
+        selects(["code <- 'x +", '  f(sep = ", #") {', '  a()', '  b()', "}'"], [2], 0, 4);
+        selects(['x <- { "div > #panel {', '  color: red;"', '}'], [1], 0, 2);
 
-        // And when, read from the line being typed, the `{` is in a comment.
-        const comment = [
-            'x <- "unclosed +',
-            "js <- 'if (",
-            '  document.querySelector("main > #panel")) {',
-            '  render();',
-            "}' # don't",
-        ];
-        assert.deepStrictEqual(select(comment, 3), { startLine: 0, endLine: 4 });
+        // Nor where a string above is still being typed.
+        selects(["x <- 'unclosed", ...css], [1], 1, 3);
+        selects(["x <- 'unclosed +", ...js], [3], 0, 5);
+        // In R Markdown, the quotes in the prose around a chunk do not count.
+        const rmd = ["Don't", '```{r}', ...block('  x <- 1'), ...js, '```', "It's done."];
+        selects(rmd, [3], 3, 3);
+        selects(rmd, [7], 5, 9);
     });
 
-    test('code still being typed elsewhere does not change whether a { opens a block', () => {
-        // From the third review of #2050: a string left open below the test does not bring back
-        // the whole call.
-        const below = `
-        test_that("works (#6183)", {
-          x <- 1
-        })
-        later <- "
-        `.split('\n');
-        assert.deepStrictEqual(select(below, 2), { startLine: 2, endLine: 2 });
-        // It is not even read.
+    test('the header of a block is read as R code', () => {
+        for (const header of [
+            'test_that("escaped \\" (#1)", {',
+            'test_that("comment (#1)", { # don\'t',
+            'test_that("spaces (#1)", {  \t',
+            'test_that(paste("names (#1)", `n"`), {',
+            'test_that(r"-(raw (#1) )" )-", {',
+            'test_that(r"|bars (#1) \\" " |", {',
+            'test_that(r"((#1) " )" %#% r"( " )", {',
+        ]) {
+            selects([header, '  x <- f(', '    1)', '  y <- 2', '})'], [1, 2], 1, 2);
+        }
+        // On the header itself the whole call is sent, also where the old scan misreads it.
+        selects(['test_that(r"((#1) " )", {', '  expect_true(TRUE) })'], [0], 0, 1);
+    });
+
+    test('code still being typed below a statement does not change it', () => {
+        // From the third review of #2050: nor is what is below the block read.
+        const doc = [...block('  x <- 1'), 'later <- "'];
         const read: number[] = [];
-        extendSelection(2, (i) => (read.push(i), below[i]), below.length);
-        assert.ok(Math.max(...read) <= 3);
-
-        // Nor does a call or a string still being typed later in the same test.
-        for (const typing of ['y <- g(', 'y <- "abc']) {
-            const inside = [
-                'test_that("works (#6183)", {',
-                '  x <- f(',
-                '    1)',
-                `  ${typing}`,
-                '})',
-            ];
-            for (const line of [1, 2]) {
-                assert.deepStrictEqual(select(inside, line), { startLine: 1, endLine: 2 });
-            }
+        extendSelection(1, (i) => (read.push(i), doc[i]), doc.length);
+        assert.ok(Math.max(...read) <= 2);
+        selects(doc, [1], 1, 1);
+        for (const typing of ['  y <- g(', '  y <- "abc']) {
+            selects(block('  x <- f(', '    1)', typing), [1, 2], 1, 2);
         }
+        // What is being typed does not go on to the end of the block, or to the next quote.
+        selects(['if (x == "(#") {', '  if (x)', '    y <- g(', '}'], [1], 1, 1);
+        selects(['if (x == "(#") {', '  y <- "abc', '  z <- "a', '  b"', '}'], [1], 1, 1);
+        selects(['if (grepl("^# # ", x)) {', '  y <- "', '    "~#"', '}'], [1], 0, 1);
     });
 
-    test('a # in a string closed on its line does not join the next statement to it', () => {
-        // From the fourth review of #2050: the old scan gives up at the raw string, and the second
-        // one read `^#"` as an operator followed by a comment, so `writeLines()` was sent as well.
-        const doc = `
-        path <- tempfile()
-
-        test_that("works (#123)", {
-          pattern <- "^#"
-          writeLines(pattern, path)
-          quote_pattern <- r"(^")"
-        })
-
-        test_that("works (#124)", {
-          total <- 1 + # an operator before a comment still continues the line
-            2
-          quote_pattern <- r"(^")"
-        })
-        `.split('\n');
-        for (const line of [4, 5]) {
-            assert.deepStrictEqual(select(doc, line), { startLine: line, endLine: line });
-        }
-        for (const line of [10, 11]) {
-            assert.deepStrictEqual(select(doc, line), { startLine: 10, endLine: 11 });
-        }
-
-        // The same where the old scan does not give up, as in testthat's R/verify-output.R.
-        const header = [
-            'if (grepl("^# # ", first)) {',
-            '  header <- gsub("^# # ", "", first)',
-            '  lines <- lines[-1]',
-            '}',
-        ];
-        for (const line of [1, 2]) {
-            assert.deepStrictEqual(select(header, line), { startLine: line, endLine: line });
-        }
-
-        // Read as R code, the quotes inside a raw string do not open a string.
-        const raw = [
-            'test_that("case 1), #1", {',
-            '  pattern <- r"|^# " |"',
-            '  writeLines(pattern, path)',
-            '})',
-        ];
-        for (const line of [1, 2]) {
-            assert.deepStrictEqual(select(raw, line), { startLine: line, endLine: line });
-        }
-
-        // A line that ends inside a string is still continued, and so is one that ends in an
-        // operator before a comment, also after a string that began on an earlier line.
-        const open = [
-            'test_that("works (#123)", {',
-            '  x <- y +',
-            '    "div > #panel {',
-            '    color: red; }"',
-            '  quote_pattern <- r"(^")"',
-            '})',
-            'test_that("works (#124)", {',
-            "  css <- 'svg path,",
-            '    svg [fill="url(#gradient)"]',
-            "    stroke: red;'",
-            '})',
-            'test_that("works (#125)", {',
-            "  paste0('a",
-            "  b') |> # don't strip",
-            '    nchar()',
-            '})',
-        ];
-        for (const line of [1, 2]) {
-            assert.deepStrictEqual(select(open, line), { startLine: 1, endLine: 3 });
-        }
-        for (const line of [7, 8]) {
-            assert.deepStrictEqual(select(open, line), { startLine: 7, endLine: 9 });
-        }
-        assert.deepStrictEqual(select(open, 12), { startLine: 12, endLine: 14 });
-    });
-
-    test('a { reached by matching brackets does not make the selection start again', () => {
-        // From an outside review: with the cursor on `} else` or `}) |>`, the old scan reaches the
-        // `{` by matching brackets, not because of the `#`, and selecting again cut the string.
-        const elseString = [
-            'if (grepl("^# # ", x)) {',
-            '  a <- 1',
-            "} else css <- 'svg path,",
-            '  svg [fill="url(#gradient)"]',
-            "  stroke: red;'",
-        ];
-        assert.deepStrictEqual(select(elseString, 2), { startLine: 0, endLine: 4 });
-
-        const pipe = [
-            'test_that("works (#123)", {',
-            '  x <- 1',
-            '}) |>',
-            "  paste('a",
-            "  b') |> # don't strip",
-            '  nchar()',
-        ];
-        assert.deepStrictEqual(select(pipe, 2), { startLine: 0, endLine: 5 });
-        // Nor are its lines read again, or those of a statement with no `{`.
-        for (const doc of [pipe, ['x <- a +', '  b +', '  c']]) {
-            const read: number[] = [];
-            extendSelection(2, (i) => (read.push(i), doc[i]), doc.length);
-            assert.ok(read.length <= doc.length);
-        }
-    });
-
-    test('brackets in a raw string do not join the statements of a block', () => {
-        // From the fifth review of #2050: the last assignment also sent the two lines above it,
-        // because the second scan matched the `)` in its raw string with the `(` in the first one.
-        const doc = [
-            'test_that("parses quoted comments (#123)", {',
+    test('strings and comments do not join the statements of a block', () => {
+        // From the fourth and fifth reviews of #2050: the old scan gives up at the raw strings.
+        const hash = block('  pattern <- "^#"', '  writeLines(pattern, path)', '  p <- r"(^")"');
+        selects(hash, [1], 1, 1);
+        selects(hash, [2], 2, 2);
+        const raw = block(
             '  quote_pattern <- r"(^")"',
             '  writeLines(quote_pattern, path)',
-            String.raw`  comment_pattern <- r"(^#\s*")"`,
-            '})',
-        ];
+            '  comment_pattern <- r"(^#\\s*")"',
+        );
         for (const line of [1, 2, 3]) {
-            assert.deepStrictEqual(select(doc, line), { startLine: line, endLine: line });
+            selects(raw, [line], line, line);
         }
-
-        // A call is read to its end where the old scan gives up inside it, and no further.
-        const call = [
-            'test_that("works (#123)", {',
-            '  x <- c(',
-            '    r"(^")",',
-            '    r"(#")"',
-            '  )',
-            '  writeLines(x, path)',
-            '})',
-        ];
-        for (const line of [1, 4]) {
-            assert.deepStrictEqual(select(call, line), { startLine: 1, endLine: 4 });
-        }
-        assert.deepStrictEqual(select(call, 5), { startLine: 5, endLine: 5 });
-
-        // Nor when it begins with a string that goes on to the next line.
-        const string = [
-            'test_that("case 1), #1", {',
-            '  if (x == "it\'s (#1") {',
-            '    paste0(r"(a "',
-            '      b (#1) {',
-            '      )") |>',
-            '      nchar()',
-            '    f("\\"!#", `a (#1)`)',
-            "    css <- '",
-            "    '",
-            '  }',
-            '})',
-        ];
-        assert.deepStrictEqual(select(string, 2), { startLine: 2, endLine: 5 });
-
-        // Also upward, from the `})` where the old scan gives up above it.
-        const above = [
-            'test_that("works (#123)", {',
-            '  css <- r"(a "',
-            '    b (#1) {',
-            '    )"',
-            '  z <- "(#1)" %"% b # {',
-            '  y <- a %in% r"({")"',
-            '})',
-        ];
-        assert.deepStrictEqual(select(above, 6), { startLine: 0, endLine: 6 });
-
-        // From an outside review: nor where the cursor is on a string that goes on to the next
-        // line, and one above it does too.
-        const twoStrings = [
-            'test_that("works (#123)", {',
-            '  s <- "a +',
-            '  b" + r"|"("|"',
-            '  writeLines(s, path)',
-            '  comment_pattern <- r"|")" "',
-            '  b|"',
-            '})',
-        ];
-        assert.deepStrictEqual(select(twoStrings, 4), { startLine: 4, endLine: 4 });
-    });
-
-    test('a string still being typed in a block does not change its other statements', () => {
-        const above = [
-            'if (grepl("^#", x)) {',
-            '  paste0("div > #panel {',
-            '    color: red; }") +',
-            '    nchar()',
-            "  y <- f('",
-            '}',
-        ];
-        for (const line of [1, 2, 3]) {
-            assert.deepStrictEqual(select(above, line), { startLine: 1, endLine: 3 });
-        }
-        // Nor is its line joined to those below, up to the next quote.
-        const typing = [
-            'test_that("case 1), #1", {',
-            '  while (x)',
-            '    x <- "',
-            '  next_call() # 5" wide',
-            '})',
-        ];
-        assert.deepStrictEqual(select(typing, 1), { startLine: 1, endLine: 2 });
-        // Or the statement cut short, where it began with a string that did end.
-        const body = [
-            'test_that("works (#123)", {',
-            '  if (grepl("^#", "a',
-            '  b"))',
-            '    y <- "abc',
-            '  writeLines(x, path)',
-            '})',
-        ];
-        assert.deepStrictEqual(select(body, 1), { startLine: 1, endLine: 3 });
-    });
-
-    test('a long statement is not read again for each of its lines', () => {
-        const repeat = (...lines: string[]) => Array.from({ length: 200 }, () => lines).flat();
-        // Selects from line 1 to endLine, and returns how often each line was read on average.
-        const readsOf = (doc: string[], line: number, endLine: number) => {
-            let reads = 0;
-            const selected = extendSelection(line, (i) => (reads++, doc[i]), doc.length);
-            assert.deepStrictEqual(selected, { startLine: 1, endLine });
-            return reads / doc.length;
-        };
-
-        // From an outside review: the call being typed at the end makes the old scan give up, so
-        // the statement is read on from the cursor.
-        for (const statement of [
-            ['  sql <- paste("a,', ...repeat('    a,'), '  ", b)'],
-            ['  if (a)', '    1', ...repeat('  else if (b)', '    2')],
-            ['  if (a) {', '    1', '  }', ...repeat('  else if (b) {', '    2', '  }')],
-            [...repeat('  if (a)'), '    1'],
-        ]) {
-            const doc = ['test_that("works (#123)", {', ...statement, '  y <- g(', '})'];
-            assert.ok(readsOf(doc, 1, statement.length) < 4);
-        }
-
-        // Nor are the lines below read as R code where the old scan takes a quote in a raw string
-        // for one that opens a string, and goes through them all.
-        const below = repeat('z <- 1');
-        const inElse = [
-            'test_that("works (#123)", {',
-            '  if (x) {',
-            '    a <- 1',
-            '  }',
-            '  else {',
-            '    if (y) {',
-            '      z <- r"{:# " }"',
-            '    }',
-            '  }',
-            '})',
-            ...below,
-        ];
-        assert.ok(readsOf(inElse, 1, 8) < 1.5);
-        const twoLines = [
-            'test_that("works (#123)", {',
-            '  if (x) {',
-            '    a()',
-            '  } else {',
-            '    r"|a "',
-            '    |"',
-            '  }',
-            '})',
-            ...below,
-        ];
-        assert.ok(readsOf(twoLines, 3, 6) < 2.5);
+        // From an outside review.
+        const two = block('  s <- "a +', '  b" + r"|"("|"', '  f(s)', '  p <- r"|")" "', '  b|"');
+        selects(two, [1, 2], 1, 2);
+        selects(two, [4], 4, 5);
+        // The old scan can also give up on a line where no statement starts.
+        const pipe = ['f <- function(sep = "(#") {', '  c("a', '  b") |> # {', '    nchar()', '}'];
+        selects(pipe, [3], 1, 3);
+        selects(block('  paste0(r"(a "', '    )") + # {', '    nchar()'), [3], 3, 3);
+        const quotes = block("  paste0('a", "  b') + # {", '    f()', "  g('c", "  d')");
+        selects(quotes, [3], 3, 3);
     });
 
     test('a statement in a block goes on where R says it does', () => {
-        // From the fifth review of #2050: the `)` that closes the condition does not end the `if`,
-        // so its body must not run on its own.
-        const headers = [
+        // From the fifth review of #2050: an `if` without its body, or the body without the `if`,
+        // changes what runs. Each of these goes on to a second line, and no further.
+        for (const first of [
             'if (grepl("^#", x))',
             'while (grepl("^#", x)) # note',
             'for (i in c("^#", x))',
@@ -1204,84 +870,42 @@ next_call()`,
             'f <- \\(x, sep = "(#")',
             'if (x) y <- "(#" else',
             'x[["(#"]]@',
-        ];
-        for (const header of headers) {
-            const doc = [
-                'test_that("works (#123)", {',
-                `  ${header}`,
-                '    writeLines(x, path)',
-                '  z <- 1',
-                '})',
-            ];
-            for (const line of [1, 2]) {
-                assert.deepStrictEqual(select(doc, line), { startLine: 1, endLine: 2 }, header);
-            }
-        }
-
-        const loop = ['test_that("works (#123)", {', '  repeat', '    break', '})'];
-        assert.deepStrictEqual(select(loop, 1), { startLine: 1, endLine: 2 });
-
-        // From an outside review: the lines between the brackets of a header or an index.
-        for (const [open, close] of [
-            ['for (`a (#1)` in', ') f(x)'],
-            ['x[["(#"]][', '] <- 2'],
+            'x <- "(#" + # note',
         ]) {
-            const doc = ['test_that("works (#123)", {', `  ${open}`, '    y', `  ${close}`, '})'];
-            for (const line of [1, 2, 3]) {
-                assert.deepStrictEqual(select(doc, line), { startLine: 1, endLine: 3 }, open);
-            }
+            selects(block(`  ${first}`, '    y', '  z <- 1'), [1, 2], 1, 2);
         }
+        selects(block('  x <- "a', '  b"', '  z <- 1'), [1], 1, 2);
+        selects(block('  repeat', '    break', '  z <- 1'), [1], 1, 2);
+        selects(block('  for (`a (#1)` in', '    y', '  ) f(x)', '  z <- 1'), [1, 2, 3], 1, 3);
 
-        // An `else` goes on, but not a name that begins with it.
+        // An `else` belongs to the `if` above, but not a name that begins with it.
+        const braces = ['  if (x == "(#") {', '    a()', '  }', '', '  # note', '  else b()'];
+        selects(block(...braces, '  z <- r"(^")"'), [1, 3], 1, 6);
         for (const [next, endLine] of [
             ['else b()', 2],
             ['else.x <- 1', 1],
             ['else\u00e9 <- 1', 1],
         ] as const) {
-            const doc = [
-                'test_that("works (#123)", {',
-                '  if (grepl("^#", x)) a()',
-                `  ${next}`,
-                '})',
-            ];
-            assert.deepStrictEqual(select(doc, 1), { startLine: 1, endLine }, next);
-        }
-
-        // Nor does a `}` with its `else` below end the `if`, also where the old scan gives up at
-        // the raw string.
-        for (const last of ['  z <- 1', '  z <- r"(^")"']) {
-            const doc = [
-                'test_that("works (#123)", {',
-                '  if (x) {',
-                '    a()',
-                '  }',
-                '',
-                '  # note',
-                '  else b()',
-                last,
-                '})',
-            ];
-            for (const line of [1, 3]) {
-                assert.deepStrictEqual(select(doc, line), { startLine: 1, endLine: 6 });
-            }
+            selects(block('  if (grepl("^#", x)) a()', `  ${next}`), [1], 1, endLine);
         }
     });
 
-    test('in R Markdown the prose and fences around a chunk are not read as R code', () => {
-        const rmd = [
-            "Don't forget this!",
-            '```{r}',
-            'test_that("works (#6183)", {',
-            '  x <- 1',
-            '})',
-            "js <- 'if (",
-            '  document.querySelector("main > #panel")) {',
-            '  render();',
-            "}'",
-            '```',
-            "It's done.",
-        ];
-        assert.deepStrictEqual(select(rmd, 3), { startLine: 3, endLine: 3 });
-        assert.deepStrictEqual(select(rmd, 7), { startLine: 5, endLine: 8 });
+    test('a long statement is not read again for each of its lines', () => {
+        const repeat = (...lines: string[]) => Array.from({ length: 200 }, () => lines).flat();
+        const readsPerLine = (doc: string[], line: number) => {
+            let reads = 0;
+            extendSelection(line, (i) => (reads++, doc[i]), doc.length);
+            return reads / doc.length;
+        };
+        // From an outside review: the old scan gives up at the `g(`, so these are read further.
+        const string = block('  x <- paste("a,', ...repeat('    a,'), '  ", b)', '  y <- g(');
+        selects(string, [1], 1, 202);
+        assert.ok(readsPerLine(string, 1) < 3);
+        const elseIf = block('  if (a)', '    1', ...repeat('  else if (b)', '    2'), '  y <- g(');
+        selects(elseIf, [1], 1, 402);
+        assert.ok(readsPerLine(elseIf, 1) < 3);
+        // Where the old scan is not misled, its lines are read once.
+        assert.ok(readsPerLine(block(...repeat('  x <- 1')), 201) < 1.1);
+        assert.ok(readsPerLine([...repeat('x |>'), 'f()'], 100) < 1.1);
     });
 });

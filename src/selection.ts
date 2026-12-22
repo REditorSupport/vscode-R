@@ -2,7 +2,7 @@
 
 import { commands, Position, Range, TextEditor, window, workspace } from 'vscode';
 
-import { LineCache, RReader } from './lineCache';
+import { findStatement, LineCache } from './lineCache';
 
 export function getWordOrSelection(): string | undefined {
     const textEditor = window.activeTextEditor;
@@ -194,98 +194,6 @@ function getNextChar(
     return { nextChar, nextPos, isEndOfCodeLine, isEndOfFile };
 }
 
-interface Selected {
-    startLine: number;
-    endLine: number;
-    aborted: boolean;
-    joinedAbove: number[];
-}
-
-/**
- * Given a line number, determines the first and last lines of the file required to make a complete
- * line of code, as extendByBrackets() below does, but lets a `{` that opens a block end its line.
- * @param line The line of the document at which to start.
- * @param getLine A function that returns the string at the given line of the document.
- * @param lineCount The number of lines in the document.
- */
-export function extendSelection(
-    line: number,
-    getLine: (line: number) => string,
-    lineCount: number,
-): {
-    startLine: number;
-    endLine: number;
-} {
-    const lc = new LineCache(getLine, lineCount);
-    const first = extendByBrackets(line, lc, lineCount);
-    // A `#` in a string, as in `test_that("works (#123)", {`, can make a line look like it ends in
-    // an operator and a comment, which joins the first statement of the block to the whole call
-    // (#2049). Only when the first pass joined a line ending in `{` that way is anything read as R.
-    const braces = first.joinedAbove.filter((l) => lc.getLineFromCache(l).endsWith('{'));
-    const { startLine, endLine, aborted } =
-        braces.length > 0 ? extendAsR(line, getLine, lineCount, first, braces) : first;
-    return aborted ? { startLine: line, endLine: line } : { startLine, endLine };
-}
-
-/**
- * If R ends one of the given lines at its `{`, selects again with the brackets and line ends that R
- * sees, so that nothing in a string or comment counts. Otherwise returns the first selection.
- * @param line The line of the document at which to start.
- * @param getLine A function that returns the string at the given line of the document.
- * @param lineCount The number of lines in the document.
- * @param first What the first pass found.
- * @param braces The lines ending in `{` that the first pass joined to the next.
- */
-function extendAsR(
-    line: number,
-    getLine: (line: number) => string,
-    lineCount: number,
-    first: Selected,
-    braces: number[],
-): Selected {
-    let start = first.startLine;
-    let reader = new RReader(getLine, start);
-    // Where the first pass gave up is not where the statement ends, so read on from the cursor.
-    reader.readTo(first.aborted ? line : first.endLine);
-    // If the first pass finished, its lines must end outside a string, or they are not trusted, as
-    // when a string above is still being typed.
-    const trusted = first.aborted || reader.sure === reader.lines.length;
-    if (!trusted || braces.every((l) => reader.lines[l - start].continues)) {
-        return first;
-    }
-    for (let step = 1; ; step *= 2) {
-        const { lines, sure, lastCode } = reader;
-        const end = start + lines.length - 1;
-        const inString = sure < lines.length;
-        const asR = new LineCache(getLine, lineCount);
-        lines.forEach(({ brackets, continues }, i) => {
-            if (i < sure) {
-                asR.lineCache.set(start + i, brackets);
-                asR.endsInOperatorCache.set(start + i, continues);
-            } else if (asR.getEndsInOperatorFromCache(start + i) && !continues) {
-                asR.endsInOperatorCache.set(start + i, false);
-            }
-        });
-        // Outside a string, go no further down than the lines read as R.
-        const found = extendByBrackets(line, asR, inString ? lineCount : end + 1);
-        let next = Math.max(end, found.endLine);
-        if (!inString && found.endLine >= start + lastCode) {
-            // The statement may go on below, or have an `else` there: read twice as far each time.
-            next = Math.min(end + step, lineCount - 1);
-        }
-        if (found.startLine >= start && next === end) {
-            return found;
-        }
-        if (found.startLine < start) {
-            start = found.startLine;
-            reader = new RReader(getLine, start);
-            reader.readTo(end);
-        }
-        // From inside a string, read to its end before going any further.
-        reader.readTo(next, inString);
-    }
-}
-
 /**
  * Given a line number, gets the text of that line and determines the first and last lines of the
  * file required to make a complete line of code, by matching brackets and extending over
@@ -318,12 +226,18 @@ function extendAsR(
  * end in an operator. Now we've found the completions in both directions, so we're finished. The farthest lines
  * reached were Line 2 and Line 4, so those are the values returned.
  * @param line The line of the document at which to start.
- * @param lc The lines of the document, and whether each ends in an operator.
+ * @param getLine A function that returns the string at the given line of the document.
  * @param lineCount The number of lines in the document.
- * @returns The lines found, whether it gave up because brackets did not match, and the lines
- * above the given one that it joined to the next only because they end in an operator.
  */
-function extendByBrackets(line: number, lc: LineCache, lineCount: number): Selected {
+export function extendSelection(
+    line: number,
+    getLine: (line: number) => string,
+    lineCount: number,
+): {
+    startLine: number;
+    endLine: number;
+} {
+    const lc = new LineCache(getLine, lineCount);
     const getLineFromCache = (x: number) => lc.getLineFromCache(x);
     const getEndsInOperatorFromCache = (x: number) => lc.getEndsInOperatorFromCache(x);
     let lookingForward = true;
@@ -334,7 +248,7 @@ function extendByBrackets(line: number, lc: LineCache, lineCount: number): Selec
     let flagAbort = false;
     const unmatched = { 0: [] as string[], 1: [] as string[] };
     let quoteChar = '';
-    const joinedAbove: number[] = [];
+    let joinedBrace: number | undefined;
     while (!flagAbort && !(flagsFinish[0] && flagsFinish[1])) {
         const { nextChar, nextPos, isEndOfCodeLine, isEndOfFile } = getNextChar(
             poss[lookingForward ? 1 : 0],
@@ -348,10 +262,11 @@ function extendByBrackets(line: number, lc: LineCache, lineCount: number): Selec
             !lookingForward &&
             nextPos.character === -1 &&
             !isEndOfCodeLine &&
-            !unmatched[0].length
+            !unmatched[0].length &&
+            getLineFromCache(nextPos.line - 1).endsWith('{')
         ) {
-            // Going on to the line above with no bracket to match: that line ends in an operator.
-            joinedAbove.push(nextPos.line - 1);
+            // Going on to the line above only because it seems to end in an operator.
+            joinedBrace = nextPos.line - 1;
         }
         if (quoteChar === '') {
             if (isQuote(nextChar)) {
@@ -397,8 +312,21 @@ function extendByBrackets(line: number, lc: LineCache, lineCount: number): Selec
             }
         }
     }
-    // On abort, the lines it went through, which extendSelection() still reads.
-    return { startLine: poss[0].line, endLine: poss[1].line, aborted: flagAbort, joinedAbove };
+    if (joinedBrace !== undefined) {
+        // A `#` in a string, as in `test_that("works (#123)", {`, can make a line look like it ends
+        // in an operator and a comment, which joins the first statement of the block to the whole
+        // call (#2049). Reading the lines as R code tells whether the `{` ends its line.
+        const from = flagAbort ? joinedBrace : poss[0].line;
+        const statement = findStatement(line, getLine, lineCount, from);
+        if (statement) {
+            return statement;
+        }
+    }
+    if (flagAbort) {
+        return { startLine: line, endLine: line };
+    }
+
+    return { startLine: poss[0].line, endLine: poss[1].line };
 }
 
 /**

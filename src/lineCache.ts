@@ -83,20 +83,18 @@ function doesLineEndInOperator(text: string) {
     return endingOperatorIndex >= 0 || spacesOnlyIndex >= 0;
 }
 
-// A line of R code, for extendByBrackets(): its brackets outside strings and comments, and whether
-// the statement on it goes on to the next line.
-export interface RLine {
-    brackets: string;
-    continues: boolean;
+interface Lines {
+    startLine: number;
+    endLine: number;
 }
 
-// Blanks or a comment, the start of a raw string, a quote, a `%op%`, a word, or one character.
-const rToken = /(\s+|#[^]*)|[rR](["'])(-*)([([{|])|["'`]|%[^%]*%|[\p{L}\p{N}._]+|[^]/uy;
+// Blanks or a comment, the start of a raw string, a `%op%`, a word, or one character.
+const rToken = /(\s+|#[^]*)|[rR](["'])(-*)([([{|])|%[^%]*%|([\p{L}\p{N}._]+)|[^]/uy;
 const closingBracket: Record<string, string> = { '(': ')', '[': ']', '{': '}', '|': '|' };
-// What a statement can't end in: these operators and these words.
-const operators = '(,+!$^&*-=:~|/?<>%[@';
 const headerWords = ['if', 'for', 'while', 'function', '\\'];
-const unfinishedWords = [...headerWords, 'else', 'repeat', 'in'];
+// What a statement can't end in: these operators and these words.
+const operators = '+!$^&*-=:~|/?<>%@';
+const unfinishedWords = [...headerWords, 'else', 'repeat'];
 
 // The position after the string that `end` closes, or 0 if it doesn't close in the text.
 function skipString(text: string, start: number, end: string): number {
@@ -113,46 +111,43 @@ function skipString(text: string, start: number, end: string): number {
     return 0;
 }
 
-// Reads lines as R code, from the start of a given line on.
-export class RReader {
-    public readonly lines: RLine[] = [];
-    // How many of the lines are sure to be read right. If they end inside a string, it may be one
-    // still being typed, so only those before the line it opens on are.
-    public sure = 0;
-    public lastCode = -1; // the last of the lines with code
-    private readonly getLine: (line: number) => string;
-    private readonly startLine: number;
-    private readonly open: boolean[] = []; // for each open bracket, whether it is of an `if (` etc.
-    private stringEnd = ''; // what closes the current string: its quote, or `)"` and the like
-    private previous = ''; // the last token
-
-    public constructor(getLine: (line: number) => string, startLine: number) {
-        this.getLine = getLine;
-        this.startLine = startLine;
-    }
-
-    // Reads on to endLine, or only to the end of the string that the lines read so far end in.
-    public readTo(endLine: number, stopAfterString = false) {
-        while (this.startLine + this.lines.length <= endLine) {
-            this.readLine(this.getLine(this.startLine + this.lines.length));
-            if (stopAfterString && !this.stringEnd) {
-                break;
-            }
-        }
-    }
-
-    private readLine(text: string) {
-        let brackets = '';
+/**
+ * Reads lines as R code, and finds the innermost statement in a block that has the given line and
+ * shares no line with the code around it. Blank lines and comments above a statement belong to it.
+ * @param line The line to find the statement of.
+ * @param getLine A function that returns the string at the given line of the document.
+ * @param lineCount The number of lines in the document.
+ * @param from The line to start reading at, in or above the block.
+ * @returns undefined if there is no such statement, or the lines cannot be R code.
+ */
+export function findStatement(
+    line: number,
+    getLine: (line: number) => string,
+    lineCount: number,
+    from: number,
+): Lines | undefined {
+    // The open brackets: what closes each, whether it is the `(` of an `if (` etc., and where the
+    // statement around it starts.
+    const open: { close: string; header: boolean; start: number }[] = [];
+    // Where the current statement starts, or Infinity if it is not one to find: the first, which
+    // may have started above, and those that start in the middle of a line.
+    let start = Infinity;
+    let ended: Lines | undefined; // the statement that ended last, unless an `else` follows
+    const hasLine = (s?: Lines) => !!s && s.startLine <= line && line <= s.endLine;
+    let stringEnd = ''; // what closes the current string: its quote, or `)"` and the like
+    let previous = ''; // the last token
+    for (let l = from; l < lineCount; l++) {
+        const text = getLine(l);
         let last = ''; // the last token on this line
         let i = 0;
         while (i < text.length) {
-            if (this.stringEnd) {
-                i = skipString(text, i, this.stringEnd);
+            if (stringEnd) {
+                i = skipString(text, i, stringEnd);
                 if (!i) {
                     break;
                 }
-                this.stringEnd = '';
-                last = this.previous = '"';
+                stringEnd = '';
+                last = previous = '"';
                 continue;
             }
             rToken.lastIndex = i;
@@ -160,41 +155,50 @@ export class RReader {
             if (!match) {
                 break;
             }
-            const [token, blank, quote, dashes, bracket] = match;
+            const [token, blank, quote, dashes, bracket, word] = match;
             i += token.length;
             if (blank) {
                 continue;
             }
-            if (token === 'else' && !last && this.lastCode >= 0) {
-                this.lines[this.lastCode].continues = true;
+            if (last === '"' && word && word !== 'else' && word !== 'in') {
+                // No other word can follow a string. One above must still be being typed, and the
+                // quote that opens the next string was read as its end.
+                return undefined;
+            }
+            if (ended && token === 'else') {
+                start = ended.startLine;
+            } else if (hasLine(ended)) {
+                return ended;
+            }
+            ended = undefined;
+            if (start > l) {
+                start = Infinity;
             }
             last = token;
             if (bracket) {
-                this.stringEnd = closingBracket[bracket] + dashes + quote;
+                stringEnd = closingBracket[bracket] + dashes + quote;
             } else if (isQuote(token)) {
-                this.stringEnd = token;
+                stringEnd = token;
             } else if (token === '(' || token === '[' || token === '{') {
-                brackets += token;
-                this.open.push(token === '(' && headerWords.includes(this.previous));
+                const header = token === '(' && headerWords.includes(previous);
+                open.push({ close: closingBracket[token], header, start });
+                start = token === '{' ? l + 1 : start;
             } else if (token === ')' || token === ']' || token === '}') {
-                brackets += token;
-                if (this.open.pop()) {
-                    last = '('; // what the header is for is still to come
+                const opening = open.pop();
+                if (opening?.close !== token) {
+                    return undefined;
                 }
+                start = opening.start;
+                last = opening.header ? 'if' : token; // what the header is for is still to come
             }
-            this.previous = last;
+            previous = last;
         }
-        const continues =
-            this.stringEnd !== '' ||
-            last === '' ||
-            operators.includes(last[0]) ||
-            unfinishedWords.includes(last);
-        if (last) {
-            this.lastCode = this.lines.length;
-        }
-        this.lines.push({ brackets, continues });
-        if (!this.stringEnd) {
-            this.sure = this.lines.length;
+        const inBlock = !open.length || open[open.length - 1].close === '}';
+        const unfinished = !last || operators.includes(last[0]) || unfinishedWords.includes(last);
+        if (inBlock && !stringEnd && !unfinished) {
+            ended = { startLine: start, endLine: l };
+            start = l + 1;
         }
     }
+    return hasLine(ended) ? ended : undefined;
 }
