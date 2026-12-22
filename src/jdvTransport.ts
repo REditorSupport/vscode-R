@@ -13,6 +13,8 @@ import { JdvRequestError, JsonObject } from './jdvAdapter';
 
 const PROTOCOL_MAJOR = 1;
 const MAX_LIVE_REQUESTS = 32;
+/** Share of the live requests that view/close may use, so a burst leaves room for others. */
+const MAX_LIVE_CLOSES = 8;
 const WAKE_INTERVAL_MS = 50;
 const MAX_JSON_LINE_BYTES = 10 * 1024 * 1024;
 const MAX_BINARY_HEADER_BYTES = 64 * 1024;
@@ -28,6 +30,7 @@ export interface JdvResponse {
 interface ProducerLimits {
     maxUnackedFrames: number;
     maxUnackedBytes: number;
+    queueMessages: number;
     maxRequestBytes: number;
 }
 
@@ -106,6 +109,9 @@ export class JdvPeer {
     private sentFrames = 0;
     private ackedFrames = 0;
     private readonly pending = new Map<string, PendingRequest>();
+    /** Views to close in R once a request slot is free, oldest first. */
+    private readonly queuedCloses: { view: string; generation: number }[] = [];
+    private liveCloses = 0;
     private wakeTimer?: NodeJS.Timeout;
     private sequence = 0;
     private closed = false;
@@ -165,6 +171,38 @@ export class JdvPeer {
         });
     }
 
+    /**
+     * Release a view generation in R. Unlike `request`, this waits for a free slot
+     * instead of failing when too many requests are pending, since a lost close
+     * leaves the view registered in R. R also rejects requests beyond the queue size
+     * of its hello, so that bounds the slots as well. Closing the connection releases all views.
+     */
+    closeView(view: string, generation: number): void {
+        if (this.closed) {
+            return;
+        }
+        this.queuedCloses.push({ view, generation });
+        this.sendQueuedCloses();
+    }
+
+    private sendQueuedCloses(): void {
+        const slots = Math.min(MAX_LIVE_REQUESTS, this.limits?.queueMessages ?? MAX_LIVE_REQUESTS);
+        while (
+            !this.closed &&
+            this.queuedCloses.length > 0 &&
+            this.pending.size < slots &&
+            this.liveCloses < MAX_LIVE_CLOSES
+        ) {
+            this.liveCloses++;
+            void this.request('view/close', this.queuedCloses.shift()!)
+                .catch(() => undefined)
+                .finally(() => {
+                    this.liveCloses--;
+                    this.sendQueuedCloses();
+                });
+        }
+    }
+
     close(reason: string): void {
         if (this.closed) {
             return;
@@ -179,6 +217,7 @@ export class JdvPeer {
             pending.reject(new JdvRequestError('view_not_found', reason));
         }
         this.pending.clear();
+        this.queuedCloses.length = 0;
         this.chunks = [];
         this.buffered = 0;
         this.socket.destroy();
@@ -283,6 +322,7 @@ export class JdvPeer {
             return;
         }
         this.pending.delete(message.id);
+        this.sendQueuedCloses();
         this.updateWake();
         if (isObject(message.error)) {
             const { code, message: text } = message.error;
@@ -342,6 +382,7 @@ export class JdvPeer {
         this.limits = {
             maxUnackedFrames: limits.max_unacked_frames as number,
             maxUnackedBytes: limits.max_unacked_bytes as number,
+            queueMessages: limits.queue_messages as number,
             maxRequestBytes: limits.max_request_bytes as number,
         };
         this.rejectOversizedQueuedRequests();
@@ -349,6 +390,7 @@ export class JdvPeer {
         // The host sends periodic wakes only when the producer asks for them.
         this.wanted = params.wake === true;
         this.flush();
+        this.sendQueuedCloses();
         this.updateWake();
     }
 

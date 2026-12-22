@@ -2,7 +2,14 @@
 
 ## Unreleased
 
-- The Workspace viewer now shows the class and available dimensions of Arrow and Polars objects. For example, an Arrow dataset appears as `FileSystemDataset: ? x 3` without scanning for a row count. Polars lazy frames show only their class to avoid resolving the schema.
+### Compatibility and upgrade notes
+
+- The VS Code data and list viewers now require jdv 0.1.2 or later.
+
+### New features
+
+- Opening a function or method from the Workspace viewer or with `View()` now shows its definition in a read-only editor. Each tab keeps a snapshot of the definition. (#2059)
+- The Workspace viewer now shows the class and available dimensions of Arrow and Polars objects. For example, an Arrow dataset appears as `FileSystemDataset: ? x 3` without scanning for a row count. Polars lazy frames show only their class to avoid resolving the schema. (#2072)
 
 ## 3.6.0 - 2026-12-13
 

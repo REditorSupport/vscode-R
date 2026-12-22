@@ -8,7 +8,9 @@ import { JsonObject } from '../../jdvAdapter';
 
 class FakeSocket extends EventEmitter {
     destroyed = false;
-    write(_bytes: Buffer): boolean {
+    readonly written: JsonObject[] = [];
+    write(bytes: Buffer): boolean {
+        this.written.push(JSON.parse(bytes.toString('utf8')) as JsonObject);
         return true;
     }
     destroy(): void {
@@ -19,7 +21,7 @@ class FakeSocket extends EventEmitter {
     }
 }
 
-function connection() {
+function connection(limits: JsonObject = {}) {
     const socket = new FakeSocket();
     const reasons: string[] = [];
     const notifications: JsonObject[] = [];
@@ -43,6 +45,7 @@ function connection() {
                         queue_bytes: 10485760,
                         max_request_bytes: 10485760,
                         max_message_bytes: 10485760,
+                        ...limits,
                     },
                 },
             }) + '\n',
@@ -152,6 +155,105 @@ suite('jdv transport framing', () => {
             assert.equal(peer.isClosed, true);
             assert.equal(socket.destroyed, true);
             assert.match(reasons[0], /Invalid jdv binary frame/);
+        }
+    });
+});
+
+suite('jdv view closes', () => {
+    const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+    /** Acknowledges every frame written so far, then sends a message if given. */
+    function reply(socket: FakeSocket, message?: JsonObject): void {
+        const ack = { method: 'ack', params: { frames: socket.written.length } };
+        const lines = message ? [ack, message] : [ack];
+        socket.emit('data', Buffer.from(lines.map((line) => JSON.stringify(line) + '\n').join('')));
+    }
+
+    function closesOf(socket: FakeSocket): JsonObject[] {
+        return socket.written.filter((frame) => frame.method === 'view/close');
+    }
+
+    test('sends a close once a pending request of another kind settles', async () => {
+        const { socket, peer } = connection();
+        try {
+            const requests = Array.from({ length: 32 }, (_value, index) =>
+                peer.request('grid/rows', { index }),
+            );
+            const others = Promise.allSettled(requests.slice(1));
+            const failed = assert.rejects(requests[0], /no rows/);
+            peer.closeView('v-1', 3);
+            reply(socket);
+            assert.deepEqual(closesOf(socket), []);
+            reply(socket, {
+                id: socket.written[0].id,
+                error: { code: 'unsupported', message: 'no rows' },
+            });
+            await failed;
+            reply(socket);
+            assert.deepEqual(
+                closesOf(socket).map((frame) => frame.params),
+                [{ view: 'v-1', generation: 3 }],
+            );
+            peer.close('test complete');
+            await others;
+        } finally {
+            peer.close('test complete');
+        }
+    });
+
+    test('sends every close once and leaves room for other requests', async () => {
+        const { socket, peer } = connection();
+        try {
+            const views = Array.from({ length: 40 }, (_value, index) => ({
+                view: `v-${index + 1}`,
+                generation: index + 1,
+            }));
+            for (const { view, generation } of views) {
+                peer.closeView(view, generation);
+            }
+            const rows = peer.request('grid/rows', {});
+            const request = socket.written.find((frame) => frame.method === 'grid/rows');
+            assert.ok(request, 'the request is sent while closes are pending');
+            reply(socket, { id: request.id, result: 'rows' });
+            assert.equal(await rows, 'rows');
+
+            // R answers one close at a time. A failed close is not sent again.
+            for (let answered = 0; answered < closesOf(socket).length; answered++) {
+                const { id } = closesOf(socket)[answered];
+                reply(
+                    socket,
+                    answered % 2
+                        ? { id, result: {} }
+                        : { id, error: { code: 'view_not_found', message: 'gone' } },
+                );
+                await settle();
+            }
+            assert.deepEqual(
+                closesOf(socket).map((frame) => frame.params),
+                views,
+            );
+        } finally {
+            peer.close('test complete');
+        }
+    });
+
+    test('does not send more closes than the request queue of R holds', async () => {
+        const { socket, peer } = connection({ queue_messages: 2 });
+        try {
+            for (let index = 1; index <= 5; index++) {
+                peer.closeView(`v-${index}`, 1);
+            }
+            // An acknowledged frame can still wait in the queue of R.
+            reply(socket);
+            await settle();
+            assert.equal(closesOf(socket).length, 2);
+            for (let answered = 0; answered < 5; answered++) {
+                reply(socket, { id: closesOf(socket)[answered].id, result: {} });
+                await settle();
+                assert.equal(closesOf(socket).length, Math.min(answered + 3, 5));
+            }
+        } finally {
+            peer.close('test complete');
         }
     });
 });
