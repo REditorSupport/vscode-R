@@ -165,3 +165,151 @@ local({
   expect_identical(result$status, 0L, info = result$stderr)
   expect_identical(result$stdout, "a")
 })
+
+# Tables of other packages are described from metadata they already hold:
+# never the rows of a dataset or a query, and nothing of a lazy frame.
+local({
+  calls <- character()
+  call <- function(name) {
+    calls <<- c(calls, name)
+  }
+  # The package methods are registered, as a package registers them.
+  methods <- list(
+    dim.ArrowTabular = function(x) c(150L, 5L),
+    dim.RecordBatchReader = function(x) c(NA, 2L),
+    dim.Dataset = function(x) {
+      call("dim.Dataset")
+      stop("counting rows scans the dataset")
+    },
+    names.Dataset = function(x) {
+      call("names.Dataset")
+      c("a", "b", "c")
+    },
+    length.polars_series = function(x) 3L,
+    dim.polars_lazy_frame = function(x) {
+      call("dim.polars_lazy_frame")
+      stop("resolving the schema reads the file")
+    },
+    names.polars_lazy_frame = function(x) {
+      call("names.polars_lazy_frame")
+      stop("resolving the schema reads the file")
+    },
+    dim.polars_data_frame = function(x) c(2^53, 1)
+  )
+  registry <- get(".__S3MethodsTable__.", envir = .BaseNamespaceEnv, inherits = FALSE)
+  previous <- mget(intersect(names(methods), ls(registry, all.names = TRUE)), registry)
+  list2env(methods, registry)
+  user_methods <- c("dim.Table", "$.Table")
+  previous_user <- mget(intersect(user_methods, ls(.GlobalEnv, all.names = TRUE)), .GlobalEnv)
+  on.exit({
+    rm(list = names(methods), envir = registry)
+    list2env(previous, envir = registry)
+    rm(list = intersect(user_methods, ls(.GlobalEnv, all.names = TRUE)), envir = .GlobalEnv)
+    list2env(previous_user, envir = .GlobalEnv)
+  })
+  fake <- function(classes) {
+    object <- new.env(parent = emptyenv())
+    class(object) <- c(classes, "R6")
+    object
+  }
+  # Only the package that owns the class counts as loaded.
+  describe <- function(object, package) {
+    sess:::workspace_foreign_str(object, function(name) identical(name, package))
+  }
+  table <- fake(c("Table", "ArrowTabular", "ArrowObject"))
+
+  expect_identical(describe(table, "arrow"), "Table: 150 x 5")
+  expect_identical(
+    describe(fake(c("RecordBatchReader", "ArrowObject")), "arrow"),
+    "RecordBatchReader: ? x 2"
+  )
+  expect_identical(
+    describe(fake(c("FileSystemDataset", "Dataset", "ArrowObject")), "arrow"),
+    "FileSystemDataset: ? x 3"
+  )
+  expect_identical(calls, "names.Dataset")
+  calls <- character()
+  expect_identical(describe(fake("polars_series"), "polars"), "polars_series, length 3")
+  expect_identical(describe(fake("polars_lazy_frame"), "polars"), "polars_lazy_frame")
+  # Counts that are not non-negative whole numbers held exactly leave the class alone.
+  expect_identical(describe(fake("polars_data_frame"), "polars"), "polars_data_frame")
+  # A subclass defined elsewhere may replace the package method, so it is not read.
+  expect_null(describe(fake(c("my_table", "Table", "ArrowTabular", "ArrowObject")), "arrow"))
+  # An unrelated class with the name of an Arrow class is not an Arrow object.
+  expect_null(describe(fake("Dataset"), "arrow"))
+  expect_null(describe(fake("Table"), "arrow"))
+  expect_null(describe(data.frame(a = 1), "arrow"))
+  expect_null(describe(new.env(), "arrow"))
+  # Without the package loaded, nothing is recognized.
+  expect_null(describe(table, "polars"))
+  expect_null(describe(fake("polars_lazy_frame"), "arrow"))
+  expect_identical(calls, character())
+
+  # A method bound in the global environment is not called, and an active
+  # binding of that name is not forced by the method lookup, on repeated calls.
+  assign(
+    "dim.Table",
+    function(x) {
+      call("dim.Table")
+      c(1L, 1L)
+    },
+    .GlobalEnv
+  )
+  expect_identical(describe(table, "arrow"), "Table")
+  rm(list = "dim.Table", envir = .GlobalEnv)
+  makeActiveBinding(
+    "dim.Table",
+    function() {
+      call("active dim.Table")
+      stop("forced")
+    },
+    .GlobalEnv
+  )
+  expect_identical(describe(table, "arrow"), "Table")
+  expect_identical(describe(table, "arrow"), "Table")
+  rm(list = "dim.Table", envir = .GlobalEnv)
+  # Package methods read fields with `$`, whose lookup would force this one.
+  makeActiveBinding(
+    "$.Table",
+    function() {
+      call("active $.Table")
+      stop("forced")
+    },
+    .GlobalEnv
+  )
+  expect_identical(describe(table, "arrow"), "Table")
+  rm(list = "$.Table", envir = .GlobalEnv)
+  expect_identical(calls, character())
+  # A check that fails, here on a method name over the limit for a variable
+  # name, leaves the class alone instead of failing the whole view.
+  long <- fake(c("Table", "ArrowTabular", "ArrowObject", strrep("a", 10000L)))
+  expect_identical(describe(long, "arrow"), "Table")
+})
+
+# The Workspace view describes such tables at the root and below it.
+# requireNamespace() loads the package that the description requires.
+if (requireNamespace("nanoarrow", quietly = TRUE)) {
+  local({
+    env <- sess:::.sess_env
+    previous_snapshot <- env$workspace_snapshot
+    previous_revision <- env$workspace_revision
+    symbol <- "workspace_refresh_stream"
+    previous <- mget(intersect(symbol, ls(.GlobalEnv)), .GlobalEnv)
+    on.exit({
+      rm(list = intersect(symbol, ls(.GlobalEnv)), envir = .GlobalEnv)
+      list2env(previous, envir = .GlobalEnv)
+      env$workspace_snapshot <- previous_snapshot
+      env$workspace_revision <- previous_revision
+    })
+    # An environment-backed object of a loaded package, otherwise shown as <environment>.
+    stream <- new.env(parent = emptyenv())
+    class(stream) <- "nanoarrow_array_stream"
+    assign(symbol, stream, .GlobalEnv)
+    expect_identical(sess:::get_workspace_data()$globalenv[[symbol]]$str, "nanoarrow_array_stream")
+    # A class matched by itself also covers subclasses, named by their first class.
+    class(stream) <- c("sess_test_stream", "nanoarrow_array_stream")
+    assign(symbol, list(s = stream), .GlobalEnv)
+    children <- sess:::get_workspace_children(symbol)$children
+    expect_identical(children[[1L]]$str, "$ s: sess_test_stream")
+  })
+}
