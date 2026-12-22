@@ -336,6 +336,12 @@ local({
     list(class = "unavailable", type = "unavailable", str = "(unavailable)", has_children = FALSE)
   )
 
+  # A repeated failure is not a change. R can warn when it retries the promise.
+  expect_identical(
+    suppressWarnings(sess:::get_workspace_data(snapshot$revision)),
+    list(revision = snapshot$revision, unchanged = TRUE)
+  )
+
   # Assigning a value makes the variable available again.
   assign(symbols[[2L]], "a", .GlobalEnv)
   recovered <- sess:::get_workspace_data(snapshot$revision)

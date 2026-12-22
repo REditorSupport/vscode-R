@@ -16,6 +16,16 @@ Lists, environments, pairlists, S4 and R6 objects, and data frames can be
 expanded recursively. Large objects load 500 items at a time; select the `...`
 row to load the next group.
 
+A variable that cannot be read is shown as `(unavailable)`. It can be removed but
+not viewed until you assign a readable value to it.
+
+Refreshing the workspace viewer evaluates delayed assignments, such as those
+created by `delayedAssign()`. If the evaluation fails, later refreshes try again,
+and R may warn about `restarting interrupted promise evaluation`. With
+`options(warn = 2)`, the variable may keep failing with
+`promise already under evaluation` even after the cause is fixed. Assign the
+variable again to recover it.
+
 When arrow or polars is loaded, the workspace viewer shows the table dimensions
 these objects already store, such as `FileSystemDataset: ? x 3`, without
 scanning data or resolving a schema. Before requesting dimensions, it checks the

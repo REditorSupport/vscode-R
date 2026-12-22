@@ -239,6 +239,9 @@ get_workspace_data <- function(revision = NULL) {
       ))
     }
 
+    # Refreshes retry failed promises. With warn = 2, R's retry warning can
+    # become an error and leave the promise under evaluation. Suppressing
+    # warnings here would also silence warnings from the user's expression.
     obj <- env[[name]]
     obj_class <- class(obj)
     obj_type <- typeof(obj)
