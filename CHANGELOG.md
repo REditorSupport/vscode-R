@@ -13,7 +13,7 @@
 
 ### Bug fixes
 
-- A variable that cannot be read, such as a `delayedAssign()` whose expression fails, no longer prevents the Workspace viewer from listing the other variables. It is shown as `(unavailable)`.
+- A variable that cannot be read, such as a `delayedAssign()` whose expression fails, no longer prevents the Workspace viewer from listing the other variables. It is shown as `(unavailable)`. (#2076)
 
 ## 3.6.0 - 2026-12-13
 
