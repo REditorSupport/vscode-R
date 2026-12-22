@@ -814,6 +814,7 @@ next_call()`,
         ]) {
             selects([header, '  x <- f(', '    1)', '  y <- 2', '})'], [1, 2], 1, 2);
         }
+        selects(['x <-', '  f("a (#1)", {', '    y <- 1', '    z <- 2', '  })'], [2], 2, 2);
         // On the header itself the whole call is sent, also where the old scan misreads it.
         selects(['test_that(r"((#1) " )", {', '  expect_true(TRUE) })'], [0], 0, 1);
     });
@@ -878,6 +879,17 @@ next_call()`,
         selects(block('  repeat', '    break', '  z <- 1'), [1], 1, 2);
         selects(block('  for (`a (#1)` in', '    y', '  ) f(x)', '  z <- 1'), [1, 2, 3], 1, 3);
 
+        // From the sixth review of #2050: a body in parentheses is not another header.
+        for (const whole of ['f <- function(x) (x + 1)', 'if (x) (y)', 'for (i in x) (y)']) {
+            const doc = block(`  ${whole}`, '  writeLines("a", path)', '  p <- r"(^")"');
+            for (const line of [1, 2, 3]) {
+                selects(doc, [line], line, line);
+            }
+        }
+
+        // A `{` in a comment can also mislead the old scan, without a block.
+        selects(['x <- r"[(#"]" # {', 'if (x)', '  y', 'z <- 1'], [1], 1, 2);
+
         // An `else` belongs to the `if` above, but not a name that begins with it.
         const braces = ['  if (x == "(#") {', '    a()', '  }', '', '  # note', '  else b()'];
         selects(block(...braces, '  z <- r"(^")"'), [1, 3], 1, 6);
@@ -907,5 +919,17 @@ next_call()`,
         // Where the old scan is not misled, its lines are read once.
         assert.ok(readsPerLine(block(...repeat('  x <- 1')), 201) < 1.1);
         assert.ok(readsPerLine([...repeat('x |>'), 'f()'], 100) < 1.1);
+        // From the sixth review of #2050: where no statement in a block has the line, what is below
+        // is not read to look for one.
+        const js = ["js <- 'if (", '  f("main > #panel")) {', '  render();', "}'"];
+        const pipe = block('  c("a', '  b") + # {', '    f()');
+        for (const [doc, line, startLine] of [
+            [js, 2, 0],
+            [pipe, 3, 3],
+        ] as const) {
+            const longer = [...doc, ...repeat('x <- 1')];
+            selects(longer, [line], startLine, 3);
+            assert.ok(readsPerLine(longer, line) < 0.1);
+        }
     });
 });

@@ -191,13 +191,16 @@ export function findStatement(
                 start = opening.start;
                 last = opening.header ? 'if' : token; // what the header is for is still to come
             }
-            previous = last;
+            previous = token;
         }
         const inBlock = !open.length || open[open.length - 1].close === '}';
         const unfinished = !last || operators.includes(last[0]) || unfinishedWords.includes(last);
         if (inBlock && !stringEnd && !unfinished) {
             ended = { startLine: start, endLine: l };
             start = l + 1;
+        }
+        if (!open.length && l >= line && start > line && !hasLine(ended)) {
+            return undefined; // no statement that is still to end can have the given line
         }
     }
     return hasLine(ended) ? ended : undefined;
