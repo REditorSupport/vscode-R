@@ -93,10 +93,10 @@ export interface RLine {
 // Blanks or a comment, the start of a raw string, a quote, a `%op%`, a word, or one character.
 const rToken = /(\s+|#[^]*)|[rR](["'])(-*)([([{|])|["'`]|%[^%]*%|[\p{L}\p{N}._]+|[^]/uy;
 const closingBracket: Record<string, string> = { '(': ')', '[': ']', '{': '}', '|': '|' };
-// What a statement can't end in: the operators doesLineEndInOperator() knows, and these words.
-const operators = '(,+!$^&*-=:~|/?<>%';
+// What a statement can't end in: these operators and these words.
+const operators = '(,+!$^&*-=:~|/?<>%[@';
 const headerWords = ['if', 'for', 'while', 'function', '\\'];
-const unfinishedWords = [...headerWords, 'else', 'repeat'];
+const unfinishedWords = [...headerWords, 'else', 'repeat', 'in'];
 
 // The position after the string that `end` closes, or 0 if it doesn't close in the text.
 function skipString(text: string, start: number, end: string): number {
@@ -113,33 +113,46 @@ function skipString(text: string, start: number, end: string): number {
     return 0;
 }
 
-// Reads the lines from startLine to endLine as R code, from the start of startLine. If they end
-// inside a string, it may be one still being typed, so only the lines before the first that ends
-// inside a string are sure to be read right.
-export function readAsR(
-    getLine: (line: number) => string,
-    startLine: number,
-    endLine: number,
-): { lines: RLine[]; sure: number } {
-    const lines: RLine[] = [];
-    let firstInString = -1;
-    const open: boolean[] = []; // for each open bracket, whether it is the `(` of an `if (` etc.
-    let stringEnd = ''; // what closes the current string: its quote, or `)"` and the like
-    let previous = ''; // the last token
-    let lastCode: RLine | undefined; // the last line with code
-    for (let line = startLine; line <= endLine; line++) {
-        const text = getLine(line);
+// Reads lines as R code, from the start of a given line on.
+export class RReader {
+    public readonly lines: RLine[] = [];
+    // How many of the lines are sure to be read right. If they end inside a string, it may be one
+    // still being typed, so only those before the line it opens on are.
+    public sure = 0;
+    public lastCode = -1; // the last of the lines with code
+    private readonly getLine: (line: number) => string;
+    private readonly startLine: number;
+    private readonly open: boolean[] = []; // for each open bracket, whether it is of an `if (` etc.
+    private stringEnd = ''; // what closes the current string: its quote, or `)"` and the like
+    private previous = ''; // the last token
+
+    public constructor(getLine: (line: number) => string, startLine: number) {
+        this.getLine = getLine;
+        this.startLine = startLine;
+    }
+
+    // Reads on to endLine, or only to the end of the string that the lines read so far end in.
+    public readTo(endLine: number, stopAfterString = false) {
+        while (this.startLine + this.lines.length <= endLine) {
+            this.readLine(this.getLine(this.startLine + this.lines.length));
+            if (stopAfterString && !this.stringEnd) {
+                break;
+            }
+        }
+    }
+
+    private readLine(text: string) {
         let brackets = '';
         let last = ''; // the last token on this line
         let i = 0;
         while (i < text.length) {
-            if (stringEnd) {
-                i = skipString(text, i, stringEnd);
+            if (this.stringEnd) {
+                i = skipString(text, i, this.stringEnd);
                 if (!i) {
                     break;
                 }
-                stringEnd = '';
-                last = previous = '"';
+                this.stringEnd = '';
+                last = this.previous = '"';
                 continue;
             }
             rToken.lastIndex = i;
@@ -152,38 +165,36 @@ export function readAsR(
             if (blank) {
                 continue;
             }
-            if (token === 'else' && !last && lastCode) {
-                lastCode.continues = true;
+            if (token === 'else' && !last && this.lastCode >= 0) {
+                this.lines[this.lastCode].continues = true;
             }
             last = token;
             if (bracket) {
-                stringEnd = closingBracket[bracket] + dashes + quote;
+                this.stringEnd = closingBracket[bracket] + dashes + quote;
             } else if (isQuote(token)) {
-                stringEnd = token;
+                this.stringEnd = token;
             } else if (token === '(' || token === '[' || token === '{') {
                 brackets += token;
-                open.push(token === '(' && headerWords.includes(previous));
+                this.open.push(token === '(' && headerWords.includes(this.previous));
             } else if (token === ')' || token === ']' || token === '}') {
                 brackets += token;
-                if (open.pop()) {
+                if (this.open.pop()) {
                     last = '('; // what the header is for is still to come
                 }
             }
-            previous = last;
-        }
-        if (stringEnd && firstInString < 0) {
-            firstInString = lines.length;
+            this.previous = last;
         }
         const continues =
-            stringEnd !== '' ||
+            this.stringEnd !== '' ||
             last === '' ||
             operators.includes(last[0]) ||
             unfinishedWords.includes(last);
-        const read = { brackets, continues };
-        lines.push(read);
         if (last) {
-            lastCode = read;
+            this.lastCode = this.lines.length;
+        }
+        this.lines.push({ brackets, continues });
+        if (!this.stringEnd) {
+            this.sure = this.lines.length;
         }
     }
-    return { lines, sure: stringEnd ? firstInString : lines.length };
 }

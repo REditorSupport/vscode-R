@@ -2,7 +2,7 @@
 
 import { commands, Position, Range, TextEditor, window, workspace } from 'vscode';
 
-import { LineCache, readAsR } from './lineCache';
+import { LineCache, RReader } from './lineCache';
 
 export function getWordOrSelection(): string | undefined {
     const textEditor = window.activeTextEditor;
@@ -223,7 +223,7 @@ export function extendSelection(
     // (#2049). Only when the first pass joined a line ending in `{` that way is anything read as R.
     const braces = first.joinedAbove.filter((l) => lc.getLineFromCache(l).endsWith('{'));
     const { startLine, endLine, aborted } =
-        braces.length > 0 ? extendAsR(line, getLine, lineCount, lc, first, braces) : first;
+        braces.length > 0 ? extendAsR(line, getLine, lineCount, first, braces) : first;
     return aborted ? { startLine: line, endLine: line } : { startLine, endLine };
 }
 
@@ -233,7 +233,6 @@ export function extendSelection(
  * @param line The line of the document at which to start.
  * @param getLine A function that returns the string at the given line of the document.
  * @param lineCount The number of lines in the document.
- * @param lc The lines as the first pass read them.
  * @param first What the first pass found.
  * @param braces The lines ending in `{` that the first pass joined to the next.
  */
@@ -241,22 +240,23 @@ function extendAsR(
     line: number,
     getLine: (line: number) => string,
     lineCount: number,
-    lc: LineCache,
     first: Selected,
     braces: number[],
 ): Selected {
     let start = first.startLine;
+    let reader = new RReader(getLine, start);
     // Where the first pass gave up is not where the statement ends, so read on from the cursor.
-    let end = first.aborted ? line : first.endLine;
-    let read = readAsR(getLine, start, end);
+    reader.readTo(first.aborted ? line : first.endLine);
     // If the first pass finished, its lines must end outside a string, or they are not trusted, as
     // when a string above is still being typed.
-    const trusted = first.aborted || read.sure === read.lines.length;
-    if (!trusted || braces.every((l) => read.lines[l - start].continues)) {
+    const trusted = first.aborted || reader.sure === reader.lines.length;
+    if (!trusted || braces.every((l) => reader.lines[l - start].continues)) {
         return first;
     }
-    for (;;) {
-        const { lines, sure } = read;
+    for (let step = 1; ; step *= 2) {
+        const { lines, sure, lastCode } = reader;
+        const end = start + lines.length - 1;
+        const inString = sure < lines.length;
         const asR = new LineCache(getLine, lineCount);
         lines.forEach(({ brackets, continues }, i) => {
             if (i < sure) {
@@ -266,27 +266,23 @@ function extendAsR(
                 asR.endsInOperatorCache.set(start + i, false);
             }
         });
-        const found = extendByBrackets(line, asR, lineCount);
-        let next = found.endLine;
-        if (next === end) {
-            // An `else` on the next line with code still belongs to the statement.
-            do {
-                next++;
-            } while (next < lineCount && lc.getLineFromCache(next) === '');
-            if (next === lineCount || !/^\s*else\b/.test(lc.getLineFromCache(next))) {
-                next = end;
-            }
+        // Outside a string, go no further down than the lines read as R.
+        const found = extendByBrackets(line, asR, inString ? lineCount : end + 1);
+        let next = Math.max(end, found.endLine);
+        if (!inString && found.endLine >= start + lastCode) {
+            // The statement may go on below, or have an `else` there: read twice as far each time.
+            next = Math.min(end + step, lineCount - 1);
         }
-        if (found.startLine >= start && next <= end) {
+        if (found.startLine >= start && next === end) {
             return found;
         }
-        start = Math.min(start, found.startLine);
+        if (found.startLine < start) {
+            start = found.startLine;
+            reader = new RReader(getLine, start);
+            reader.readTo(end);
+        }
         // From inside a string, read to its end before going any further.
-        const inString = sure < lines.length;
-        do {
-            end = inString && end < next ? end + 1 : Math.max(end, next);
-            read = readAsR(getLine, start, end);
-        } while (inString && end < next && read.sure < read.lines.length);
+        reader.readTo(next, inString);
     }
 }
 
@@ -327,11 +323,7 @@ function extendAsR(
  * @returns The lines found, whether it gave up because brackets did not match, and the lines
  * above the given one that it joined to the next only because they end in an operator.
  */
-function extendByBrackets(
-    line: number,
-    lc: LineCache,
-    lineCount: number,
-): Selected {
+function extendByBrackets(line: number, lc: LineCache, lineCount: number): Selected {
     const getLineFromCache = (x: number) => lc.getLineFromCache(x);
     const getEndsInOperatorFromCache = (x: number) => lc.getEndsInOperatorFromCache(x);
     let lookingForward = true;
