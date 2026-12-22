@@ -136,6 +136,19 @@ the lookup. Starting partway through the code could mistake a multiline
 string for an object name. You can still use the picker in a shorter
 script or a new R chunk connected to the same session.
 
+#### Other live editor features
+
+A hover labeled **R session** describes the observed object. It may appear
+alongside documentation from any language extension. The same 200,000-unit
+scan limit applies to live hover. Signature help can fall back to cached
+function arguments when higher-priority providers have no answer.
+
+Turn off `r.session.editorFeatures` to keep the Workspace viewer and explicit
+member picker without automatic session suggestions, hovers or signatures.
+This is independent of `r.lsp.enabled`, which controls the bundled language
+client. Turn off `r.session.watchGlobalEnvironment` to disable both live
+editor features and the global environment tree.
+
 #### Global and scope-based completion
 
 Global autocompletion:
