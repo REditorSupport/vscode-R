@@ -10,7 +10,9 @@ import * as vscode from 'vscode';
 import { Uri, ViewColumn, window } from 'vscode';
 import {
     JdvDescriptor,
+    JdvObjectDescriptor,
     cellOpenParams,
+    objectViewReplaces,
     JdvRequestError,
     JdvTracking,
     JsonObject,
@@ -18,12 +20,14 @@ import {
     canRefresh,
     gridColumnDefs,
     parseDescriptor,
+    parseObjectDescriptor,
     parseTracking,
     revealsPanel,
     viewTitle,
 } from './jdvAdapter';
 import { fetchGridPage } from './jdvGrid';
 import { SequentialStream } from './jdvArrow';
+import { showObjectView } from './jdvObjectView';
 import { JdvHost, JdvPeer } from './jdvTransport';
 import { disposeJdvHostIfCurrentAddress } from './jdvHostLifecycle';
 import { extensionContext } from './extension';
@@ -115,6 +119,10 @@ export function getJdvAddress(sessionId: string, hostKey = sessionId): Promise<s
         let address = '';
         host = JdvHost.create({
             viewOpen: (peer, params) => {
+                if (params.kind === 'object') {
+                    openObjectView(params, sessionId, peer);
+                    return;
+                }
                 let descriptor: JdvDescriptor;
                 try {
                     descriptor = parseDescriptor(params);
@@ -140,12 +148,7 @@ export function getJdvAddress(sessionId: string, hostKey = sessionId): Promise<s
                         );
                     }
                 } else {
-                    void peer
-                        .request('view/close', {
-                            view: descriptor.view,
-                            generation: descriptor.generation,
-                        })
-                        .catch(() => undefined);
+                    peer.closeView(descriptor.view, descriptor.generation);
                 }
             },
             viewClosed: (_peer, view, generation) => markClosed(sessionId, view, generation),
@@ -274,6 +277,64 @@ function errorMessage(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
 }
 
+/**
+ * Show an object view, such as the source of a function, in a read-only editor.
+ * Its `view/open` carries everything to display, so R releases the view at once.
+ * A newer generation of a view that a panel of the same connection shows, as
+ * View() with the same title makes, replaces it, so that panel is closed.
+ */
+function openObjectView(params: JsonObject, sessionId: string | null, peer: JdvPeer): void {
+    const { view, generation } = params;
+    const identified =
+        typeof view === 'string' &&
+        view !== '' &&
+        typeof generation === 'number' &&
+        Number.isSafeInteger(generation) &&
+        generation > 0;
+    const existing = identified ? panels.get(panelKey(sessionId, view)) : undefined;
+    const replaced =
+        existing &&
+        objectViewReplaces(
+            { peer: existing.peer, generation: existing.descriptor.generation },
+            peer,
+            generation as number,
+        )
+            ? existing
+            : undefined;
+    // Replaced in R: the panel's generation no longer exists, so it must not close it again.
+    if (replaced) {
+        replaced.closed = 'This view was replaced in R.';
+    }
+    if (identified) {
+        peer.closeView(view, generation as number);
+    }
+    let descriptor: JdvObjectDescriptor;
+    try {
+        descriptor = parseObjectDescriptor(params);
+    } catch (e) {
+        void window.showErrorMessage(`Unable to open the viewer: ${errorMessage(e)}`);
+        return;
+    }
+    replaced?.panel.dispose();
+    const viewer = viewerColumn();
+    if (!viewer) {
+        return;
+    }
+    const parent =
+        descriptor.parent === undefined
+            ? undefined
+            : panels.get(panelKey(sessionId, descriptor.parent));
+    const title =
+        (typeof descriptor.title === 'string' ? viewTitle(descriptor.title) : undefined) ??
+        (parent?.peer === peer ? parent.childTitle : undefined) ??
+        'View';
+    showObjectView(descriptor, title, ViewColumn[viewer as keyof typeof ViewColumn]).catch(
+        (error: unknown) => {
+            void window.showErrorMessage(`Unable to open the viewer: ${errorMessage(error)}`);
+        },
+    );
+}
+
 function openJdvView(
     descriptor: JdvDescriptor,
     sessionId: string | null,
@@ -300,9 +361,7 @@ function openJdvView(
         descriptor.access !== 'sequential'
     ) {
         // Snapshot grids are not supported; release the view.
-        void peer
-            .request('view/close', { view: descriptor.view, generation: descriptor.generation })
-            .catch(() => undefined);
+        peer.closeView(descriptor.view, descriptor.generation);
         void window.showWarningMessage(
             `The data viewer cannot display "${title}" yet (${descriptor.access} view).`,
         );
@@ -374,8 +433,7 @@ function openJdvView(
         }
         state.stream?.dispose();
         if (!state.closed) {
-            const { view, generation } = state.descriptor;
-            void state.peer.request('view/close', { view, generation }).catch(() => undefined);
+            state.peer.closeView(state.descriptor.view, state.descriptor.generation);
         }
     });
     webview.onDidReceiveMessage((message: unknown) => {
