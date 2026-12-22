@@ -1549,7 +1549,7 @@
         {
           "command": "r.workspaceViewer.remove",
           "group": "inline",
-          "when": "view == workspaceViewer && viewItem == rootNode"
+          "when": "view == workspaceViewer && (viewItem == rootNode || viewItem == unavailableRootNode)"
         },
         {
           "command": "r.helpPanel.searchPackage",

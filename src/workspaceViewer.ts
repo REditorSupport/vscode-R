@@ -450,8 +450,12 @@ export class GlobalEnvItem extends TreeItem {
         this.description = this.getDescription(dim, str, rClass, type);
         this.tooltip = this.getTooltip(label, rClass, treeLevel);
         this.iconPath = this.getIcon(type, dim);
-        this.contextValue =
-            treeLevel === 0 ? 'rootNode' : viewable ? 'viewableNode' : `childNode${this.treeLevel}`;
+        if (treeLevel === TreeLevel.Parent) {
+            // View would read the variable again and show the error it raises.
+            this.contextValue = type === 'unavailable' ? 'unavailableRootNode' : 'rootNode';
+        } else {
+            this.contextValue = viewable ? 'viewableNode' : `childNode${this.treeLevel}`;
+        }
     }
 
     private getDescription(

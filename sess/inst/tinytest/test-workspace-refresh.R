@@ -313,3 +313,38 @@ if (requireNamespace("nanoarrow", quietly = TRUE)) {
     expect_identical(children[[1L]]$str, "$ s: sess_test_stream")
   })
 }
+
+# One variable that cannot be read must not hide the others.
+local({
+  env <- sess:::.sess_env
+  previous_snapshot <- env$workspace_snapshot
+  previous_revision <- env$workspace_revision
+  # Unused names, so that cleanup cannot remove a variable of the caller.
+  symbols <- basename(tempfile(c("workspace_readable_", "workspace_failing_")))
+  on.exit({
+    rm(list = intersect(symbols, ls(.GlobalEnv, all.names = TRUE)), envir = .GlobalEnv)
+    env$workspace_snapshot <- previous_snapshot
+    env$workspace_revision <- previous_revision
+  })
+  assign(symbols[[1L]], 1:3, .GlobalEnv)
+  delayedAssign(symbols[[2L]], stop("private detail"), assign.env = .GlobalEnv)
+
+  snapshot <- sess:::get_workspace_data()
+  expect_identical(snapshot$globalenv[[symbols[[1L]]]]$length, 3L)
+  expect_identical(
+    snapshot$globalenv[[symbols[[2L]]]],
+    list(class = "unavailable", type = "unavailable", str = "(unavailable)", has_children = FALSE)
+  )
+
+  # A repeated failure is not a change. R can warn when it retries the promise.
+  expect_identical(
+    suppressWarnings(sess:::get_workspace_data(snapshot$revision)),
+    list(revision = snapshot$revision, unchanged = TRUE)
+  )
+
+  # Assigning a value makes the variable available again.
+  assign(symbols[[2L]], "a", .GlobalEnv)
+  recovered <- sess:::get_workspace_data(snapshot$revision)
+  expect_true(recovered$revision > snapshot$revision)
+  expect_identical(recovered$globalenv[[symbols[[2L]]]]$type, "character")
+})
