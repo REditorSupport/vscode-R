@@ -319,7 +319,8 @@ local({
   env <- sess:::.sess_env
   previous_snapshot <- env$workspace_snapshot
   previous_revision <- env$workspace_revision
-  symbols <- c("workspace_refresh_readable", "workspace_refresh_failing")
+  # Unused names, so that cleanup cannot remove a variable of the caller.
+  symbols <- basename(tempfile(c("workspace_readable_", "workspace_failing_")))
   on.exit({
     rm(list = intersect(symbols, ls(.GlobalEnv, all.names = TRUE)), envir = .GlobalEnv)
     env$workspace_snapshot <- previous_snapshot
