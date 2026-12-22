@@ -32,11 +32,11 @@ runs:
     - name: Install bundled sess with prepared dependencies
       run: remotes::install_local('dist/resources/sess', dependencies = FALSE, upgrade = 'never', force = TRUE)
       shell: Rscript {0}
-    - name: Verify live plot lifecycle dependencies
+    - name: Verify live plot and session member test dependencies
       run: |
-        packages <- c("processx", "later", "jsonlite", "jgd", "httpgd", "svglite")
+        packages <- c("processx", "later", "jsonlite", "jgd", "httpgd", "svglite", "R6", "S7")
         for (package in packages) {
-          message("Loading plot test dependency: ", package)
+          message("Loading test dependency: ", package)
           loadNamespace(package)
         }
         stopifnot(packageVersion("httpgd") >= "2.0.1")

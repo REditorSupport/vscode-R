@@ -69,9 +69,14 @@ workspace_length <- function(object) {
   }
   # unclass() can copy an entire classed vector. Check dispatch before using the
   # primitive length instead; unknown custom lengths belong to explicit queries.
+  if (has_base_method(object, "length")) NULL else length(object)
+}
+
+# Check for custom dispatch without forcing a method binding.
+has_base_method <- function(object, generic) {
   registry <- get(".__S3MethodsTable__.", envir = .BaseNamespaceEnv, inherits = FALSE)
-  has_method <- any(vapply(
-    paste0("length.", c(class(object), "default")),
+  any(vapply(
+    paste0(generic, ".", c(class(object), "default")),
     function(method) {
       # exists(mode = "any") does not force active bindings or promises. Treat an
       # ambiguous binding as a method; getS3method's function lookup would force it.
@@ -80,7 +85,6 @@ workspace_length <- function(object) {
     },
     logical(1)
   ))
-  if (has_method) NULL else length(object)
 }
 
 # The tables of other packages that the data viewer opens, described from the
@@ -598,6 +602,52 @@ handle_complete <- function(expr_str, trigger = NULL) {
   tryCatch(inspection_completion(expr_str, trigger), error = function(e) NULL)
 }
 
+unknown_member <- function(name) {
+  list(name = name, type = "unknown", str = "")
+}
+
+member_info <- function(name, value) {
+  list(name = name, type = typeof(value), str = paste0(class(value), collapse = ", "))
+}
+
+# .DollarNames() can advertise virtual members. With custom `$` dispatch
+# neither the underlying storage nor `[[` tells us what `obj$name` returns.
+# Leave these as names instead of running getters for every suggestion.
+dollar_members <- function(obj, nms) {
+  if (isS4(obj) || (is.object(obj) && has_base_method(obj, "$"))) {
+    return(lapply(nms, unknown_member))
+  }
+  if (is.environment(obj)) {
+    return(lapply(nms, function(n) {
+      tryCatch(
+        {
+          if (bindingIsActive(n, obj)) {
+            return(unknown_member(n))
+          }
+          # substitute() avoids forcing a promise but cannot identify one.
+          # A literal promise looks like its value. Calls, symbols (including
+          # ordinary .GlobalEnv bindings) and other language objects get no
+          # type hint because they may be unevaluated expressions.
+          value <- do.call(base::substitute, list(as.name(n), obj))
+          if (is.language(value)) unknown_member(n) else member_info(n, value)
+        },
+        error = function(e) unknown_member(n)
+      )
+    }))
+  }
+  if (typeof(obj) %in% c("list", "pairlist")) {
+    indices <- match(nms, attr(obj, "names", exact = TRUE))
+    return(lapply(seq_along(nms), function(i) {
+      n <- nms[[i]]
+      if (is.na(indices[[i]])) {
+        return(unknown_member(n))
+      }
+      tryCatch(member_info(n, .subset2(obj, indices[[i]])), error = function(e) unknown_member(n))
+    }))
+  }
+  lapply(nms, unknown_member)
+}
+
 # Completion items for the members of `obj` after the `trigger` operator.
 completion_items <- function(obj, trigger = NULL) {
   if (is.null(obj) || is.null(trigger)) {
@@ -613,25 +663,22 @@ completion_items <- function(obj, trigger = NULL) {
       NULL
     }
 
-    if (is.null(nms)) {
+    if (!is.character(nms)) {
       return(NULL)
     }
-
-    return(lapply(nms, function(n) {
-      item <- obj[[n]]
-      list(name = n, type = typeof(item), str = paste0(class(item), collapse = ", "))
-    }))
+    return(dollar_members(obj, unique(nms[!is.na(nms) & nzchar(nms)])))
   }
 
-  # TODO: S7 objects are not S4, so their properties are not offered after `@`
-  # yet. They can be recognised without S7 (class "S7_object"), but listing
-  # property names needs S7::prop_names() or S7 internals.
   if (trigger == "@" && isS4(obj)) {
     nms <- methods::slotNames(obj)
     return(lapply(nms, function(n) {
-      item <- methods::slot(obj, n)
-      list(name = n, type = typeof(item), str = paste0(class(item), collapse = ", "))
+      tryCatch(member_info(n, methods::slot(obj, n)), error = function(e) unknown_member(n))
     }))
+  }
+
+  if (trigger == "@" && inherits(obj, "S7_object") && requireNamespace("S7", quietly = TRUE)) {
+    # S7 properties can be computed. Never invoke their getters to list them.
+    return(lapply(S7::prop_names(obj), unknown_member))
   }
 
   NULL
