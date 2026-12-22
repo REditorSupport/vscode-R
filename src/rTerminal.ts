@@ -424,10 +424,11 @@ const pendingProfileTerminals = new Map<vscode.TerminalOptions, number>();
 
 export async function provideTerminalProfile(
     resource?: vscode.Uri,
-    now: number = Date.now(),
 ): Promise<vscode.TerminalProfile> {
     const options = await makeTerminalOptions(resource);
-    pendingProfileTerminals.set(options, now + PROFILE_TERMINAL_PENDING_MS);
+    // Start the window only now: preparing the options can be slow, and VS Code
+    // cannot begin creating the terminal until the profile is returned.
+    pendingProfileTerminals.set(options, Date.now() + PROFILE_TERMINAL_PENDING_MS);
     return new vscode.TerminalProfile(options);
 }
 

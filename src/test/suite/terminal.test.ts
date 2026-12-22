@@ -577,16 +577,34 @@ suite('R Terminal', () => {
 
     test('a pending profile request expires', async () => {
         stubProfileConfig();
-        const requested = Date.now();
-        const profile = await rTerminal.provideTerminalProfile(undefined, requested);
+        const profile = await rTerminal.provideTerminalProfile();
+        const returned = Date.now();
         const show = sinon.spy();
         const profileTerminal = terminalFrom(profile.options, show);
         assert.strictEqual(
-            rTerminal.focusProfileTerminal(profileTerminal, requested + 11_000),
+            rTerminal.focusProfileTerminal(profileTerminal, returned + 11_000),
             false,
             'expired request is dropped',
         );
         assert.strictEqual(show.callCount, 0);
+    });
+
+    test('time spent preparing the terminal options does not count against the expiry window', async () => {
+        stubProfileConfig();
+        let now = 1_000;
+        sandbox.stub(Date, 'now').callsFake(() => now);
+        (util.getRterm as sinon.SinonStub).callsFake(() => {
+            now = 12_000;
+            return Promise.resolve(process.execPath);
+        });
+
+        const profile = await rTerminal.provideTerminalProfile();
+        assert.strictEqual(now, 12_000, 'the clock advanced during options preparation');
+
+        const show = sinon.spy();
+        const profileTerminal = terminalFrom(profile.options, show);
+        assert.strictEqual(rTerminal.focusProfileTerminal(profileTerminal), true);
+        assert.strictEqual(show.callCount, 1);
     });
 
     test('makeTerminalOptions does not set session watcher env if disabled', async () => {
