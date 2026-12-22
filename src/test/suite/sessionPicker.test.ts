@@ -81,6 +81,53 @@ suite('Complete from R Session', () => {
         await completions.completeFromSession();
         assert.strictEqual(editor.document.getText(), 'x$`new column`');
     });
+    for (const [code, expected] of [
+        ['f(x$`ab|, y = 1)', 'f(x$abc, y = 1)'],
+        ['f(x$`ab| suffix`, y = 1)', 'f(x$abc, y = 1)'],
+        ['f(x@`ab|, y = 1)', 'f(x@abc, y = 1)'],
+        ['x$`ab| + trailing\\`', 'x$abc + trailing\\`'],
+        ['x$`ab|\\` suffix` + 1', 'x$abc + 1'],
+        ['x$`|` + 1', 'x$abc + 1'],
+    ]) {
+        for (const path of ['fallback', 'picker']) {
+            test(`${path} preserves surrounding code in ${code}`, async () => {
+                owner.requester = () =>
+                    Promise.resolve([{ name: 'abc', type: 'integer', str: 'integer' }]);
+                const cursor = code.indexOf('|');
+                await editor.edit((edit) =>
+                    edit.replace(editor.document.lineAt(0).range, code.replace('|', '')),
+                );
+                await acknowledgeEditorSelection(
+                    editor,
+                    new vscode.Selection(0, cursor, 0, cursor),
+                );
+                if (path === 'picker') {
+                    select();
+                    await completions.completeFromSession();
+                } else {
+                    const provider = new completions.LiveCompletionItemProvider('members');
+                    const cancellation = new vscode.CancellationTokenSource();
+                    try {
+                        const [item] = await provider.provideCompletionItems(
+                            editor.document,
+                            editor.selection.active,
+                            cancellation.token,
+                            {
+                                triggerKind: vscode.CompletionTriggerKind.Invoke,
+                                triggerCharacter: undefined,
+                            },
+                        );
+                        const { range, insertText } = item;
+                        assert.ok(range instanceof vscode.Range && typeof insertText === 'string');
+                        await editor.edit((edit) => edit.replace(range, insertText));
+                    } finally {
+                        cancellation.dispose();
+                    }
+                }
+                assert.strictEqual(editor.document.getText(), expected);
+            });
+        }
+    }
     test('a different session cannot receive an insertion selected from the previous session', async () => {
         select(() => {
             owner = { workspaceData: owner.workspaceData } as session.Session;

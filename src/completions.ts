@@ -348,7 +348,9 @@ function memberAccess(
         range: word
             ? new vscode.Range(
                   document.positionAt(base + word.start),
-                  document.positionAt(base + word.end),
+                  // An unfinished quoted name absorbs the rest of the line.
+                  // Only a complete name has a known end beyond the cursor.
+                  word.name === undefined ? position : document.positionAt(base + word.end),
               )
             : new vscode.Range(position, position),
     };

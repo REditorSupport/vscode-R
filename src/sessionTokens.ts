@@ -31,14 +31,16 @@ export function sessionTokens(text: string, cursor = Infinity): Token[] {
             i = end < 0 ? text.length : end + delimiter.length;
         } else if ('"\'`'.includes(char)) {
             i++;
+            let closed = false;
             while (i < text.length) {
                 if (text[i] === '\\') {
                     i = Math.min(i + 2, text.length);
                 } else if (text[i++] === char) {
+                    closed = true;
                     break;
                 }
             }
-            if (char === '`' && text[i - 1] === '`') {
+            if (char === '`' && closed) {
                 result.push({
                     text: text.slice(start, i),
                     start,
