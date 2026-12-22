@@ -45,6 +45,12 @@ The extension installs its bundled pure R sess into a private, content-addressed
 
 That private library is used only to load the bridge; it is not added to your session's `.libPaths()` or `R_LIBS`. Package installation follows ordinary R behavior: `install.packages()` defaults to the first library in `.libPaths()`, usually your user library. Startup files can customize that order, and an explicit `lib=` still takes precedence. The extension does not force a user-library destination over a project library.
 
+The installer runs R with `--vanilla`, so repositories set only in `.Rprofile` or `Rprofile.site` do not reach it, even if the running session shows them. To see the repositories that the installer uses by default, run this with the same R installation:
+
+```sh
+R --vanilla --slave -e 'print(getOption("repos"))'
+```
+
 The `jgd` backend uses the R installation and library paths reported by arf for package discovery and font metrics. You can install `jgd` and `systemfonts` in a personal library configured through `.Renviron` or `.Rprofile` on the R host.
 
 Start the session in the renv project directory to load its `.Rprofile` normally. The bridge first looks for IDE support packages and the plot device in the session and private libraries. A bare renv project can hide a dependency that was already installed on the host when vscode-R prepared the bridge. The bridge reuses host paths reported by the `jgd` check when available. Otherwise, it queries the running R installation's default libraries only if a required namespace fails to load. Static graphics looks for optional `svglite` in the paths already available. The project keeps its library order, package installation destination, and `renv::snapshot()` behavior. Already-loaded namespaces keep their versions until restart.
