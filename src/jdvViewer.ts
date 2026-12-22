@@ -148,12 +148,7 @@ export function getJdvAddress(sessionId: string, hostKey = sessionId): Promise<s
                         );
                     }
                 } else {
-                    void peer
-                        .request('view/close', {
-                            view: descriptor.view,
-                            generation: descriptor.generation,
-                        })
-                        .catch(() => undefined);
+                    peer.closeView(descriptor.view, descriptor.generation);
                 }
             },
             viewClosed: (_peer, view, generation) => markClosed(sessionId, view, generation),
@@ -311,7 +306,7 @@ function openObjectView(params: JsonObject, sessionId: string | null, peer: JdvP
         replaced.closed = 'This view was replaced in R.';
     }
     if (identified) {
-        void peer.request('view/close', { view, generation }).catch(() => undefined);
+        peer.closeView(view, generation as number);
     }
     let descriptor: JdvObjectDescriptor;
     try {
@@ -366,9 +361,7 @@ function openJdvView(
         descriptor.access !== 'sequential'
     ) {
         // Snapshot grids are not supported; release the view.
-        void peer
-            .request('view/close', { view: descriptor.view, generation: descriptor.generation })
-            .catch(() => undefined);
+        peer.closeView(descriptor.view, descriptor.generation);
         void window.showWarningMessage(
             `The data viewer cannot display "${title}" yet (${descriptor.access} view).`,
         );
@@ -440,8 +433,7 @@ function openJdvView(
         }
         state.stream?.dispose();
         if (!state.closed) {
-            const { view, generation } = state.descriptor;
-            void state.peer.request('view/close', { view, generation }).catch(() => undefined);
+            state.peer.closeView(state.descriptor.view, state.descriptor.generation);
         }
     });
     webview.onDidReceiveMessage((message: unknown) => {

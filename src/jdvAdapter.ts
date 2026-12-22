@@ -356,9 +356,14 @@ export function objectViewText(descriptor: JdvObjectDescriptor): ObjectViewText 
     };
 }
 
+/** The editor language: R source is R and everything else is plain text. */
+export function objectViewLanguage(shown: ObjectViewText): 'r' | 'plaintext' {
+    return shown.type === 'jdv.source' && shown.language === 'r' ? 'r' : 'plaintext';
+}
+
 /**
- * A file name for the editor tab. Its extension selects the language: R source
- * gets `.R` and everything else `.txt`, whatever the title ends with.
+ * A file name for the editor tab: R source gets `.R` and everything else
+ * `.txt`, whatever the title ends with.
  */
 export function objectViewFileName(title: string, shown: ObjectViewText): string {
     // eslint-disable-next-line no-control-regex
@@ -373,7 +378,7 @@ export function objectViewFileName(title: string, shown: ObjectViewText): string
     if (shown.truncated) {
         name += ' (truncated)';
     }
-    return shown.type === 'jdv.source' && shown.language === 'r' ? `${name}.R` : `${name}.txt`;
+    return objectViewLanguage(shown) === 'r' ? `${name}.R` : `${name}.txt`;
 }
 
 /**

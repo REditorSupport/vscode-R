@@ -6,7 +6,12 @@
 // not follow the variable it was opened from.
 
 import * as vscode from 'vscode';
-import { JdvObjectDescriptor, objectViewFileName, objectViewText } from './jdvAdapter';
+import {
+    JdvObjectDescriptor,
+    objectViewFileName,
+    objectViewLanguage,
+    objectViewText,
+} from './jdvAdapter';
 import { extensionContext } from './extension';
 
 export const OBJECT_VIEW_SCHEME = 'vscode-r-object';
@@ -26,7 +31,8 @@ function ensureProvider(): void {
             provideTextDocumentContent: (uri) => contents.get(uri.toString()),
         }),
         vscode.workspace.onDidCloseTextDocument((document) => {
-            if (document.uri.scheme === OBJECT_VIEW_SCHEME) {
+            // Changing the language of a document also reports a close, but leaves it open.
+            if (document.uri.scheme === OBJECT_VIEW_SCHEME && document.isClosed) {
                 contents.delete(document.uri.toString());
             }
         }),
@@ -49,7 +55,13 @@ export async function showObjectView(
     const key = uri.toString();
     contents.set(key, shown.text);
     try {
-        const document = await vscode.workspace.openTextDocument(uri);
+        let document = await vscode.workspace.openTextDocument(uri);
+        // A title such as `Dockerfile` or `.env` can match a file name pattern of
+        // another language, which takes precedence over the extension.
+        const language = objectViewLanguage(shown);
+        if (document.languageId !== language) {
+            document = await vscode.languages.setTextDocumentLanguage(document, language);
+        }
         await vscode.window.showTextDocument(document, {
             viewColumn,
             preview: false,

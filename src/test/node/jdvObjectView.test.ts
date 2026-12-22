@@ -1,6 +1,7 @@
 import * as assert from 'node:assert/strict';
 import {
     objectViewFileName,
+    objectViewLanguage,
     objectViewReplaces,
     objectViewText,
     parseObjectDescriptor,
@@ -123,6 +124,8 @@ suite('jdv object views', () => {
         assert.equal(objectViewFileName('f', r), 'f.R');
         assert.equal(objectViewFileName('x$method', r), 'x$method.R');
         assert.equal(objectViewFileName('a/b:c', text), 'a_b_c.txt');
+        assert.equal(objectViewLanguage(r), 'r');
+        assert.equal(objectViewLanguage(text), 'plaintext');
         // Only R source is shown as R, and a title cannot choose another language.
         assert.equal(objectViewFileName('f', { ...r, type: 'example.code' }), 'f.txt');
         assert.equal(objectViewFileName('note.js', text), 'note.js.txt');
