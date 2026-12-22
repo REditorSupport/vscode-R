@@ -110,6 +110,63 @@ suite('Session suggestions at the cursor', () => {
         }
         sinon.assert.notCalled(request);
     });
+    test('does not inspect a receiver from an earlier expression', async () => {
+        const request = sandbox.spy(owner, 'requester');
+        for (const code of [
+            'obj\n$|',
+            'obj # previous statement\r\n@slot$|',
+            'obj$child\n@slot$|',
+            'f({ obj\n$child@| })',
+            'obj\n\n# comment\n$child$|',
+        ]) {
+            assert.deepStrictEqual(await complete(code), [], code);
+        }
+        sinon.assert.notCalled(request);
+    });
+
+    test('keeps member continuations after an operator and inside grouping', async () => {
+        const request = sandbox.spy(owner, 'requester');
+        for (const code of [
+            'obj$ # comment\n child@|',
+            'f(obj\n$child@|)',
+            'other[obj$child\n@|]',
+            '{ f(obj # comment\n$child@|) }',
+        ]) {
+            request.resetHistory();
+            assert.ok((await complete(code)).length, code);
+            sinon.assert.calledOnceWithExactly(request, {
+                method: 'completion',
+                params: { expr: 'obj$child', trigger: '@' },
+            });
+        }
+    });
+
+    test('bounds inspection through the end of the cursor line within each R region', async () => {
+        const request = sandbox.spy(owner, 'requester');
+        // Keep the boundary independent of the platform's line endings.
+        const prefix = ' '.repeat(199996);
+        assert.ok((await complete(prefix + 'obj$|', '$')).length);
+        assert.deepStrictEqual(await complete(prefix + 'obj$|x', '$'), []);
+        const longString = 'r"-(\n' + 'x'.repeat(200001) + '\nobj$|\n)-"';
+        assert.deepStrictEqual(await complete(longString, '$'), []);
+        sinon.assert.calledOnce(request);
+        const content = 'x'.repeat(200001) + '\n```{r}\nobj$\n```';
+        const doc = await vscode.workspace.openTextDocument({ language: 'rmd', content });
+        const items = await members.provideCompletionItems(
+            doc,
+            doc.positionAt(content.indexOf('obj$') + 4),
+            cancellation.token,
+            { triggerCharacter: '$', triggerKind: vscode.CompletionTriggerKind.TriggerCharacter },
+        );
+        assert.ok(items.length);
+        sinon.assert.calledTwice(request);
+    });
+
+    test('the member scan limit leaves ordinary session names available', async () => {
+        const items = await complete('#' + 'x'.repeat(200000) + '\nobj|');
+        assert.ok(items.some((item) => item.label === 'obj'));
+    });
+
     test('does not use unavailable session data', async () => {
         owner.workspaceUnavailable = 'restarting';
         assert.deepStrictEqual(await complete('obj$|', '$'), []);

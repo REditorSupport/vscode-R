@@ -128,6 +128,30 @@ suite('Complete from R Session', () => {
             });
         }
     }
+    test('does not offer a member from the preceding statement', async () => {
+        const request = sandbox.spy(owner, 'requester');
+        await editor.edit((edit) => edit.replace(editor.document.lineAt(0).range, 'x\n$ne'));
+        await acknowledgeEditorSelection(editor, new vscode.Selection(1, 3, 1, 3));
+        select();
+        await completions.completeFromSession();
+        sinon.assert.notCalled(request);
+        assert.strictEqual(editor.document.lineAt(1).text, '$ne');
+    });
+
+    test('explains the scan limit when the member is too far into the script', async () => {
+        const request = sandbox.spy(owner, 'requester');
+        await editor.edit((edit) =>
+            edit.replace(editor.document.lineAt(0).range, '#' + 'x'.repeat(200000) + '\nx$'),
+        );
+        await acknowledgeEditorSelection(editor, new vscode.Selection(1, 2, 1, 2));
+        await completions.completeFromSession();
+        sinon.assert.notCalled(request);
+        sinon.assert.calledWithMatch(
+            vscode.window.showInformationMessage as sinon.SinonStub,
+            /200,000/,
+        );
+    });
+
     test('a different session cannot receive an insertion selected from the previous session', async () => {
         select(() => {
             owner = { workspaceData: owner.workspaceData } as session.Session;

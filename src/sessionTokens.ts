@@ -72,17 +72,47 @@ export function sessionTokens(text: string, cursor = Infinity): Token[] {
     return result;
 }
 
-/** Recognize a direct R symbol path, never the suffix of a call or namespace. */
-export function sessionPath(tokens: Token[]) {
-    let first = tokens.length - 1;
-    if (!tokens[first]?.name) {
-        return;
+// In R, parentheses and brackets allow a newline before a member operator.
+// Braces restore statement boundaries, even inside a call.
+function grouped(tokens: Token[], before: number): boolean {
+    const stack: string[] = [];
+    for (let i = 0; i < before; i++) {
+        const part = tokens[i].text;
+        if (part === '(' || part === '[' || part === '{') {
+            stack.push(part);
+        } else if (part === ')' || part === ']' || part === '}') {
+            const open = stack.pop();
+            if (!open || '([{'.indexOf(open) !== ')]}'.indexOf(part)) {
+                return false;
+            }
+        }
     }
-    while (['$', '@'].includes(tokens[first - 1]?.text)) {
-        first -= 2;
-        if (!tokens[first]?.name) {
+    return stack.at(-1) === '(' || stack.at(-1) === '[';
+}
+
+/** Recognize a direct R symbol path, never the suffix of a call or namespace. */
+export function sessionPath(tokens: Token[], text: string, trailingOperator?: Token) {
+    let first = tokens.length - 1;
+    let operator = trailingOperator;
+    let crossesLine = false;
+    for (;;) {
+        const name = tokens[first];
+        if (!name?.name) {
             return;
         }
+        // A newline after $ or @ continues the path. Before it, a completed
+        // expression may already have ended, including at a trailing comment.
+        if (operator && text.slice(name.end, operator.start).includes('\n')) {
+            crossesLine = true;
+        }
+        operator = tokens[first - 1];
+        if (operator?.text !== '$' && operator?.text !== '@') {
+            break;
+        }
+        first -= 2;
+    }
+    if (crossesLine && !grouped(tokens, first)) {
+        return;
     }
     if (tokens[first - 1]?.text === ':' && tokens[first - 2]?.text === ':') {
         return;

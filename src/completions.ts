@@ -310,11 +310,13 @@ interface MemberAccess {
     range: vscode.Range;
 }
 
-function memberAccess(
+// Scan from a known boundary. Cutting off the prefix can start the scan
+// inside a multiline string or in the middle of another receiver.
+function sessionRegion(
     document: vscode.TextDocument,
     position: vscode.Position,
     startLine: number,
-): MemberAccess | undefined {
+) {
     const start = new vscode.Position(startLine, 0);
     const base = document.offsetAt(start);
     const end = document.lineAt(position).range.end;
@@ -323,7 +325,19 @@ function memberAccess(
     }
     const text = document.getText(new vscode.Range(start, end));
     const cursor = document.offsetAt(position) - base;
-    const tokens = sessionTokens(text, cursor);
+    return { base, text, cursor, tokens: sessionTokens(text, cursor) };
+}
+
+function memberAccess(
+    document: vscode.TextDocument,
+    position: vscode.Position,
+    startLine: number,
+): MemberAccess | 'tooLong' | undefined {
+    const region = sessionRegion(document, position, startLine);
+    if (!region) {
+        return 'tooLong';
+    }
+    const { base, text, cursor, tokens } = region;
     let last = tokens.at(-1);
     if (last?.start === cursor && !last.name && !last.text.startsWith('`')) {
         tokens.pop();
@@ -333,11 +347,12 @@ function memberAccess(
         last && (last.name || last.text.startsWith('`')) && last.end >= cursor
             ? tokens.pop()
             : undefined;
-    const operator = tokens.pop()?.text;
+    const trailingOperator = tokens.pop();
+    const operator = trailingOperator?.text;
     if ((operator !== '$' && operator !== '@') || word?.text.includes('\n')) {
         return;
     }
-    const path = sessionPath(tokens);
+    const path = sessionPath(tokens, text, trailingOperator);
     if (!path) {
         return;
     }
@@ -466,6 +481,12 @@ export async function completeFromSession(): Promise<void> {
     const start = rStartLine(document, selection.active);
     const access =
         start === undefined ? undefined : memberAccess(document, selection.active, start);
+    if (access === 'tooLong') {
+        void vscode.window.showInformationMessage(
+            'Session completion can scan up to 200,000 UTF-16 code units from the start of the file or R chunk through the end of this line.',
+        );
+        return;
+    }
     if (!access || editor.selections.length !== 1 || !selection.isEmpty) {
         void vscode.window.showInformationMessage(
             'Place one cursor after $ or @, or in a member name, to complete from R.',
@@ -541,7 +562,8 @@ export class LiveCompletionItemProvider implements vscode.CompletionItemProvider
             return items;
         }
         if (!trigger || memberTrigger) {
-            const access = memberAccess(document, position, codeStartLine);
+            const member = memberAccess(document, position, codeStartLine);
+            const access = member === 'tooLong' ? undefined : member;
             if (this.mode === 'members') {
                 return access ? ((await readMembers(document, access, token))?.items ?? []) : [];
             }

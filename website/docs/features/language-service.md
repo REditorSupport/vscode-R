@@ -129,6 +129,13 @@ queries the session directly, even when a language extension already
 provided other suggestions. It supports simple names and chains of `$` and
 `@` inside R code. It does not evaluate calls such as `make_data()$`.
 
+Live member suggestions and **R: Complete from R Session** scan from the
+start of the R file or the current R Markdown chunk through the end of the
+cursor line. If that span exceeds 200,000 UTF-16 code units, vscode-R skips
+the lookup. Starting partway through the code could mistake a multiline
+string for an object name. You can still use the picker in a shorter
+script or a new R chunk connected to the same session.
+
 #### Global and scope-based completion
 
 Global autocompletion:
