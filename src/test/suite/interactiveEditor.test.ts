@@ -5249,8 +5249,13 @@ par(mfrow=c(1,1))`,
                 return vscode.window.activeTextEditor?.document === source;
             }, 'Expected the restart test source document to have focus');
         await focusSource();
+        // A newly opened source is unbound. Select the intended owner after
+        // focus settles, while r.interactive.open preserves the source editor.
+        await vscode.commands.executeCommand('r.interactive.open', original);
         await until(
-            () => workspaceProvider().owner?.sessionId === `${original.id}:${original.generation}`,
+            () =>
+                vscode.window.activeTextEditor?.document === source &&
+                workspaceProvider().owner?.sessionId === `${original.id}:${original.generation}`,
             'Expected the original session to own the Workspace before binding the source',
         );
         await vscode.commands.executeCommand('r.interactive.bindDocument');
