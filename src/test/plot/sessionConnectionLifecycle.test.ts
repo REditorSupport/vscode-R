@@ -12,6 +12,7 @@ import { pathExists } from '../../fileSystem';
 import { SessConsentService } from '../../sessConsent';
 import { mockExtensionContext } from '../common/mockvscode';
 import { deferred, SessionConnections, waitForValue } from '../common/sessionConnections';
+import { JDV_HOST_VIEW_KINDS } from '../../jdvAdapter';
 import { JdvHost } from '../../jdvTransport';
 import { StandardPlotViewer } from '../../plotViewer/standardViewer';
 
@@ -371,8 +372,10 @@ suite('Session Connection Lifecycle API', () => {
             const current = session.getSessionReference(id);
             assert.ok(current);
             const replacementHost = await (listener.secondCall.returnValue as Promise<JdvHost>);
+            // The listener's address comes with the view kinds that it displays.
             assert.deepStrictEqual(await connections.waitForAttach(replacement), {
                 address: replacementHost.address,
+                view_kinds: JDV_HOST_VIEW_KINDS,
             });
             await assert.rejects(connections.waitForAttach(old), /closed before acknowledging/);
             gate.resolve();

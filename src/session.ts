@@ -61,7 +61,7 @@ import { getListViewerScript, listViewerStyle, ListViewNavigation } from './list
 import { getDataViewerScript, getDataViewerStyle, getDataViewerToolbarHtml } from './dataViewer';
 import { applyJdvRowCount, disposeJdvHost, getJdvAddress } from './jdvViewer';
 import { getFollowScript } from './viewerFollow';
-import type { JdvTracking } from './jdvAdapter';
+import { JDV_HOST_VIEW_KINDS, type JdvTracking } from './jdvAdapter';
 import {
     getDataViewerColumnPanelHtml,
     getDataViewerColumnPanelScript,
@@ -3549,7 +3549,7 @@ async function prepareNativeJdv(
                 ]),
             pending.controller.signal,
         );
-        return { address };
+        return { address, view_kinds: JDV_HOST_VIEW_KINDS };
     } catch (error) {
         pending.releaseHost?.();
         pending.releaseHost = undefined;

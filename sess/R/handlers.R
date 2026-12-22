@@ -588,8 +588,9 @@ handle_plot_latest <- function(params) {
   }
 }
 
-# The oldest jdv release whose handle API and protocol sess implements.
-.jdv_min_version <- "0.1.1"
+# The oldest jdv release whose handle API and protocol sess implements, including
+# the view kinds a host declares to jdv_connect().
+.jdv_min_version <- "0.1.2"
 
 # Whether the jdv namespace loads and is a supported version. An older
 # development build can load but lack parts of the API, such as
@@ -617,7 +618,10 @@ handle_plot_latest <- function(params) {
 # Make sure jdv has a persistent connection to the viewer host of the client
 # that controls this session now. Control can move to another client, so the
 # host is resolved for every view, and a connection that sess opened to another
-# host is replaced.
+# host, or with other view kinds, is replaced.
+# The view kinds that the host declared with its address are passed on, so jdv
+# sends object views only to a host that displays them. An explicit address that
+# is not the route's has no declaration.
 # A failed connection leaves transports owned by the user untouched.
 .jdv_connect <- function(address = NULL) {
   if (!.jdv_supported()) {
@@ -626,47 +630,77 @@ handle_plot_latest <- function(params) {
   tryCatch(
     {
       connection <- jdv::jdv_connection()
+      # The session id tells the connection sess opened from one that the user
+      # opened to the same address after disconnecting it.
       owned <- identical(connection$state, "connected") &&
         is.character(.sess_env$jdv_address) &&
-        identical(connection$address, .sess_env$jdv_address)
+        identical(connection$address, .sess_env$jdv_address) &&
+        !is.null(connection$session) &&
+        identical(connection$session, .sess_env$jdv_session)
       # jdv_connect() can finish cleaning up a closing transport after its peer
       # disconnected. It still refuses a transport that is in use.
       if (!owned && !connection$state %in% c("disconnected", "closing")) {
         return(FALSE)
       }
-      address <- address %||% .jdv_route_address()
+      route <- .jdv_route()
+      view_kinds <- if (is.null(address) || identical(address, route[["address"]])) {
+        route[["view_kinds"]]
+      }
+      address <- address %||% route[["address"]]
       if (!is.character(address) || length(address) != 1L || is.na(address) || !nzchar(address)) {
         return(FALSE)
       }
       if (owned) {
-        if (identical(address, connection$address)) {
+        # The declaration is fixed when the connection starts.
+        if (
+          identical(address, connection$address) &&
+            .jdv_same_view_kinds(view_kinds, .sess_env$jdv_view_kinds)
+        ) {
           return(TRUE)
         }
         .jdv_release()
       }
       # An explicit address leaves discovery.json and the `jdv.address` option of
       # other jdv hosts the user may run alone.
-      jdv::jdv_connect(address)
+      connection <- jdv::jdv_connect(
+        address,
+        host = if (!is.null(view_kinds)) list(view_kinds = view_kinds)
+      )
       .sess_env$jdv_address <- address
+      .sess_env$jdv_session <- connection$session
+      .sess_env$jdv_view_kinds <- view_kinds
       TRUE
     },
     error = function(e) FALSE
   )
 }
 
-# The listener address of the current route, or NULL when there is none to use.
+# Whether two declarations are the same: both absent, or the same set of kinds.
+.jdv_same_view_kinds <- function(a, b) {
+  if (is.null(a) || is.null(b)) {
+    return(is.null(a) && is.null(b))
+  }
+  setequal(a, b)
+}
+
+# The current route, with the listener `address` and the `view_kinds` it
+# declared, or NULL when there is none to use.
 # Interactive code is dispatched with the route revision the agent expected; if
 # R has not applied that revision, for example because the update failed, the
 # applied route may belong to a window that lost control and is not used.
 # Known limitation: View() outside dispatched code, such as at the console of an
 # adopted arf, has no expected revision and uses whatever route R has applied.
-.jdv_route_address <- function() {
+.jdv_route <- function() {
   route <- .sess_env$attach_jdv
   expected <- .sess_env$interactive_jdv_revision
   if (!is.null(expected) && !isTRUE(route[["revision"]] >= expected)) {
     return(NULL)
   }
-  route[["address"]]
+  route
+}
+
+.jdv_route_address <- function() {
+  .jdv_route()[["address"]]
 }
 
 # Close the connection that .jdv_connect() opened, with all of its views.
@@ -675,11 +709,19 @@ handle_plot_latest <- function(params) {
     return(invisible(NULL))
   }
   address <- .sess_env$jdv_address
+  session <- .sess_env$jdv_session
   .sess_env$jdv_address <- NULL
+  .sess_env$jdv_session <- NULL
+  .sess_env$jdv_view_kinds <- NULL
   if (isNamespaceLoaded("jdv")) {
     try(
       {
-        if (identical(jdv::jdv_connection()$address, address)) {
+        connection <- jdv::jdv_connection()
+        if (
+          identical(connection$address, address) &&
+            !is.null(session) &&
+            identical(connection$session, session)
+        ) {
           jdv::jdv_disconnect()
         }
       },
@@ -718,9 +760,11 @@ handle_plot_latest <- function(params) {
 # rebuilds the view as the next generation after the variable is reassigned. jdv
 # rejects the binding with a jdv_error if it does not hold `x` (for example
 # View(x) called through do.call()); then the view is registered without
-# tracking, since View() must not fail because of it. Arrow, Polars, and
-# nanoarrow sources are sequential and cannot be tracked, so they never get a
-# binding.
+# tracking, since View() must not fail because of it. jdv also rejects a binding
+# for a value that it opens as an object view, such as a function: object views
+# are snapshots, so the retry opens the current value without following the
+# variable. Arrow, Polars, and nanoarrow sources are sequential and cannot be
+# tracked, so they never get a binding.
 #
 # jdv checks tracked variables from its own task callback and sends the update
 # over the transport itself, so sess needs no task callback of its own for it.

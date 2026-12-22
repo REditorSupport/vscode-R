@@ -291,8 +291,8 @@ export class SessBackend implements SessionBackend {
             `${rString(this.options.library)}, ${rString(bootstrap)}, ${support}, managed=${this.ownership === 'managed' ? 'TRUE' : 'FALSE'})`;
         await this.frontend.bootstrap(code);
     }
-    setJdvRoute(revision: number, address?: string): void {
-        this.bridge.setJdvRoute(revision, address);
+    setJdvRoute(revision: number, address?: string, viewKinds?: readonly string[]): void {
+        this.bridge.setJdvRoute(revision, address, viewKinds);
     }
     async dispatch(submission: Submission, options?: DispatchOptions): Promise<void> {
         await this.startup;
