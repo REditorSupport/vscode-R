@@ -2,7 +2,7 @@
 
 import { commands, Position, Range, TextEditor, window, workspace } from 'vscode';
 
-import { LineCache, lexLineEnds, mayContinue } from './lineCache';
+import { LineCache, readAsR } from './lineCache';
 
 export function getWordOrSelection(): string | undefined {
     const textEditor = window.activeTextEditor;
@@ -194,6 +194,13 @@ function getNextChar(
     return { nextChar, nextPos, isEndOfCodeLine, isEndOfFile };
 }
 
+interface Selected {
+    startLine: number;
+    endLine: number;
+    aborted: boolean;
+    joinedAbove: number[];
+}
+
 /**
  * Given a line number, determines the first and last lines of the file required to make a complete
  * line of code, as extendByBrackets() below does, but lets a `{` that opens a block end its line.
@@ -213,29 +220,74 @@ export function extendSelection(
     const first = extendByBrackets(line, lc, lineCount);
     // A `#` in a string, as in `test_that("works (#123)", {`, can make a line look like it ends in
     // an operator and a comment, which joins the first statement of the block to the whole call
-    // (#2049). Only when the first pass joined a line ending in `{` that way are the lines it went
-    // through read as R code. If such a `{` opens a block, the selection is made again, and none of
-    // those lines is joined to the next unless its last code is an operator or it ends inside a
-    // string, so that `pattern <- "^#"` in the block is not joined to the next statement either.
-    // If the first pass finished, its lines must also end outside a string, or they are not
-    // trusted, as when a string above is still being typed. Nothing else in the file is read.
-    let reselect = false;
-    if (first.joinedAbove.some((l) => lc.getLineFromCache(l).endsWith('{'))) {
-        const start = first.startLine;
-        const lineEnds = lexLineEnds(getLine, start, first.endLine + 1, !first.aborted) ?? [];
-        reselect = first.joinedAbove.some((l) => lineEnds[l - start] === '{');
-        if (reselect) {
-            lineEnds.forEach((last, i) => {
-                if (!mayContinue(last)) {
-                    lc.endsInOperatorCache.set(start + i, false);
-                }
-            });
-        }
-    }
-    const { startLine, endLine, aborted } = reselect
-        ? extendByBrackets(line, lc, lineCount)
-        : first;
+    // (#2049). Only when the first pass joined a line ending in `{` that way is anything read as R.
+    const braces = first.joinedAbove.filter((l) => lc.getLineFromCache(l).endsWith('{'));
+    const { startLine, endLine, aborted } =
+        braces.length > 0 ? extendAsR(line, getLine, lineCount, lc, first, braces) : first;
     return aborted ? { startLine: line, endLine: line } : { startLine, endLine };
+}
+
+/**
+ * If R ends one of the given lines at its `{`, selects again with the brackets and line ends that R
+ * sees, so that nothing in a string or comment counts. Otherwise returns the first selection.
+ * @param line The line of the document at which to start.
+ * @param getLine A function that returns the string at the given line of the document.
+ * @param lineCount The number of lines in the document.
+ * @param lc The lines as the first pass read them.
+ * @param first What the first pass found.
+ * @param braces The lines ending in `{` that the first pass joined to the next.
+ */
+function extendAsR(
+    line: number,
+    getLine: (line: number) => string,
+    lineCount: number,
+    lc: LineCache,
+    first: Selected,
+    braces: number[],
+): Selected {
+    let start = first.startLine;
+    // Where the first pass gave up is not where the statement ends, so read on from the cursor.
+    let end = first.aborted ? line : first.endLine;
+    let read = readAsR(getLine, start, end);
+    // If the first pass finished, its lines must end outside a string, or they are not trusted, as
+    // when a string above is still being typed.
+    const trusted = first.aborted || read.sure === read.lines.length;
+    if (!trusted || braces.every((l) => read.lines[l - start].continues)) {
+        return first;
+    }
+    for (;;) {
+        const { lines, sure } = read;
+        const asR = new LineCache(getLine, lineCount);
+        lines.forEach(({ brackets, continues }, i) => {
+            if (i < sure) {
+                asR.lineCache.set(start + i, brackets);
+                asR.endsInOperatorCache.set(start + i, continues);
+            } else if (asR.getEndsInOperatorFromCache(start + i) && !continues) {
+                asR.endsInOperatorCache.set(start + i, false);
+            }
+        });
+        const found = extendByBrackets(line, asR, lineCount);
+        let next = found.endLine;
+        if (next === end) {
+            // An `else` on the next line with code still belongs to the statement.
+            do {
+                next++;
+            } while (next < lineCount && lc.getLineFromCache(next) === '');
+            if (next === lineCount || !/^\s*else\b/.test(lc.getLineFromCache(next))) {
+                next = end;
+            }
+        }
+        if (found.startLine >= start && next <= end) {
+            return found;
+        }
+        start = Math.min(start, found.startLine);
+        // From inside a string, read to its end before going any further.
+        const inString = sure < lines.length;
+        do {
+            end = inString && end < next ? end + 1 : Math.max(end, next);
+            read = readAsR(getLine, start, end);
+        } while (inString && end < next && read.sure < read.lines.length);
+    }
 }
 
 /**
@@ -279,12 +331,7 @@ function extendByBrackets(
     line: number,
     lc: LineCache,
     lineCount: number,
-): {
-    startLine: number;
-    endLine: number;
-    aborted: boolean;
-    joinedAbove: number[];
-} {
+): Selected {
     const getLineFromCache = (x: number) => lc.getLineFromCache(x);
     const getEndsInOperatorFromCache = (x: number) => lc.getEndsInOperatorFromCache(x);
     let lookingForward = true;

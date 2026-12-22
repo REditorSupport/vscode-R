@@ -83,74 +83,107 @@ function doesLineEndInOperator(text: string) {
     return endingOperatorIndex >= 0 || spacesOnlyIndex >= 0;
 }
 
-const closingBracket: Record<string, string> = { '(': ')', '[': ']', '{': '}', '|': '|' };
-const rawStringStart = /[rR](["'])(-*)([([{|])/y;
+// A line of R code, for extendByBrackets(): its brackets outside strings and comments, and whether
+// the statement on it goes on to the next line.
+export interface RLine {
+    brackets: string;
+    continues: boolean;
+}
 
-// For each line in [startLine, endLine), read as R code from the start of startLine, its last code
-// outside strings, raw strings, backtick names and comments: that character (a string's closing
-// quote, `%` for a `%op%`), '' if there is none, or undefined if the line ends inside a string.
-// With mustClose, undefined if the lines end inside a string.
-export function lexLineEnds(
+// Blanks or a comment, the start of a raw string, a quote, a `%op%`, a word, or one character.
+const rToken = /(\s+|#[^]*)|[rR](["'])(-*)([([{|])|["'`]|%[^%]*%|[\p{L}\p{N}._]+|[^]/uy;
+const closingBracket: Record<string, string> = { '(': ')', '[': ']', '{': '}', '|': '|' };
+// What a statement can't end in: the operators doesLineEndInOperator() knows, and these words.
+const operators = '(,+!$^&*-=:~|/?<>%';
+const headerWords = ['if', 'for', 'while', 'function', '\\'];
+const unfinishedWords = [...headerWords, 'else', 'repeat'];
+
+// The position after the string that `end` closes, or 0 if it doesn't close in the text.
+function skipString(text: string, start: number, end: string): number {
+    if (end.length > 1) {
+        return text.indexOf(end, start) < 0 ? 0 : text.indexOf(end, start) + end.length;
+    }
+    for (let i = start; i < text.length; i++) {
+        if (text[i] === '\\') {
+            i++;
+        } else if (text[i] === end) {
+            return i + 1;
+        }
+    }
+    return 0;
+}
+
+// Reads the lines from startLine to endLine as R code, from the start of startLine. If they end
+// inside a string, it may be one still being typed, so only the lines before the first that ends
+// inside a string are sure to be read right.
+export function readAsR(
     getLine: (line: number) => string,
     startLine: number,
     endLine: number,
-    mustClose: boolean,
-): (string | undefined)[] | undefined {
-    const lineEnds: (string | undefined)[] = [];
-    let end = ''; // what closes the current string: its quote, or `)"` and the like for a raw one
-    for (let line = startLine; line < endLine; line++) {
+): { lines: RLine[]; sure: number } {
+    const lines: RLine[] = [];
+    let firstInString = -1;
+    const open: boolean[] = []; // for each open bracket, whether it is the `(` of an `if (` etc.
+    let stringEnd = ''; // what closes the current string: its quote, or `)"` and the like
+    let previous = ''; // the last token
+    let lastCode: RLine | undefined; // the last line with code
+    for (let line = startLine; line <= endLine; line++) {
         const text = getLine(line);
-        let last = ''; // the last code character on the line so far
+        let brackets = '';
+        let last = ''; // the last token on this line
         let i = 0;
         while (i < text.length) {
-            const c = text[i];
-            if (end.length === 1) {
-                if (c === '\\') {
-                    i += 2;
-                    continue;
-                }
-                if (c === end) {
-                    end = '';
-                    last = c;
-                }
-                i++;
-            } else if (end) {
-                const close = text.indexOf(end, i);
-                if (close < 0) {
+            if (stringEnd) {
+                i = skipString(text, i, stringEnd);
+                if (!i) {
                     break;
                 }
-                i = close + end.length;
-                last = end[end.length - 1];
-                end = '';
-            } else if (isComment(c)) {
+                stringEnd = '';
+                last = previous = '"';
+                continue;
+            }
+            rToken.lastIndex = i;
+            const match = rToken.exec(text);
+            if (!match) {
                 break;
-            } else {
-                rawStringStart.lastIndex = i;
-                const raw = c === 'r' || c === 'R' ? rawStringStart.exec(text) : null;
-                if (raw) {
-                    end = closingBracket[raw[3]] + raw[2] + raw[1];
-                    i += raw[0].length;
-                } else if (isQuote(c)) {
-                    end = c;
-                    i++;
-                } else if (c === '%' && text.indexOf('%', i + 1) > i) {
-                    i = text.indexOf('%', i + 1) + 1;
-                    last = '%';
-                } else {
-                    if (c.trim()) {
-                        last = c;
-                    }
-                    i++;
+            }
+            const [token, blank, quote, dashes, bracket] = match;
+            i += token.length;
+            if (blank) {
+                continue;
+            }
+            if (token === 'else' && !last && lastCode) {
+                lastCode.continues = true;
+            }
+            last = token;
+            if (bracket) {
+                stringEnd = closingBracket[bracket] + dashes + quote;
+            } else if (isQuote(token)) {
+                stringEnd = token;
+            } else if (token === '(' || token === '[' || token === '{') {
+                brackets += token;
+                open.push(token === '(' && headerWords.includes(previous));
+            } else if (token === ')' || token === ']' || token === '}') {
+                brackets += token;
+                if (open.pop()) {
+                    last = '('; // what the header is for is still to come
                 }
             }
+            previous = last;
         }
-        lineEnds.push(end === '' ? last : undefined);
+        if (stringEnd && firstInString < 0) {
+            firstInString = lines.length;
+        }
+        const continues =
+            stringEnd !== '' ||
+            last === '' ||
+            operators.includes(last[0]) ||
+            unfinishedWords.includes(last);
+        const read = { brackets, continues };
+        lines.push(read);
+        if (last) {
+            lastCode = read;
+        }
     }
-    return mustClose && end ? undefined : lineEnds;
-}
-
-// Whether a line whose last code lexLineEnds() gave may continue on the next one: it ends in one
-// of the operators doesLineEndInOperator() knows, has no code, or ends inside a string.
-export function mayContinue(last: string | undefined): boolean {
-    return last === undefined || last === '' || '(,+!$^&*-=:~|/?<>%'.includes(last);
+    return { lines, sure: stringEnd ? firstInString : lines.length };
 }
