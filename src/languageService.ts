@@ -27,7 +27,7 @@ import {
     config,
     DisposableProcess,
     getRLibPaths,
-    getRpath,
+    resolveRPath,
     promptToInstallRPackage,
     spawnDisposable,
     substituteVariables,
@@ -40,16 +40,40 @@ import { completionMiddleware } from './completionMiddleware';
 import { connectTcpLanguageServer } from './languageServerTransport';
 import { CancellableLanguageClient } from './languageServerClient';
 import { withRpcCancellation } from './nativeRpc';
+import { prepareNodeWebR } from './webr/nodeRuntime';
+import { resolveExecutable } from './interactive/executable';
+import { cachedWebRAssets } from './webr/assetCache';
+import { createWebRLanguageSession } from './webr/languageSession';
+import { createWebRMessageTransports } from './webr/messageTransports';
+
+function isOrdinaryRDocument(document: TextDocument): boolean {
+    return (
+        (document.uri.scheme === 'file' || document.uri.scheme === 'untitled') &&
+        (document.languageId === 'r' || document.languageId === 'rmd')
+    );
+}
+
+interface ClientOwner {
+    session: Session;
+    revision: number;
+}
+
+function ownerChanged(owner: ClientOwner | undefined, target: Session | undefined): boolean {
+    return owner?.session !== target || owner?.revision !== target?.languageEnvironmentRevision;
+}
 
 export class LanguageService implements Disposable {
     private readonly clients: Map<string, LanguageClient> = new Map();
     private readonly initSet: Set<string> = new Set();
     private readonly config: WorkspaceConfiguration;
     private readonly outputChannel: LogOutputChannel;
+    private readonly pathWarnings = new Set<string>();
     private readonly sessionSignatures = new SessionSignatureHelpProvider();
+    private readonly documentStarts = new Map<string, { owner?: ClientOwner; supersede(): void }>();
     private readonly clientUpdates = new Map<string, Promise<void>>();
     private readonly listeners: Disposable[] = [];
-    private readonly startup: Promise<void>;
+    private documentListenersStarted = false;
+    private startup: Promise<void>;
     private readonly startupCancellation = new AbortController();
     private readonly startingClients = new Set<CancellableLanguageClient>();
     private readonly stoppingClients = new Set<Promise<void>>();
@@ -59,18 +83,98 @@ export class LanguageService implements Disposable {
     constructor() {
         this.outputChannel = window.createOutputChannel('R Language Server', { log: true });
         this.config = workspace.getConfiguration('r');
-        this.startup = this.startLanguageService().catch((error: unknown) => {
-            this.outputChannel.appendLine(`Failed to start language server: ${String(error)}`);
-        });
+        this.startup = this.startWithRetry();
+    }
+
+    private async startWithRetry(): Promise<void> {
+        try {
+            await this.startLanguageService();
+        } catch (error) {
+            const retry = this.disposed ? '' : ' Open an R document to retry.';
+            this.outputChannel.appendLine(
+                `Failed to start language server: ${String(error)}.${retry}`,
+            );
+            if (this.disposed) {
+                return;
+            }
+            const nextDocument = workspace.onDidOpenTextDocument((doc) => {
+                if (isOrdinaryRDocument(doc)) {
+                    nextDocument.dispose();
+                    this.startup = this.startWithRetry();
+                }
+            });
+            this.listeners.push(nextDocument);
+        }
+    }
+
+    /** Retry the same client so it re-registers its providers and reopens current buffers. */
+    private offerWebRRetry(client: CancellableLanguageClient, reason: string): void {
+        const key = [...this.clients].find(([, active]) => active === client)?.[0];
+        if (!key || this.disposed || client.isRunning()) {
+            return;
+        }
+        client.cancelStartup();
+        const generation = client.startupSignal;
+        let attempted = false;
+        let nextDocument: Disposable | undefined;
+        const retry = async () => {
+            if (attempted) {
+                return;
+            }
+            attempted = true;
+            nextDocument?.dispose();
+            if (
+                this.disposed ||
+                this.clients.get(key) !== client ||
+                client.startupSignal !== generation ||
+                client.isRunning() ||
+                this.initSet.has(key)
+            ) {
+                return;
+            }
+            this.startingClients.add(client);
+            try {
+                await client.start();
+            } catch (error) {
+                this.offerWebRRetry(client, String(error));
+            } finally {
+                this.startingClients.delete(client);
+            }
+        };
+        // Per-resource clients already retry on document open. The global client
+        // stays registered with the service even when its connection has closed.
+        if (key === 'global') {
+            nextDocument = workspace.onDidOpenTextDocument((doc) => {
+                if (doc.languageId === 'r' || doc.languageId === 'rmd') {
+                    void retry();
+                }
+            });
+            this.listeners.push(nextDocument);
+        }
+        this.outputChannel.appendLine(`The webR language server stopped: ${reason}`);
+        void window
+            .showErrorMessage(
+                'The webR language server stopped. Restart it for open R documents?',
+                'Retry',
+            )
+            .then((action) => {
+                if (action === 'Retry') {
+                    void retry();
+                }
+            });
     }
 
     dispose(): Promise<void> {
         return (this.shutdown ??= this.stopLanguageService());
     }
 
-    /** Track the stop even if the client has already left the service. */
     private stopClient(client: LanguageClient): Promise<void> {
-        const stopping = client.stop().catch((error: unknown) => {
+        return this.trackStop(client.stop());
+    }
+
+    /** Track the stop even if the client has already left the service. */
+    private trackStop(operation: Promise<void>): Promise<void> {
+        const stopping = operation.catch((error: unknown) => {
             this.outputChannel.appendLine(`Failed to stop language server: ${String(error)}`);
         });
         this.stoppingClients.add(stopping);
@@ -86,7 +190,7 @@ export class LanguageService implements Disposable {
     }
 
     private spawnServer(
-        client: LanguageClient,
+        client: CancellableLanguageClient,
         rPath: string,
         args: readonly string[],
         options: CommonOptions & { cwd: string },
@@ -102,7 +206,7 @@ export class LanguageService implements Disposable {
                 `R Language Server (${pid}) exited ` +
                     (signal ? `from signal ${signal}` : `with exit code ${code || 'null'}`),
             );
-            if (this.disposed) {
+            if (this.disposed || client.startupCancelled) {
                 return;
             }
             if (code !== 0) {
@@ -136,6 +240,7 @@ export class LanguageService implements Disposable {
         workspaceFolder: WorkspaceFolder | undefined,
         resource?: Uri,
         target?: Session,
+        signal = this.startupCancellation.signal,
     ): Promise<LanguageClient | undefined> {
         let client: CancellableLanguageClient;
         const virtualOnly = selector.every(
@@ -162,16 +267,48 @@ export class LanguageService implements Disposable {
         const resourceConfig = config(resource);
         const debug = this.config.get<boolean>('lsp.debug');
         const useRenvLibPath = this.config.get<boolean>('useRenvLibPath') ?? false;
-        const rPath =
-            target?.rPath ||
-            (await withRpcCancellation(
-                () => getRpath(false, resource),
-                this.startupCancellation.signal,
-            ));
+        const provider = virtualOnly ? target?.interactiveProvider : undefined;
+        const policy = provider
+            ? provider === 'webr'
+                ? 'webR'
+                : 'native'
+            : resourceConfig.get<string>('lsp.runtime', 'auto');
+        const sessionPath = provider && policy === 'native' ? target?.rPath : undefined;
+        const resolution =
+            policy === 'webR' || sessionPath
+                ? undefined
+                : await withRpcCancellation(
+                      () =>
+                          resolveRPath(
+                              resource,
+                              policy === 'native' &&
+                                  !provider &&
+                                  workspace.textDocuments.some(isOrdinaryRDocument),
+                          ),
+                      signal,
+                  );
         if (this.disposed) {
             throw new Error('The R language service is shutting down.');
         }
-        if (!rPath) {
+        const rPath = (sessionPath ? resolveExecutable(sessionPath, cwd) : resolution?.path) ?? '';
+        if (!rPath && policy === 'auto' && resolution?.setting) {
+            const message = `Cannot find the R executable configured by r.${resolution.setting}. Fix or clear this setting, or set r.lsp.runtime to "webR", then reload the window.`;
+            this.outputChannel.appendLine(`Skipping the R language server in ${cwd}. ${message}`);
+            // Several notebook cells can request the same missing executable.
+            const setting = resolution.setting;
+            if (!this.pathWarnings.has(setting)) {
+                this.pathWarnings.add(setting);
+                const clear = () => this.pathWarnings.delete(setting);
+                void window.showErrorMessage(message).then(clear, clear);
+            }
+            return undefined;
+        }
+        if (!rPath && policy === 'native') {
+            if (provider) {
+                throw new Error(
+                    `Cannot start the R language server for the ${provider} Interactive session: native R executable ${target?.rPath ?? 'not found'}.`,
+                );
+            }
             this.outputChannel.appendLine(
                 `Skipping the R language server in ${cwd} because no R executable was found.`,
             );
@@ -185,7 +322,8 @@ export class LanguageService implements Disposable {
         env.VSCR_LSP_DEBUG = debug ? 'TRUE' : 'FALSE';
         env.VSCR_LSP_VIRTUAL_DOCUMENTS = virtualOnly ? 'TRUE' : 'FALSE';
         env.VSCR_LSP_SYNTHETIC_WORKSPACE = syntheticWorkspace ? 'TRUE' : 'FALSE';
-        env.VSCR_LIB_PATHS = target?.libraryPaths?.join('\n') ?? getRLibPaths();
+        env.VSCR_LIB_PATHS = target?.libraryPaths ? '' : getRLibPaths();
+        env.VSCR_LSP_SESSION_LIB_PATHS = target?.libraryPaths?.join('\n') ?? '';
         env.VSCR_USE_RENV_LIB_PATH = useRenvLibPath ? 'TRUE' : 'FALSE';
 
         const lang = this.config.get<string>('lsp.lang');
@@ -225,34 +363,36 @@ export class LanguageService implements Disposable {
             return transport;
         };
 
-        const fileWatcher = workspace.createFileSystemWatcher('**/*.{R,r}');
+        const fileWatcher = rPath ? workspace.createFileSystemWatcher('**/*.{R,r}') : undefined;
 
         // Options to control the language client
         const clientOptions: LanguageClientOptions = {
             // Register the server for selected R documents
             documentSelector: selector,
-            uriConverters: {
-                // VS Code by default %-encodes even the colon after the drive letter
-                // NodeJS handles it much better
-                // languageserver interprets vscode-notebook-cell paths as real files.
-                // Unsaved Interactive notebooks have no such file; namespace linters
-                // call normalizePath even with lint_cache disabled. Use an opaque
-                // scheme so the server lints the text like an unsaved input document.
-                // Preserve the full path/fragment and translate every result back.
-                code2Protocol: (uri) =>
-                    new URL(
-                        (uri.scheme === 'vscode-notebook-cell' && pathlessNotebook
-                            ? uri.with({ scheme: 'vscode-r-cell' })
-                            : uri
-                        ).toString(true),
-                    ).toString(),
-                protocol2Code: (str) => {
-                    const uri = Uri.parse(str);
-                    return uri.scheme === 'vscode-r-cell'
-                        ? uri.with({ scheme: 'vscode-notebook-cell' })
-                        : uri;
-                },
-            },
+            uriConverters: !rPath
+                ? undefined
+                : {
+                      // VS Code by default %-encodes even the colon after the drive letter
+                      // NodeJS handles it much better
+                      // languageserver interprets vscode-notebook-cell paths as real files.
+                      // Unsaved Interactive notebooks have no such file; namespace linters
+                      // call normalizePath even with lint_cache disabled. Use an opaque
+                      // scheme so the server lints the text like an unsaved input document.
+                      // Preserve the full path/fragment and translate every result back.
+                      code2Protocol: (uri) =>
+                          new URL(
+                              (uri.scheme === 'vscode-notebook-cell' && pathlessNotebook
+                                  ? uri.with({ scheme: 'vscode-r-cell' })
+                                  : uri
+                              ).toString(true),
+                          ).toString(),
+                      protocol2Code: (str) => {
+                          const uri = Uri.parse(str);
+                          return uri.scheme === 'vscode-r-cell'
+                              ? uri.with({ scheme: 'vscode-notebook-cell' })
+                              : uri;
+                      },
+                  },
             workspaceFolder: workspaceFolder,
             outputChannel: this.outputChannel,
             synchronize: {
@@ -319,21 +459,52 @@ export class LanguageService implements Disposable {
                     };
                 },
                 closed: () => {
-                    return {
-                        action: CloseAction.DoNotRestart,
-                    };
+                    if (!rPath && !this.disposed && client.isRunning()) {
+                        // The language client unregisters disconnected providers after
+                        // this callback. Offer recovery once that cleanup has finished.
+                        setTimeout(
+                            () => this.offerWebRRetry(client, 'Worker connection closed.'),
+                            0,
+                        );
+                        return { action: CloseAction.DoNotRestart, handled: true };
+                    }
+                    return { action: CloseAction.DoNotRestart };
                 },
             },
         };
 
         // Create the language client and start the client.
-        if (use_stdio && process.platform !== 'win32') {
+        if (!rPath) {
+            client = new CancellableLanguageClient(
+                'r',
+                'R Language Server (webR)',
+                async () => {
+                    await this.waitForRDocument(client.startupSignal, virtualOnly);
+                    const baseUrl = await withRpcCancellation(
+                        () => prepareNodeWebR(extensionContext.globalStorageUri.fsPath),
+                        client.startupSignal,
+                    );
+                    this.outputChannel.appendLine(
+                        'Starting the webR language server for open documents.',
+                    );
+                    const session = await createWebRLanguageSession({
+                        baseUrl,
+                        signal: client.startupSignal,
+                        loadAsset: cachedWebRAssets(extensionContext),
+                    });
+                    client.ownResource(() => session.close());
+                    return createWebRMessageTransports(session);
+                },
+                clientOptions,
+                signal,
+            );
+        } else if (use_stdio && process.platform !== 'win32') {
             client = new CancellableLanguageClient(
                 'r',
                 'R Language Server',
                 { command: rPath, args: args, options: options },
                 clientOptions,
-                this.startupCancellation.signal,
+                signal,
             );
         } else {
             client = new CancellableLanguageClient(
@@ -341,25 +512,58 @@ export class LanguageService implements Disposable {
                 'R Language Server',
                 tcpServerOptions,
                 clientOptions,
-                this.startupCancellation.signal,
+                signal,
             );
         }
 
         this.startingClients.add(client);
         try {
             await client.start();
-            if (this.disposed) {
-                throw new Error('The R language service is shutting down.');
+            signal.throwIfAborted();
+            extensionContext.subscriptions.push(client);
+            if (fileWatcher) {
+                extensionContext.subscriptions.push(fileWatcher);
             }
-            extensionContext.subscriptions.push(client, fileWatcher);
             return client;
         } catch (error) {
-            fileWatcher.dispose();
+            fileWatcher?.dispose();
             await client.dispose();
             throw error;
         } finally {
             this.startingClients.delete(client);
         }
+    }
+
+    private async waitForRDocument(signal: AbortSignal, virtualOnly: boolean): Promise<void> {
+        // A native Interactive notebook must not wake a separate desktop webR
+        // worker merely because webR was selected for ordinary source files.
+        const isR = virtualOnly
+            ? (doc: TextDocument) =>
+                  (doc.uri.scheme === 'vscode-interactive-input' ||
+                      doc.uri.scheme === 'vscode-notebook-cell') &&
+                  (doc.languageId === 'r' || doc.languageId === 'rmd')
+            : isOrdinaryRDocument;
+        if (workspace.textDocuments.some(isR)) {
+            return;
+        }
+        signal.throwIfAborted();
+        await new Promise<void>((resolve, reject) => {
+            const listener = workspace.onDidOpenTextDocument((doc) => {
+                if (isR(doc)) {
+                    cleanup();
+                    resolve();
+                }
+            });
+            const cancel = () => {
+                cleanup();
+                reject(signal.reason);
+            };
+            const cleanup = () => {
+                listener.dispose();
+                signal.removeEventListener('abort', cancel);
+            };
+            signal.addEventListener('abort', cancel, { once: true });
+        });
     }
 
     private checkClient(name: string): boolean {
@@ -380,16 +584,44 @@ export class LanguageService implements Disposable {
         cwd: string,
         folder: WorkspaceFolder | undefined,
         resource?: Uri,
-        target?: Session,
+        owner?: ClientOwner,
     ): Promise<void> {
+        const controller = new AbortController();
+        const superseded = new Promise<void>((resolve) => {
+            this.documentStarts.set(key, {
+                owner,
+                supersede: () => {
+                    resolve();
+                    controller.abort();
+                },
+            });
+        });
         try {
-            const client = await this.createClient(selector, cwd, folder, resource, target);
-            if (client) {
+            const startup = this.createClient(
+                selector,
+                cwd,
+                folder,
+                resource,
+                owner?.session,
+                AbortSignal.any([this.startupCancellation.signal, controller.signal]),
+            );
+            const client = await Promise.race([startup, superseded]);
+            if (controller.signal.aborted) {
+                // Release the queue even if startup cannot be interrupted. A late
+                // client belongs to this attempt alone and must never be published.
+                void this.trackStop(
+                    startup.then(
+                        (late) => late?.stop(),
+                        () => undefined,
+                    ),
+                );
+            } else if (client) {
                 this.clients.set(key, client);
             } else {
                 this.clients.delete(key);
             }
         } finally {
+            this.documentStarts.delete(key);
             // A file can start a shared folder client. Release the key we acquired.
             this.initSet.delete(key);
         }
@@ -407,7 +639,13 @@ export class LanguageService implements Disposable {
     }
 
     private startMultiLanguageService(virtualOnly = false): void {
-        const clientTargets = new Map<string, Session | undefined>();
+        if (this.documentListenersStarted) {
+            return;
+        }
+        this.documentListenersStarted = true;
+        // Record the owner used to start each virtual client. A queued ordinary
+        // open may reuse that client after the document has acquired a new owner.
+        const clientTargets = new Map<string, ClientOwner>();
         const didOpenTextDocument = async (document: TextDocument) => {
             if (
                 virtualOnly &&
@@ -427,7 +665,15 @@ export class LanguageService implements Disposable {
                 return;
             }
 
-            const target = boundSessionForDocument(document.uri);
+            const target =
+                document.uri.scheme === 'vscode-interactive-input' ||
+                document.uri.scheme === 'vscode-notebook-cell'
+                    ? boundSessionForDocument(document.uri)
+                    : undefined;
+            const owner = target && {
+                session: target,
+                revision: target.languageEnvironmentRevision,
+            };
             const folder = workspace.getWorkspaceFolder(
                 target ? Uri.file(target.workingDir) : document.uri,
             );
@@ -448,9 +694,12 @@ export class LanguageService implements Disposable {
                         selector,
                         target?.workingDir ?? folder?.uri.fsPath ?? os.homedir(),
                         folder,
-                        folder?.uri,
-                        target,
+                        folder?.uri ?? document.uri,
+                        owner,
                     );
+                    if (owner && this.clients.has(key)) {
+                        clientTargets.set(key, owner);
+                    }
                 }
                 return;
             }
@@ -473,8 +722,11 @@ export class LanguageService implements Disposable {
                         target?.workingDir ?? folder?.uri.fsPath ?? dirname(document.uri.fsPath),
                         folder,
                         folder?.uri ?? document.uri,
-                        target,
+                        owner,
                     );
+                    if (owner && this.clients.has(key)) {
+                        clientTargets.set(key, owner);
+                    }
                 }
                 return;
             }
@@ -597,9 +849,16 @@ export class LanguageService implements Disposable {
 
         const updateDocument = (document: TextDocument, restart = false): void => {
             const key = this.getKey(document.uri);
-            // A native input may already be R when interactive.open returns,
-            // before its owner is bound. Serialize startup and rebinding so its
-            // server uses the owner's R, library paths, and working directory.
+            // A binding can arrive while the workspace runtime is still loading.
+            // Supersede that attempt now; keep registered client stops in the queue.
+            const pending = this.documentStarts.get(key);
+            if (
+                restart &&
+                pending &&
+                ownerChanged(pending.owner, boundSessionForDocument(document.uri))
+            ) {
+                pending.supersede();
+            }
             enqueue(key, async () => {
                 try {
                     if (this.disposed || document.isClosed) {
@@ -608,18 +867,17 @@ export class LanguageService implements Disposable {
                     const target = boundSessionForDocument(document.uri);
                     // Rebinding retained cells can report the same notebook owner
                     // repeatedly. Restart its shared server only once per owner.
-                    if (restart && clientTargets.get(key) !== target) {
+                    const owner = clientTargets.get(key);
+                    if (restart && ownerChanged(owner, target)) {
                         const client = this.clients.get(key);
                         this.clients.delete(key);
+                        clientTargets.delete(key);
                         this.initSet.delete(key);
                         if (client) {
                             await this.stopClient(client);
                         }
                     }
                     await didOpenTextDocument(document);
-                    if (this.clients.has(key)) {
-                        clientTargets.set(key, target);
-                    }
                 } catch (error) {
                     this.outputChannel.appendLine(
                         `Failed to start language server: ${String(error)}`,
@@ -633,7 +891,10 @@ export class LanguageService implements Disposable {
                     return;
                 }
                 const document = workspace.textDocuments.find(
-                    (doc) => this.getKey(doc.uri) === this.getKey(uri),
+                    (doc) =>
+                        !doc.isClosed &&
+                        (doc.languageId === 'r' || doc.languageId === 'rmd') &&
+                        this.getKey(doc.uri) === this.getKey(uri),
                 );
                 if (document) {
                     updateDocument(document, true);
@@ -671,6 +932,9 @@ export class LanguageService implements Disposable {
         if (useMultiServer) {
             this.startMultiLanguageService();
         } else {
+            // A workspace runtime can be unavailable or take time to download.
+            // Bound Interactive clients already know which runtime they need.
+            this.startMultiLanguageService(true);
             const documentSelector: DocumentFilter[] = [
                 { scheme: 'file', language: 'r' },
                 { scheme: 'file', language: 'rmd' },
@@ -693,7 +957,6 @@ export class LanguageService implements Disposable {
             if (client) {
                 this.clients.set('global', client);
             }
-            this.startMultiLanguageService(true);
         }
     }
 

@@ -17,6 +17,7 @@ import {
 } from '../../interactive/jdvAddress';
 import { SessionAgent } from '../../interactive/agent';
 import { AgentClient } from '../../interactive/client';
+import { JDV_HOST_VIEW_KINDS } from '../../jdvAdapter';
 import { readSessionManifest } from '../../interactive/launcher';
 import { STOP_REQUEST_TIMEOUT_MS, stopSession } from '../../interactive/sessionLifecycle';
 import {
@@ -96,8 +97,10 @@ class FakeBackend implements SessionBackend {
     /** The cancellation signal of the latest dispatch. */
     signal?: AbortSignal;
     jdvAddress?: string;
-    setJdvRoute(_revision: number, address?: string): void {
+    jdvViewKinds?: readonly string[];
+    setJdvRoute(_revision: number, address?: string, viewKinds?: readonly string[]): void {
         this.jdvAddress = address;
+        this.jdvViewKinds = viewKinds;
     }
     dispatch(submission: Submission, options?: DispatchOptions): Promise<void> {
         this.submissions.push(submission);
@@ -961,11 +964,15 @@ suite('Interactive backend contract', function () {
             const id = await submit();
             await until(() => backend.jdvAddress !== undefined);
             assert.strictEqual(backend.jdvAddress, firstAddress);
+            // A listener claimed without a declaration displays only the older view kinds.
+            assert.strictEqual(backend.jdvViewKinds, undefined);
 
             // arf can still be opening its connection when ownership changes.
             assert.strictEqual(await next.claim(true), true);
             await until(() => !client.control);
             assert.strictEqual(backend.jdvAddress, nextAddress);
+            // The editor declares the view kinds its listener displays.
+            assert.deepStrictEqual(backend.jdvViewKinds, JDV_HOST_VIEW_KINDS);
             const { manifest } = await next.snapshot();
             assert.ok(!JSON.stringify(manifest).includes(nextAddress));
             assert.ok(!JSON.stringify(await record(id)).includes(firstAddress));
@@ -1074,7 +1081,13 @@ suite('Interactive backend contract', function () {
         const helper = new AgentClient(client.manifest, client.clientId);
         const other = new AgentClient(client.manifest);
         try {
-            assert.strictEqual(await claimControl(client, { jdvAddress: first }), true);
+            assert.strictEqual(
+                await claimControl(client, {
+                    jdvAddress: first,
+                    jdvViewKinds: ['grid', 'tree', 'object'],
+                }),
+                true,
+            );
             await helper.connect({ claim: false });
             assert.strictEqual(
                 (await helper.request<{ control: boolean }>('heartbeat')).control,
@@ -1084,10 +1097,14 @@ suite('Interactive backend contract', function () {
             await submit();
             await until(() => backend.jdvAddress !== undefined);
             assert.strictEqual(backend.jdvAddress, first);
+            // A helper renewing control keeps the listener and its declaration.
+            assert.deepStrictEqual(backend.jdvViewKinds, ['grid', 'tree', 'object']);
             assert.strictEqual(client.control, true);
 
+            // A new listener without a declaration does not inherit the old one.
             assert.strictEqual(await claimControl(helper, { jdvAddress: second }), true);
             assert.strictEqual(backend.jdvAddress, second);
+            assert.strictEqual(backend.jdvViewKinds, undefined);
             assert.strictEqual(client.control, true);
             await helper.request('detach');
             assert.strictEqual(
@@ -1434,6 +1451,40 @@ suite('Interactive backend contract', function () {
         await client.request('interrupt');
         assert.strictEqual(backend.interrupts, 1);
     });
+    for (const lateChange of [false, true]) {
+        const name = lateChange
+            ? 'publishes capabilities learned after ready'
+            : 'keeps the published ready manifest';
+        test(name, async () => {
+            const startingConfig = fakeConfig(path.join(root, 'starting'));
+            const startingBackend = new FakeBackend();
+            const ready = startingBackend.start.bind(startingBackend);
+            startingBackend.start = async () => {
+                await ready();
+                if (lateChange) {
+                    startingBackend.capabilities.interrupt = false;
+                } else {
+                    // Make a second atomic write fail after the ready manifest is on disk.
+                    fs.mkdirSync(
+                        path.join(startingConfig.storage, `manifest.json.${process.pid}.tmp`),
+                    );
+                }
+            };
+            const startingAgent = new SessionAgent(startingConfig, () => startingBackend);
+            try {
+                const manifest = await startingAgent.start();
+                const saved = readSessionManifest(
+                    startingConfig.storage,
+                    manifest.id,
+                    manifest.generation,
+                );
+                assert.strictEqual(saved?.status, 'idle');
+                assert.strictEqual(saved.capabilities.interrupt, !lateChange);
+            } finally {
+                await startingAgent.close();
+            }
+        });
+    }
     test('startup failure disposes once, and late events cannot write a closed journal', async () => {
         const id = await submit();
         const stale = backend.listener!;
@@ -2433,12 +2484,14 @@ suite('Interactive backend contract', function () {
             session.methods.filter((method) => method.endsWith('evaluate')).length;
         try {
             await bridge.start();
-            bridge.setJdvRoute(1, '/tmp/first.sock');
+            bridge.setJdvRoute(1, '/tmp/first.sock', ['grid', 'tree', 'object']);
             const r = attach();
             await until(() => r.messages.length === 2);
+            // R receives the view kinds of the listener together with its address.
             assert.deepStrictEqual(r.messages[1]?.params, {
                 revision: 1,
                 address: '/tmp/first.sock',
+                view_kinds: ['grid', 'tree', 'object'],
             });
             const before = evaluations();
             let checkedRoute = 0;
@@ -2499,7 +2552,8 @@ suite('Interactive backend contract', function () {
             await retried;
             assert.strictEqual(bridge.jdvRouteApplied(), true);
 
-            bridge.setJdvRoute(4);
+            // View kinds are not sent without the listener they belong to.
+            bridge.setJdvRoute(4, undefined, ['grid', 'tree', 'object']);
             await until(() => r.messages.length === 6);
             assert.deepStrictEqual(r.messages[5]?.params, { revision: 4 });
             r.ack(r.messages[5]);

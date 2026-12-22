@@ -25,6 +25,7 @@ import type { NotebookOutputState } from '../../interactive/notebookOutput';
 import { AssetStorageStats, exportedAssetName, readAsset } from '../../interactive/assets';
 import { resolveExecutable } from '../../interactive/executable';
 import { shellQuote } from '../../interactive/launcher';
+import { prepareNodeWebR } from '../../webr/nodeRuntime';
 import { listenLocal, localEndpoint } from '../../interactive/transport';
 import type { InteractiveManager } from '../../interactive/manager';
 import type { GlobalEnvItem, WorkspaceDataProvider } from '../../workspaceViewer';
@@ -724,10 +725,16 @@ suite('Interactive VS Code integration', function () {
         }
     });
 
-    test('missing arf offers setup, with no failed session or runtime installation', async () => {
+    test('missing native R and arf still offers webR and the native setup action', async () => {
         const config = vscode.workspace.getConfiguration('r');
         const previous = config.inspect<string>('interactive.arfPath')?.globalValue;
         const missing = path.join(root, 'missing-arf');
+        const previousR = config.inspect<string>('executablePath')?.globalValue;
+        await config.update(
+            'executablePath',
+            path.join(root, 'missing-R'),
+            vscode.ConfigurationTarget.Global,
+        );
         await config.update('interactive.arfPath', missing, vscode.ConfigurationTarget.Global);
         const entries = fs.readdirSync(root);
         const picker = sinon.stub(vscode.window, 'showQuickPick').resolves(undefined);
@@ -742,18 +749,22 @@ suite('Interactive VS Code integration', function () {
             })[];
             assert.deepStrictEqual(
                 choices.map((item) => item.value),
-                ['configure'],
+                ['webr', 'configure'],
             );
-            assert.ok(choices[0].detail?.includes(missing));
-            picker.resolves(choices[0]);
+            assert.ok(choices[1].detail?.includes(missing));
+            picker.resolves(choices[1]);
             await vscode.commands.executeCommand('r.interactive.new');
             sinon.assert.calledOnce(
                 commands.withArgs('workbench.action.openSettings', 'r.interactive.arfPath'),
             );
             sinon.assert.notCalled(input);
+            picker.resolves(choices[0]);
+            await vscode.commands.executeCommand('r.interactive.new');
+            sinon.assert.calledOnce(input);
             sinon.assert.notCalled(errors);
             assert.deepStrictEqual(fs.readdirSync(root), entries);
         } finally {
+            await config.update('executablePath', previousR, vscode.ConfigurationTarget.Global);
             commands.restore();
             picker.restore();
             input.restore();
@@ -801,9 +812,9 @@ suite('Interactive VS Code integration', function () {
             })[];
             assert.deepStrictEqual(
                 choices.map((item) => item.value),
-                ['configure'],
+                ['webr', 'configure'],
             );
-            assert.ok(choices[0].detail?.includes(missing), choices[0].detail);
+            assert.ok(choices[1].detail?.includes(missing), choices[1].detail);
         } finally {
             picker.restore();
             stubs.forEach((stub) => stub.restore());
@@ -878,9 +889,9 @@ suite('Interactive VS Code integration', function () {
             })[];
             assert.deepStrictEqual(
                 providers.map((item) => item.value),
-                ['configure'],
+                ['webr', 'configure'],
             );
-            assert.ok(providers[0].detail?.includes(missing[0]), providers[0].detail);
+            assert.ok(providers[1].detail?.includes(missing[0]), providers[1].detail);
         } finally {
             sandbox.restore();
             folders.forEach((folder) =>
@@ -915,11 +926,11 @@ suite('Interactive VS Code integration', function () {
             })[];
             assert.deepStrictEqual(
                 choices.map((item) => item.value),
-                ['arf'],
+                ['arf', 'webr'],
             );
             assert.deepStrictEqual(
                 choices.map((item) => item.label),
-                ['arf'],
+                ['arf', 'webR'],
             );
             assert.ok(choices.every((item) => item.description === undefined));
             assert.strictEqual(choices[0].detail, executable);
@@ -991,6 +1002,135 @@ suite('Interactive VS Code integration', function () {
                 previous,
                 vscode.ConfigurationTarget.Global,
             );
+        }
+    });
+    test('the webR picker runs a selection and renders a PNG without native R or arf', async () => {
+        const config = vscode.workspace.getConfiguration('r');
+        const overrides = {
+            executablePath: path.join(root, 'missing-native-R'),
+            'interactive.arfPath': path.join(root, 'missing-native-arf'),
+            'interactive.supervision': 'detached',
+        };
+        const previous = Object.keys(overrides).map(
+            (key) => [key, config.inspect<string>(key)?.globalValue] as const,
+        );
+        // Seed the same versioned cache the detached agent uses, using the installed npm assets.
+        await prepareNodeWebR(root, (directory) =>
+            fs.promises.cp(path.dirname(require.resolve('webr')), directory, { recursive: true }),
+        );
+
+        const label = 'webR picker test';
+        const sandbox = sinon.createSandbox();
+        const folder = { uri: vscode.Uri.file(root), name: label, index: 0 };
+        sandbox.stub(vscode.workspace, 'workspaceFolders').value([folder]);
+        const errors = sandbox.stub(vscode.window, 'showErrorMessage').resolves(undefined);
+        sandbox.stub(vscode.window, 'showQuickPick').callsFake((async (items: unknown) => {
+            const choices = (await items) as (vscode.QuickPickItem & { value?: string })[];
+            const selected = choices.find((item) => item.value === 'webr');
+            assert.ok(selected, 'The picker should offer webR');
+            return selected;
+        }) as never);
+        sandbox.stub(vscode.window, 'showInputBox').resolves(label);
+        let manifest: SessionManifest | undefined;
+        try {
+            for (const [key, value] of Object.entries(overrides)) {
+                await config.update(key, value, vscode.ConfigurationTarget.Global);
+            }
+            await vscode.commands.executeCommand('r.interactive.new');
+            const manager = interactiveManager();
+            manager.refresh();
+            manifest = manager.getChildren().find((item) => item.label === label);
+            assert.ok(manifest, JSON.stringify(errors.args));
+            assert.strictEqual(manifest.provider, 'webr');
+            assert.strictEqual(manifest.supervision, 'detached');
+            const saved = JSON.parse(
+                fs.readFileSync(path.join(root, manifest.id, 'config.json'), 'utf8'),
+            ) as AgentConfig;
+            assert.strictEqual(saved.jdvStartup, undefined);
+            const { views } = manager as unknown as { views: Map<string, { client: AgentClient }> };
+            const view = views.get(`${manifest.id}:${manifest.generation}`);
+            assert.ok(view);
+            const requests = sandbox.spy(view.client, 'request');
+            assert.ok(await view.client.claim());
+            const claim = requests.withArgs('claim').firstCall;
+            assert.strictEqual(claim.args[1]?.jdvAddress, undefined);
+            const notebook = vscode.workspace.notebookDocuments.find(
+                (doc) => doc.metadata.rSessionId === manifest?.id,
+            );
+            assert.ok(notebook, JSON.stringify(errors.args));
+
+            const code = 'value <- 6 * 7\ncat("webR result", value, "\\n")\nplot(1:3)';
+            const document = await vscode.workspace.openTextDocument({
+                content: code,
+                language: 'r',
+            });
+            // Run Selection reads the focused editor. Earlier tests can leave a
+            // split layout where column one is visible but the Interactive input owns focus.
+            const editor = await vscode.window.showTextDocument(document, {
+                viewColumn: vscode.ViewColumn.Active,
+                preserveFocus: false,
+                preview: false,
+            });
+            editor.selection = new vscode.Selection(
+                document.positionAt(0),
+                document.positionAt(code.length),
+            );
+            await until(
+                () =>
+                    vscode.window.activeTextEditor === editor &&
+                    document.getText(editor.selection) === code,
+                'Run Selection needs the source editor and its full selection',
+            );
+            await vscode.commands.executeCommand('r.runSelection');
+            await until(() =>
+                notebook
+                    .getCells()
+                    .some(
+                        (cell) =>
+                            cell.document.getText().includes('plot(1:3)') &&
+                            cell.executionSummary?.success === true,
+                    ),
+            );
+            const cell = notebook
+                .getCells()
+                .find((item) => item.document.getText().includes('plot(1:3)'));
+            assert.ok(cell);
+            const items = cell.outputs.flatMap((output) => output.items);
+            assert.ok(
+                items.some(
+                    (item) =>
+                        item.mime.includes('stdout') &&
+                        Buffer.from(item.data).toString().includes('webR result 42'),
+                ),
+            );
+            const png = items.find((item) => item.mime === 'image/png');
+            const rich = items.find((item) => item.mime === DISPLAY_MIME);
+            assert.ok(png && rich);
+            const plot = JSON.parse(Buffer.from(rich.data).toString()) as {
+                kind: string;
+                imageData: string;
+            };
+            assert.strictEqual(plot.kind, 'plot');
+            assert.strictEqual(plot.imageData, Buffer.from(png.data).toString('base64'));
+            assert.strictEqual(
+                Buffer.from(png.data).subarray(0, 8).toString('hex'),
+                '89504e470d0a1a0a',
+            );
+        } finally {
+            try {
+                if (manifest) {
+                    sandbox
+                        .stub(vscode.window, 'showWarningMessage')
+                        .resolves('Stop Session' as never);
+                    await vscode.commands.executeCommand('r.interactive.stop', manifest);
+                    await vscode.commands.executeCommand('r.interactive.detach', manifest);
+                }
+            } finally {
+                sandbox.restore();
+                for (const [key, value] of previous) {
+                    await config.update(key, value, vscode.ConfigurationTarget.Global);
+                }
+            }
         }
     });
     test('missing explicit tmux reports a recovery setting before installing or creating a session', async function () {
@@ -1427,7 +1567,8 @@ suite('Interactive VS Code integration', function () {
         await new Promise<void>((resolve) => setImmediate(resolve));
         const refreshed: string[] = [];
         const update = controller.updateNotebookAffinity.bind(controller);
-        const affinity = sinon
+        const sandbox = sinon.createSandbox();
+        const affinity = sandbox
             .stub(controller, 'updateNotebookAffinity')
             .callsFake((notebook, value) => {
                 assert.strictEqual(notebook.metadata.rSessionId, manifest.id);
@@ -1448,17 +1589,22 @@ suite('Interactive VS Code integration', function () {
                 [],
                 'Presentation refresh must not deselect the execution kernel',
             );
+            // The kernel description includes the session age in whole minutes.
+            // Render once at a fixed time and drain its pending affinity notification.
+            const now = Date.now();
+            sandbox.stub(Date, 'now').returns(now);
+            const status = interactiveManager() as unknown as { updateStatus(): void };
+            status.updateStatus();
+            await new Promise<void>((resolve) => setImmediate(resolve));
             affinity.resetHistory();
             // Repeated unchanged status updates must not continually rebuild the picker.
-            const manager = interactiveManager();
-            const status = manager as unknown as { updateStatus(): void };
             status.updateStatus();
             status.updateStatus();
             await new Promise<void>((resolve) => setImmediate(resolve));
             sinon.assert.notCalled(affinity);
         } finally {
             listener.dispose();
-            affinity.restore();
+            sandbox.restore();
         }
     });
 
@@ -2268,6 +2414,9 @@ suite('Interactive VS Code integration', function () {
                     );
                     const end = document.positionAt(document.getText().length);
                     editor.selection = new vscode.Selection(end, end);
+                    // The type command targets keyboard focus, which may have moved
+                    // while the client registered its formatting provider.
+                    await vscode.commands.executeCommand('interactive.input.focus');
                     await vscode.commands.executeCommand('type', { text: ch });
                     await until(
                         () => document.getText() === expected,
@@ -3119,6 +3268,19 @@ cat("\n")`;
         }
     });
 
+    async function focusInteractiveInput(notebook: vscode.NotebookDocument): Promise<void> {
+        const { inputUri } = await vscode.commands.executeCommand<{ inputUri: vscode.Uri }>(
+            'interactive.open',
+            { preserveFocus: false },
+            notebook.uri,
+        );
+        await vscode.commands.executeCommand('interactive.input.focus');
+        await until(
+            () => vscode.window.activeTextEditor?.document.uri.toString() === inputUri.toString(),
+            `Expected focus on the Interactive input for ${notebook.uri.toString()}`,
+        );
+    }
+
     test('New Persistent Interactive Session focuses its own input and preserves the previous session draft', async function () {
         if (process.platform === 'win32') {
             this.skip();
@@ -3132,17 +3294,7 @@ cat("\n")`;
             (doc) => doc.metadata.rSessionId === manifests[0].id,
         );
         assert.ok(original);
-        const originalResult = await vscode.commands.executeCommand<{ inputUri: vscode.Uri }>(
-            'interactive.open',
-            { preserveFocus: false },
-            original.uri,
-        );
-        await vscode.commands.executeCommand('interactive.input.focus');
-        await until(
-            () =>
-                vscode.window.activeTextEditor?.document.uri.toString() ===
-                originalResult.inputUri.toString(),
-        );
+        await focusInteractiveInput(original);
         const originalInput = vscode.window.activeTextEditor?.document;
         assert.strictEqual(originalInput?.uri.scheme, 'vscode-interactive-input');
         assert.ok(originalInput);
@@ -3361,27 +3513,31 @@ cat("\n")`;
     }
 
     test('exports R-formatted numeric labels to HTML and retains raw numbers in saved notebooks', async () => {
+        await vscode.commands.executeCommand('r.interactive.open', manifests[0]);
         const notebook = vscode.workspace.notebookDocuments.find(
             (doc) => doc.metadata.rSessionId === manifests[0].id,
         );
         assert.ok(notebook);
+        // Run Selection follows the focused document's binding, which can still
+        // belong to another session after r.interactive.open preserves focus.
+        await focusInteractiveInput(notebook);
+        const index = notebook.cellCount;
+        const submitted = await vscode.commands.executeCommand(
+            'r.runSelection',
+            'options(digits=7, scipen=0); data.frame(price_per_carat=c(326/0.23, 326/0.21, 1400))',
+        );
+        assert.strictEqual(submitted, true);
+        await until(
+            () =>
+                notebook.cellCount > index &&
+                notebook.cellAt(index).executionSummary?.success === true,
+        );
         const errors = sinon.stub(vscode.window, 'showErrorMessage').resolves(undefined);
         const saved = sinon.stub(vscode.window, 'showSaveDialog');
         const format = sinon
             .stub(vscode.window, 'showQuickPick')
             .resolves({ label: 'HTML report', format: 'html' } as vscode.QuickPickItem);
         try {
-            await vscode.commands.executeCommand('r.interactive.open', manifests[0]);
-            const index = notebook.cellCount;
-            await vscode.commands.executeCommand(
-                'r.runSelection',
-                'options(digits=7, scipen=0); data.frame(price_per_carat=c(326/0.23, 326/0.21, 1400))',
-            );
-            await until(
-                () =>
-                    notebook.cellCount > index &&
-                    notebook.cellAt(index).executionSummary?.success === true,
-            );
             const htmlFile = path.join(root, 'numeric.html');
             saved.resolves(vscode.Uri.file(htmlFile));
             await vscode.commands.executeCommand('r.interactive.export', notebook.uri);

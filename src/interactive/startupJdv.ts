@@ -118,6 +118,9 @@ export async function launchWithStartupJdv(
     context: vscode.ExtensionContext,
     log: (text: string) => void,
 ) {
+    if (config.provider === 'webr') {
+        return launchAgent(config, agent, node, log);
+    }
     const libraryHelper = context.asAbsolutePath('R/tool-library.R');
     const toolRoot = context.globalStorageUri.fsPath;
     const minimumVersion = TOOL_MINIMUM_VERSIONS.jdv;

@@ -82,6 +82,33 @@ Interactive session. Run the source/bootstrap checks with
 `pnpm run test:sess-source`, or just the base-R identity checks with
 `pnpm run test:sess-identity`.
 
+## Testing the webR language service
+
+After compiling the extension, set `VSCR_ACTIVATION_CASES=webr-language` and run
+`pnpm run test:activation` to exercise explicit webR selection in an isolated
+VS Code profile. This case sets an invalid native R path to verify that
+`r.lsp.runtime` set to `webR` bypasses native discovery. It downloads the
+pinned webR assets. It checks Outline and Go to Definition across two unsaved R
+documents, then edits a declaration and checks the new symbol.
+
+## Testing VS Code for the Web
+
+Run `pnpm run test:web` for the headless Chromium suite. The test runner downloads VS Code for the Web, the R syntax extension, and Playwright's Chromium. The first R session fetches the pinned webR assets and package library over HTTPS. Linux CI images also need the Playwright browser system dependencies. To provision Chromium and its system dependencies explicitly for the tested runner, run `pnpm dlx playwright@1.65.1 install --with-deps chromium` before the suite.
+
+The suite opens virtual and unsaved documents, runs editor commands, transfers files, exercises cancellation on a cross-origin isolated workbench, and reopens a saved Interactive transcript. Manually testing a browser development extension on `vscode.dev` can prompt for notebook trust when opening a notebook for the first time.
+
+### Releasing the webR language service
+
+The VSIX bundles `src/webr/resources/languageserver.tgz`, a complete R package
+for webR 0.6.1 / R 4.6.0. The package exports `languageserver::run_embedded()`
+and includes the matching compiled parser. Record the upstream Git commit in
+`sourceRevision` and the archive SHA-256 in `src/webr/packages.json`. Desktop
+and browser extension hosts verify the bundled bytes before starting the server.
+
+The [rebuild instructions](scripts/webr-languageserver/README.md) cover the
+compiler, package assembly and verification. After updating the archive, run
+the open-document activation tests above.
+
 ## Testing R Interactive
 
 The [architecture and backend contract](src/interactive/README.md) live beside the implementation. User setup and behavior belong in the [R Interactive documentation page](https://reditorsupport.github.io/vscode-R/features/r-interactive).

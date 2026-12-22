@@ -35,7 +35,15 @@ export function resolveExecutable(
     };
     if (command.includes('/') || command.includes('\\')) {
         const file = path.resolve(directory, command);
-        return executable(file) ? file : undefined;
+        if (executable(file)) {
+            return file;
+        }
+        // Earlier Interactive sessions report R.home("bin")/R on Windows.
+        // Resolve the sibling executable so reconnection uses that exact R installation.
+        if (process.platform === 'win32' && !path.extname(file) && executable(file + '.exe')) {
+            return file + '.exe';
+        }
+        return undefined;
     }
     // Resolve relative PATH entries against the session's cwd, as spawn does.
     const searchPath = pathValue

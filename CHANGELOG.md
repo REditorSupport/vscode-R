@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Compatibility and upgrade notes
+
+- The VS Code data and list viewers now require jdv 0.1.2 or later.
+
+### New features
+
+- Opening a function or method from the Workspace viewer or with `View()` now shows its definition in a read-only editor. Each tab keeps a snapshot of the definition. (#2059)
+
 ## 3.6.0 - 2026-12-13
 
 ### Compatibility and upgrade notes

@@ -259,7 +259,7 @@ interactive_start <- function(config, managed = FALSE) {
     list(
       pid = Sys.getpid(),
       version = R.version.string,
-      rPath = file.path(R.home("bin"), "R"),
+      rPath = file.path(R.home("bin"), if (.Platform$OS.type == "windows") "R.exe" else "R"),
       libraryPaths = as.list(.libPaths()),
       sessionId = .session_id(),
       nativeConsole = FALSE,
@@ -432,7 +432,7 @@ interactive_execute <- function(id, code, source = NULL, jdv_revision = NULL) {
     if (!is.list(routine) || !routine$name %in% c("C_par", "C_layout")) {
       break
     }
-    commands <- head(commands, -1L)
+    commands <- utils::head(commands, -1L)
   }
   if (!length(commands) || identical(commands, .sess_env$interactive_last_plot)) {
     return()

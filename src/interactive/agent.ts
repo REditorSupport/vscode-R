@@ -61,11 +61,13 @@ export class SessionAgent {
     private lease?: {
         client: string;
         until: number;
-        jdv?: { socket: net.Socket; address: string };
+        jdv?: { socket: net.Socket; address: string; viewKinds?: string[] };
     };
     private leaseRevision = 0;
     private leaseTimer?: NodeJS.Timeout;
     private manifest: SessionManifest;
+    // Retain the last successful write only while the backend is starting.
+    private startupManifest: string | undefined = '';
     private backend: SessionBackend;
     private unsubscribe: () => void;
     private servers: net.Server[] = [];
@@ -233,7 +235,10 @@ export class SessionAgent {
                 throw new Error('Agent stopped during startup');
             }
             Object.assign(this.manifest.capabilities, this.backend.capabilities);
-            this.saveManifest();
+            // A ready event can publish this exact manifest before start() returns.
+            if (JSON.stringify(this.manifest) !== this.startupManifest) {
+                this.saveManifest();
+            }
         } catch (error) {
             if (!this.stopped) {
                 // The editor may already have opened the control endpoint. Save the
@@ -247,6 +252,8 @@ export class SessionAgent {
             }
             await this.close();
             throw error;
+        } finally {
+            this.startupManifest = undefined;
         }
         return this.manifest;
     }
@@ -259,6 +266,9 @@ export class SessionAgent {
 
     private saveManifest(): void {
         atomicJson(path.join(this.config.storage, 'manifest.json'), this.manifest);
+        if (this.startupManifest !== undefined) {
+            this.startupManifest = JSON.stringify(this.manifest);
+        }
     }
 
     private event(
@@ -408,7 +418,7 @@ export class SessionAgent {
     private publishLease(lostClient?: string): void {
         const revision = ++this.leaseRevision;
         const jdv = this.lease?.jdv;
-        this.backend.setJdvRoute?.(revision, jdv?.address);
+        this.backend.setJdvRoute?.(revision, jdv?.address, jdv?.viewKinds);
         if (lostClient !== undefined) {
             for (const client of this.clients) {
                 if (client.authenticated && client.id === lostClient && !client.socket.destroyed) {
@@ -504,6 +514,14 @@ export class SessionAgent {
                     if (address !== undefined && (typeof address !== 'string' || !address.trim())) {
                         throw new Error('Invalid jdv listener address');
                     }
+                    const viewKinds = params.jdvViewKinds;
+                    if (
+                        viewKinds !== undefined &&
+                        (!Array.isArray(viewKinds) ||
+                            viewKinds.some((kind) => typeof kind !== 'string' || !kind))
+                    ) {
+                        throw new Error('Invalid jdv view kinds');
+                    }
                     const sameWindow = previous?.client === client.id;
                     this.lease = {
                         client: client.id,
@@ -511,7 +529,12 @@ export class SessionAgent {
                         // Helper connections can renew control without replacing the listener.
                         jdv:
                             address !== undefined
-                                ? { socket: client.socket, address }
+                                ? {
+                                      socket: client.socket,
+                                      address,
+                                      // A listener without a declaration displays only the older kinds.
+                                      viewKinds: viewKinds as string[] | undefined,
+                                  }
                                 : sameWindow
                                   ? previous.jdv
                                   : undefined,

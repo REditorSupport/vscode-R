@@ -12,7 +12,7 @@ export function isSessRequestId(id: unknown): id is string | number {
 }
 
 export type SessAttachJdv =
-    | { address: string }
+    | { address: string; view_kinds?: readonly string[] }
     | { unavailable: { code: 'listener_failed'; message: string } }
     | null;
 

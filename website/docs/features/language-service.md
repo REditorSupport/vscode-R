@@ -1,5 +1,50 @@
 # R Language Service
 
+## Language server runtime
+
+vscode-R’s webR integration is **experimental**. Its implementation and behavior
+may change substantially between releases, including when `auto` selects webR.
+
+For R and R Markdown source editors, `r.lsp.runtime` selects the workspace
+language server. On desktop, `auto` uses the configured native R installation.
+If `r.executablePath` or a legacy platform setting points to a missing executable,
+vscode-R reports the setting and skips startup. Fix or clear the setting and
+reload the window. With no configured path, vscode-R looks for system R and
+falls back to webR if discovery fails. Choose `native` to require native R or
+`webR` to use WebAssembly. Reload the window after changing this setting.
+
+With the default `r.lsp.multiServer = false`, ordinary sources share one server
+and the first workspace folder supplies its runtime preference. With
+`r.lsp.multiServer = true`, each workspace folder uses its own preference.
+If an initialized webR language worker stops, choose **Retry** to reopen the
+current documents with a new worker.
+
+**R Interactive inputs and cells follow their execution session.** An arf
+session uses a native language server with the session's R executable, working
+directory and reported library paths. A webR session uses a dedicated webR
+language worker. This also applies when the workspace setting selects the other
+runtime. For example, with `r.lsp.runtime` set to `native`, sending a selection
+from `analysis.R` to a webR session leaves the source editor on native R and the
+Interactive notebook on webR. If native R is unavailable, the webR notebook
+can still provide language features. Set `r.lsp.enabled` to `false` to disable
+the language service for both source editors and Interactive documents.
+
+The VSIX includes the Wasm languageserver package. The first webR language
+session downloads its pinned runtime, supporting packages and development R
+modules. Subsequent starts reuse cached assets. The worker analyzes
+open editor buffers locally, including unsaved changes. Cross-file navigation
+and rename cover open documents served by the same language client. Package
+completion and signatures reflect the language worker's library. Installing
+a package in an Interactive webR session changes that session's execution
+library only. Native R can additionally index closed files and use the
+project's R library.
+
+When renaming a project-level symbol with webR, review the edits in VS Code.
+The preview covers open files in the same workspace folder. Closed files can
+still contain the old name. Renaming a local variable inside a function works
+directly. Adding or removing a workspace folder updates which open buffers
+can refer to each other, including buffers with unsaved edits.
+
 The
 [R language server](https://github.com/REditorSupport/languageserver#servers-implemented)
 implements the
@@ -212,3 +257,17 @@ decoration. Hovering over the decoration brings out a color picker popup that
 can be used to adjust the referenced color.
 
 ![Document color](https://user-images.githubusercontent.com/4662568/73992222-5f832980-4989-11ea-9593-a58e97df47b5.png)
+
+## VS Code for the Web
+
+In a trusted browser workspace, opening an R or R Markdown source document
+starts the webR language server when `r.lsp.runtime` is `auto` or `webR`.
+Choosing `native` leaves ordinary browser source editors without a language
+server. Cells in a webR Interactive notebook use webR regardless of that
+workspace preference. `r.lsp.enabled` controls both.
+
+The browser language worker provides Outline, completion, hover, signature
+help and Go to Definition for open buffers, including unsaved edits. It can
+serve requests while Interactive code is running. Package-aware results use
+its own language-service library. Whole-project indexing and tools that launch
+a native executable require a workspace extension host with native R.

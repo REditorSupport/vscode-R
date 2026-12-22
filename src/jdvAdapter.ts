@@ -5,6 +5,13 @@
 
 export type JsonObject = Record<string, unknown>;
 
+/**
+ * The view kinds this host displays, declared to R with the viewer address. jdv
+ * sends a kind such as `object` only to a host that declares it, because older
+ * hosts reject a descriptor of a kind they do not know.
+ */
+export const JDV_HOST_VIEW_KINDS: readonly string[] = ['grid', 'tree', 'object'];
+
 /** Capability flags of a descriptor; parseDescriptor() fills omitted flags with false. */
 export interface JdvCapabilities {
     seek: boolean;
@@ -124,20 +131,10 @@ export function parseDescriptor(value: unknown): JdvDescriptor {
     ) {
         throw new Error('Invalid jdv view descriptor');
     }
-    // An omitted capabilities object or flag means false.
-    const supplied = value.capabilities === undefined ? {} : value.capabilities;
-    if (
-        !isObject(supplied) ||
-        CAPABILITY_NAMES.some((name) => name in supplied && typeof supplied[name] !== 'boolean')
-    ) {
-        throw new Error('Invalid jdv view descriptor capabilities');
-    }
-    const capabilities = Object.fromEntries(
-        CAPABILITY_NAMES.map((name) => [name, supplied[name] === true]),
-    );
+    const capabilities = parseCapabilities(value.capabilities);
     value.capabilities = capabilities;
     if (value.kind === 'grid') {
-        validateGridDescriptor(value, capabilities as unknown as JdvCapabilities);
+        validateGridDescriptor(value, capabilities);
     }
     const descriptor = value as unknown as JdvDescriptor;
     // `reason` is optional and may gain values; keep only a string.
@@ -151,6 +148,20 @@ export function parseDescriptor(value: unknown): JdvDescriptor {
         delete descriptor.tracking;
     }
     return descriptor;
+}
+
+/** Validate a `capabilities` object; an omitted object or flag means false. */
+function parseCapabilities(value: unknown): JdvCapabilities {
+    const supplied = value === undefined ? {} : value;
+    if (
+        !isObject(supplied) ||
+        CAPABILITY_NAMES.some((name) => name in supplied && typeof supplied[name] !== 'boolean')
+    ) {
+        throw new Error('Invalid jdv view descriptor capabilities');
+    }
+    return Object.fromEntries(
+        CAPABILITY_NAMES.map((name) => [name, supplied[name] === true]),
+    ) as unknown as JdvCapabilities;
 }
 
 function validateGridDescriptor(value: JsonObject, capabilities: JdvCapabilities): void {
@@ -223,6 +234,171 @@ export function revealsPanel(descriptor: JdvDescriptor): boolean {
 /** Whether the view accepts `view/refresh`. Sequential streams cannot be rewound. */
 export function canRefresh(descriptor: JdvDescriptor): boolean {
     return descriptor.capabilities.refresh === true && descriptor.access !== 'sequential';
+}
+
+// ---------------------------------------------------------------------------
+// Object views
+
+/** One representation of an object view. `data` is untrusted and never interpreted. */
+export interface JdvRepresentation {
+    type: string;
+    media_type: string;
+    data: unknown;
+    metadata?: { language?: string; truncated?: boolean } & JsonObject;
+}
+
+/** A `view/open` of kind `object`: a snapshot of a value, such as a function's source. */
+export interface JdvObjectDescriptor {
+    view: string;
+    generation: number;
+    kind: 'object';
+    title?: string | null;
+    /** The view this one was opened from, for a child of a tree or grid. */
+    parent?: string;
+    representations: JdvRepresentation[];
+}
+
+const REPRESENTATION_TYPE = /^[a-z0-9][a-z0-9_-]*(\.[a-z0-9][a-z0-9_-]*)+$/;
+const LANGUAGE = /^[!-~]{1,64}$/;
+/** A lowercase media type without parameters, as in RFC 6838; jdv also caps it at 255 bytes. */
+const MEDIA_TYPE = /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/;
+
+/**
+ * Validate the params of a `view/open` of kind `object`. Only `snapshot` access is
+ * defined, so any other access is rejected rather than treated as a snapshot.
+ */
+export function parseObjectDescriptor(value: unknown): JdvObjectDescriptor {
+    const invalid = (reason: string) => new Error(`Invalid jdv object descriptor: ${reason}`);
+    if (
+        !isObject(value) ||
+        value.kind !== 'object' ||
+        typeof value.view !== 'string' ||
+        value.view === '' ||
+        typeof value.generation !== 'number' ||
+        !Number.isSafeInteger(value.generation) ||
+        value.generation < 1
+    ) {
+        throw new Error('Invalid jdv view descriptor');
+    }
+    if (value.access !== 'snapshot' || value.encoding !== 'jdv-json') {
+        throw invalid('access or encoding');
+    }
+    parseCapabilities(value.capabilities);
+    if (!Array.isArray(value.representations) || value.representations.length === 0) {
+        throw invalid('representations');
+    }
+    const seen = new Set<string>();
+    let plainText = false;
+    const representations = value.representations.map((item: unknown) => {
+        if (
+            !isObject(item) ||
+            typeof item.type !== 'string' ||
+            item.type.length > 128 ||
+            !REPRESENTATION_TYPE.test(item.type) ||
+            typeof item.media_type !== 'string' ||
+            item.media_type.length > 255 ||
+            !MEDIA_TYPE.test(item.media_type) ||
+            !('data' in item)
+        ) {
+            throw invalid('representation');
+        }
+        const key = JSON.stringify([item.type, item.media_type]);
+        if (seen.has(key)) {
+            throw invalid('duplicate representation');
+        }
+        seen.add(key);
+        const metadata = item.metadata;
+        if (metadata !== undefined) {
+            if (
+                !isObject(metadata) ||
+                ('language' in metadata &&
+                    (typeof metadata.language !== 'string' || !LANGUAGE.test(metadata.language))) ||
+                ('truncated' in metadata && typeof metadata.truncated !== 'boolean')
+            ) {
+                throw invalid('representation metadata');
+            }
+        }
+        if (item.media_type === 'text/plain') {
+            if (typeof item.data !== 'string') {
+                throw invalid('text/plain data');
+            }
+            plainText = true;
+        }
+        return item as unknown as JdvRepresentation;
+    });
+    if (!plainText) {
+        throw invalid('no text/plain representation');
+    }
+    const descriptor: JdvObjectDescriptor = {
+        view: value.view,
+        generation: value.generation,
+        kind: 'object',
+        title: typeof value.title === 'string' ? value.title : null,
+        representations,
+    };
+    if (typeof value.parent === 'string') {
+        descriptor.parent = value.parent;
+    }
+    return descriptor;
+}
+
+/** What a host shows of an object view: the first representation it can display. */
+export interface ObjectViewText {
+    text: string;
+    /** The representation type, such as `jdv.source`. */
+    type: string;
+    /** `metadata.language`, a display hint only. */
+    language?: string;
+    truncated: boolean;
+}
+
+/** The first plain text representation, which is the producer's recommended default. */
+export function objectViewText(descriptor: JdvObjectDescriptor): ObjectViewText {
+    const shown = descriptor.representations.find((item) => item.media_type === 'text/plain')!;
+    return {
+        text: shown.data as string,
+        type: shown.type,
+        language: shown.metadata?.language,
+        truncated: shown.metadata?.truncated === true,
+    };
+}
+
+/** The editor language: R source is R and everything else is plain text. */
+export function objectViewLanguage(shown: ObjectViewText): 'r' | 'plaintext' {
+    return shown.type === 'jdv.source' && shown.language === 'r' ? 'r' : 'plaintext';
+}
+
+/**
+ * A file name for the editor tab: R source gets `.R` and everything else
+ * `.txt`, whatever the title ends with.
+ */
+export function objectViewFileName(title: string, shown: ObjectViewText): string {
+    // eslint-disable-next-line no-control-regex
+    const characters = Array.from(title.replace(/[\u0000-\u001f\u007f/\\:*?"<>|]/g, '_').trim());
+    let name = characters.slice(0, 100).join('');
+    if (characters.length > 100) {
+        name += '…';
+    }
+    if (!name || name === '.' || name === '..') {
+        name = 'View';
+    }
+    if (shown.truncated) {
+        name += ' (truncated)';
+    }
+    return objectViewLanguage(shown) === 'r' ? `${name}.R` : `${name}.txt`;
+}
+
+/**
+ * Whether an object view replaces an open panel with the same view id: only a
+ * newer generation from the same R connection does. View ids are not unique
+ * across connections.
+ */
+export function objectViewReplaces(
+    panel: { peer: unknown; generation: number },
+    peer: unknown,
+    generation: number,
+): boolean {
+    return panel.peer === peer && generation > panel.generation;
 }
 
 // ---------------------------------------------------------------------------
