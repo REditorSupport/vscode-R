@@ -228,7 +228,7 @@ get_workspace_data <- function(revision = NULL) {
   env <- .GlobalEnv
   all_names <- workspace_env_names(env)
 
-  objs <- lapply(all_names, function(name) {
+  describe <- function(name) {
     if (bindingIsActive(name, env)) {
       return(list(
         class = "active_binding",
@@ -298,6 +298,21 @@ get_workspace_data <- function(revision = NULL) {
       info$dim <- obj_dim
     }
     info
+  }
+  # Reading a binding forces a promise, which can fail. Keep the other variables
+  # listed, and leave out the error message: it can hold private or changing text.
+  objs <- lapply(all_names, function(name) {
+    tryCatch(
+      describe(name),
+      error = function(e) {
+        list(
+          class = "unavailable",
+          type = "unavailable",
+          str = "(unavailable)",
+          has_children = FALSE
+        )
+      }
+    )
   })
   names(objs) <- all_names
 
