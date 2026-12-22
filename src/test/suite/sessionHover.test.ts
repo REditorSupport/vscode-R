@@ -72,6 +72,26 @@ suite('Independent R session editor providers', () => {
         sinon.assert.notCalled(request);
     });
 
+    test('rejects a cross-statement path but keeps an explicit continuation', async () => {
+        const request = sandbox.spy(owner, 'requester');
+        const invalid = await open('x # end of expression\n$child@draw');
+        assert.strictEqual(await hover.provideHover(invalid, new vscode.Position(1, 9)), null);
+        sinon.assert.notCalled(request);
+        const valid = await open('x$ # continuation\nchild@draw');
+        const result = await hover.provideHover(valid, new vscode.Position(1, 8));
+        assert.ok(result);
+        sinon.assert.calledOnceWithExactly(request, {
+            method: 'hover',
+            params: { expr: 'x$child@draw' },
+        });
+    });
+
+    test('skips session lookup for an oversized hover region', async () => {
+        const document = await open('#' + 'x'.repeat(200000) + '\ndraw');
+        assert.strictEqual(await hover.provideHover(document, new vscode.Position(1, 1)), null);
+        sinon.assert.notCalled(session.sessionForDocument as sinon.SinonStub);
+    });
+
     test('drops an inspected summary when its workspace revision changes', async () => {
         owner.requester = () => {
             owner.workspaceData.revision = 2;
