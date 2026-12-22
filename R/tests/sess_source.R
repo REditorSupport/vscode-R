@@ -360,6 +360,8 @@ local({
     list(c(P3M = "https://p", CRAN = "https://c"), c(P3M = "https://p", CRAN = "https://c")),
     list(c("https://a", "https://b"), c("https://a", "https://b")),
     list(list(P3M = "https://p", CRAN = "https://c"), c(P3M = "https://p", CRAN = "https://c")),
+    list(list(CRAN = "https://c", extra = NA), c(CRAN = "https://c")),
+    list(list(CRAN = NA), c(CRAN = cloud)),
     # An unset CRAN mirror still provides the dependencies.
     list(c(extra = "https://e", CRAN = "@CRAN@"), c(extra = "https://e", CRAN = cloud)),
     list(c("@CRAN@", "https://b"), c(cloud, "https://b")),

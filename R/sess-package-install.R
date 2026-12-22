@@ -14,7 +14,7 @@ sess_install_command <- function(package, library) {
 sess_resolve_repositories <- function(repos) {
   cloud <- "https://cloud.r-project.org"
   if (is.list(repos)) {
-    repos <- vapply(repos, identity, "")
+    repos <- vapply(repos, function(repo) if (identical(repo, NA)) NA_character_ else repo, "")
   }
   primary <- match("CRAN", names(repos), nomatch = 1L)
   if (length(repos) && repos[[primary]] %in% "@CRAN@") {
