@@ -17,6 +17,7 @@ body.light #result { background:#dcf0e4; }
 <section><h2>Numeric precision</h2><div id="numeric"></div></section>
 <section><h2>Large dataset preview</h2><div id="large"></div></section>
 <section><h2>Data preview</h2><div id="table"></div></section>
+<section><h2>List preview</h2><div id="list"></div></section>
 <section><h2>Plot export</h2><div id="plot"></div></section>
 <section><h2>Saved table</h2><div id="offline"></div></section>
 <section><h2>Saved plot</h2><div id="offline-plot"></div></section>
@@ -46,7 +47,61 @@ const loaded = img => new Promise((resolve,reject) => {
  img.addEventListener('load',()=>{ clearTimeout(timeout); resolve(); },{ once:true });
  img.addEventListener('error',()=>{ clearTimeout(timeout); reject(new Error('Plot load failed')); },{ once:true });
 });
+const until = async predicate => {
+ const deadline=Date.now()+5000;
+ while (!predicate()) { if (Date.now()>deadline) throw new Error('Renderer update timed out'); await new Promise(resolve=>setTimeout(resolve,10)); }
+};
 try {
+ const listHost = document.querySelector('#list');
+ const listData = {kind:'list',displayId:'list',generation:'r1',navigation:{title:'List',path:[],breadcrumbs:[{label:'List',path:[]}]},
+   children:[{label:'$ nested',str:'List of 1',index:1,viewable:true,has_children:true},{label:'[[2]]',str:'chr "<tag> λ"',index:2,viewable:true}],next_start:501,
+   printedText:'$nested\n$nested$value\n[1] 1 2\n\n[[2]]\n[1] "<tag> λ"\n'};
+ render('list',listData,listHost);
+ check(listHost.querySelectorAll('.item').length===2 && listHost.querySelector('.str').textContent==='List of 1','List preview must use saved rows');
+ check(control(listHost,'Open list viewer').textContent.includes('List viewer'),'List viewer action must be below the tree');
+ const nested = listHost.querySelector('details'); nested.open=true;
+ await new Promise(resolve=>setTimeout(resolve,0));
+ const expansion = messages.at(-1);
+ check(expansion.action==='listPage' && expansion.path.join(',')==='1','List expansion must load only the selected branch');
+ reply(expansion,{result:{children:[{label:'$ value',str:'num [1:2] 1 ...',index:1,viewable:true}],next_start:null}});
+ check(nested.querySelector('.children .item').textContent.includes('$ value'),'Expanded rows must render the live response');
+ control(listHost,'View $ nested').click(); const navigate=messages.at(-1);
+ check(navigate.action==='listItem' && navigate.index===1,'View must navigate the retained root');
+ reply(navigate,{result:{navigation:{title:'List$nested',path:[1],breadcrumbs:[{label:'List',path:[]},{label:'nested',path:[1]}]}}});
+ reply(messages.at(-1),{result:{children:[{label:'$ value',str:'num [1:2] 1 ...',index:1}],next_start:null}});
+ control(listHost,'Back').click(); const backRequest=messages.at(-1);
+ reply(backRequest,{result:{navigation:listData.navigation}});
+ check(listHost.querySelector('details')===nested && nested.open,'Back must retain expanded list rows');
+ listHost.querySelector('.list > div > .load-more').click(); const more=messages.at(-1);
+ check(more.action==='listPage' && more.start===501,'Load more must request the next list page');
+ reply(more,{error:'Temporary failure'});
+ check(listHost.querySelector('.list > div > .load-more').textContent==='Retry','List pages must offer retry after errors');
+ listHost.querySelector('.list > div > .load-more').click(); reply(messages.at(-1),{result:{children:[],next_start:null}});
+ control(listHost,'Open list viewer').click();
+ check(messages.at(-1).action==='list' && messages.at(-1).path.length===0,'Expanded viewer must open the current path');
+ control(listHost,'View $ nested').click();
+ reply(messages.at(-1),{result:{navigation:{title:'List$nested',path:[1],breadcrumbs:[{label:'List',path:[]},{label:'nested',path:[1]}]}}});
+ control(listHost,'Reset list view').click(); const resetRequest=messages.at(-1);
+ check(resetRequest.action==='listNavigate' && resetRequest.path.length===0,'Reset must navigate directly to the initial list');
+ reply(resetRequest,{result:{navigation:listData.navigation}});
+ check(listHost.querySelectorAll('.item').length===2 && !listHost.querySelector('details').open && control(listHost,'Back').disabled,'Reset must restore saved rows, collapse the tree and clear history');
+ control(listHost,'Show R printed output').click();
+ check(listHost.querySelector('[data-list]').hidden && listHost.querySelector('[data-printed]').textContent===listData.printedText,'List Text must preserve exact R printing');
+ render('list-replaced',{...listData,connected:false},listHost);
+ check(control(listHost,'Reset list view').disabled,'Offline reset must not query the session');
+ check(!listHost.querySelector('[data-printed]').hidden && control(listHost,'Open list viewer').disabled,'List choices must survive replacement and offline controls must disable');
+ control(listHost,'Show list preview').click();
+ check(!listHost.querySelector('[data-list]').hidden && listHost.querySelectorAll('.item').length===2,'Saved lists must allow local preview switching');
+ const offlineCount=messages.length;
+ listHost.querySelector('details').open=true; await new Promise(resolve=>setTimeout(resolve,0));
+ check(messages.length===offlineCount && !listHost.querySelector('details').open,'Offline expansion must avoid live requests');
+ render('list-archived',{...listData,archived:true},listHost);
+ control(listHost,'Show R printed output').click();
+ check(!listHost.querySelector('[data-printed]').hidden && control(listHost,'Open list viewer').disabled,'Archived list text must remain available');
+ render('list-stopped',{...listData,running:false},listHost);
+ control(listHost,'Show list preview').click();
+ check(!listHost.querySelector('[data-list]').hidden && control(listHost,'Open list viewer').disabled,'Stopped lists must retain saved previews');
+ render('list',listData,listHost);
  const numeric = document.querySelector('#numeric');
  const numericData = { kind:'table', columns:[{ field:'0',headerName:'Row' },{ field:'1',headerName:'price_per_carat' },{ field:'2',headerName:'Integer64 ID',type:'bigintColumn' }],
    rows:[{ '0':1,'1':326/0.23,'2':'9007199254740993' },{ '0':2,'1':326/0.21,'2':'9007199254740994' },{ '0':3,'1':1400,'2':'9007199254740995' }],
@@ -105,16 +160,13 @@ try {
  check(!printedHost.querySelector('[data-table]').hidden && control(printedHost,'Show R printed output').disabled && control(printedHost,'Show R printed output').title.includes('current extension'),'Legacy tables must explain unavailable printed snapshots');
  printedHost.remove();
  const largeHost = document.createElement('div'); document.body.append(largeHost);
- const largeData = { ...printedData,displayId:'large-table',totalRows:40,sourceRows:832976871,fullViewId:'full-table' };
+ const largeData = { ...printedData,displayId:'large-table',totalRows:832976871,sourceRows:832976871,handleId:'full-table',printedScope:'Snapshot: first 1,000 of 832,976,871 rows' };
  render('large',largeData,largeHost);
  check(largeHost.querySelector('[data-status]').textContent==='Rows 1–20 of 832,976,871 · Saved preview','Large tables must distinguish saved rows while presenting the full browsable row count');
  check(control(largeHost,'Open data viewer').title.includes('without copying') && control(largeHost,'Open data viewer').title.includes('Reference edits'),'Full-table controls must explain live reference semantics');
  control(largeHost,'Next page').click();
- reply(messages.at(-1),{ result:{ rows:rows(20,20),totalRows:40 } });
- check(!control(largeHost,'Next page').disabled && largeHost.querySelector('[data-status]').textContent.includes('832,976,871'),'Snapshot boundary must allow continuing through the full table');
- control(largeHost,'Next page').click();
- check(messages.at(-1).start===40 && messages.at(-1).live && messages.at(-1).refresh,'Crossing the snapshot boundary must initialize the full-data handle');
- reply(messages.at(-1),{result:{rows:rows(40,20),totalRows:832976871,startRow:40,live:true}});
+ check(messages.at(-1).start===20 && messages.at(-1).live,'Paging beyond the saved preview must query live data');
+ reply(messages.at(-1),{result:{rows:rows(20,20),totalRows:832976871,startRow:20,live:true}});
  check(largeHost.querySelector('[data-status]').textContent.includes('Live data'),'Dynamically fetched rows must be identified as live data');
  control(largeHost,'Last page').click(); let largeRequest=messages.at(-1);
  check(largeRequest.start===832976860 && largeRequest.size===20,'Last page must address the full table, including its partial final page');
@@ -215,7 +267,7 @@ try {
  const initialReady=plot.querySelector('img').complete && plot.querySelector('img').naturalWidth>0;
  save.click();
  let saveRequest=messages.at(-1);
- check(saveRequest.action==='saveAs' && saveRequest.pngReady===initialReady,'Save must request native formats and offer PNG only when the image is loaded');
+ check(saveRequest.action==='saveAs' && (!saveRequest.pngReady || initialReady),'Save must request native formats and offer PNG only when the image is loaded');
  check(save.disabled && !plot.querySelector('[role=menu]'),'Only one native picker may be pending per output');
  check(plot.getBoundingClientRect().height===initialHeight && window.scrollY===initialScroll,'Opening Save must preserve output height and scroll position');
  reply(saveRequest,{ result:'svg' });
@@ -263,28 +315,28 @@ try {
  check(messages.at(-1).action==='plotPage' && messages.at(-1).selectedPlot==='page1','Navigation must persist the selected page');
  check(control(gallery,'Previous plot').disabled && !control(gallery,'Next plot').disabled,'Plot boundaries must disable the corresponding arrow');
  check(gallery.getBoundingClientRect().height===galleryHeight,'Changing same-sized pages must not collapse the output while loading');
- await loaded(gallery.querySelector('img'));
+ await until(()=>gallery.querySelector('img').src.endsWith(pages[0].svgData));
  control(gallery,'Open plot').click(); check(messages.at(-1).displayId==='page1','Open must target the selected page');
  control(gallery,'Fit R device to cell width').click(); check(messages.at(-1).displayId==='page1' && messages.at(-1).generation==='gallery-generation','Fit must target the selected page and process');
  control(gallery,'Save plot as').click(); const gallerySave=messages.at(-1);
  check(gallerySave.displayId==='page1' && control(gallery,'Next plot').disabled,'Pending Save must freeze navigation to preserve image identity');
  reply(gallerySave,{ result:'png' });
  check(messages.at(-1).action==='savePng' && messages.at(-1).displayId==='page1' && !control(gallery,'Next plot').disabled,'Save must export the selected page and restore navigation');
- render('gallery-updated',{ ...galleryData,pages:[...pages,{ ...plotData,displayId:'page3' }] },gallery);
+ render('gallery',{ ...galleryData,pages:[...pages,{ ...plotData,displayId:'page3' }] },gallery);
  await loaded(gallery.querySelector('img'));
  check(gallery.querySelector('[data-plot-page]').textContent==='Plot 1 of 3','New frames must not reset a user-selected page');
- render('gallery-offline',{ ...galleryData,connected:false },gallery); await loaded(gallery.querySelector('img'));
+ render('gallery',{ ...galleryData,connected:false },gallery); await loaded(gallery.querySelector('img'));
  control(gallery,'Next plot').click(); await loaded(gallery.querySelector('img'));
  check(gallery.querySelector('[data-plot-page]').textContent==='Plot 2 of 2' && control(gallery,'Save plot as').disabled,'Saved galleries must remain locally pageable');
- render('gallery-stopped',{ ...galleryData,running:false },gallery);
+ render('gallery',{ ...galleryData,running:false },gallery);
  control(gallery,'Previous plot').click();
  check(gallery.querySelector('[data-plot-page]').textContent==='Plot 1 of 2' && control(gallery,'Fit R device to cell width').disabled && !control(gallery,'Save plot as').disabled,'Stopped galleries must support navigation and export but not device resize');
- render('static-image',{ kind:'plot',displayId:'static-image',mime:'image/svg+xml',imageData:plotData.svgData,resizable:false },gallery);
+ render('gallery',{ kind:'plot',displayId:'static-image',mime:'image/svg+xml',imageData:plotData.svgData,resizable:false },gallery);
  await loaded(gallery.querySelector('img'));
  check(getComputedStyle(control(gallery,'Fit R device to cell width')).display==='none' && !control(gallery,'Save plot as').disabled,'Standard graphics images must be viewable and exportable without offering resize');
- renderer.disposeOutputItem('static-image'); gallery.remove();
+ renderer.disposeOutputItem('gallery'); gallery.remove();
  const temporary=document.createElement('div'); document.body.append(temporary);
- render('temporary',plotData,temporary);
+ render('temporary',{...plotData,displayId:'replacement'},temporary);
  const oldTrigger=control(temporary,'Save plot as'); oldTrigger.click(); const oldRequest=messages.at(-1);
  render('temporary',plotData,temporary);
  const beforeStale=messages.length; reply(oldRequest,{ result:'svg' }); oldTrigger.click();
@@ -293,6 +345,42 @@ try {
  renderer.disposeOutputItem('temporary'); reply(disposedRequest,{ result:'svg' });
  check(messages.at(-1)===disposedRequest,'Disposing output must discard pending format replies');
  temporary.remove();
+ // Hold actual browser image loads to model a slow asset tunnel. There should
+ // be only one outstanding request plus the newest queued snapshot.
+ const slow=document.createElement('div'); document.body.append(slow);
+ render('slow',plotData,slow); await loaded(slow.querySelector('img')); await new Promise(resolve=>setTimeout(resolve,0));
+ const firstImage=slow.querySelector('img'), firstToolbar=slow.querySelector('.r-interactive-toolbar');
+ const firstHeight=slow.getBoundingClientRect().height;
+ const create=document.createElement.bind(document), source=Object.getOwnPropertyDescriptor(HTMLImageElement.prototype,'src');
+ const downloads=[];
+ document.createElement=(tag,...args)=>{
+   const node=create(tag,...args);
+   if (tag==='img') Object.defineProperty(node,'src',{get(){return source.get.call(this);},set(value){downloads.push({node,value,finish:()=>source.set.call(node,value)});}});
+   return node;
+ };
+ try {
+   const frame=n=>({...plotData,svgData:btoa(String.fromCharCode(...new TextEncoder().encode(svg.replace('retained SVG',`panel ${n}`))))});
+   render('slow',frame(2),slow);
+   for(let n=3;n<=8;n++) render('slow',frame(n),slow);
+   check(slow.querySelector('img')===firstImage && firstImage.isConnected,'Incoming frames must retain the displayed plot while loading');
+   check(slow.querySelector('.r-interactive-toolbar')===firstToolbar && slow.getBoundingClientRect().height===firstHeight,'Live updates must retain the toolbar and output dimensions');
+   check(downloads.length===1,`Slow loading must not start a request for every intermediate frame (received ${downloads.length})`);
+   control(slow,'Save plot as').click(); check(!messages.at(-1).pngReady,'PNG must not export an older snapshot under the new frame identity');
+   reply(messages.at(-1),{result:undefined});
+   downloads[0].finish(); await until(()=>downloads.length===2);
+   check(slow.querySelector('img')===firstImage && downloads[1].value.endsWith(frame(8).svgData),'After a slow load, only the newest pending frame should be requested');
+   downloads[1].finish(); await until(()=>slow.querySelector('img')===downloads[1].node);
+   check(slow.querySelector('img').naturalWidth===640,'The final frame must become visible after loading');
+   render('slow',frame(8),slow); check(downloads.length===2,'Unchanged final output must not load again');
+   render('slow',{...frame(8),url:'http://127.0.0.1:1/unavailable.svg'},slow);
+   check(downloads.length===2,'Embedded SVG must avoid a second request through a failing asset tunnel');
+   render('slow',{...plotData,svgData:undefined,url:'data:image/svg+xml;base64,invalid'},slow);
+   const failed=downloads.at(-1); failed.finish(); await until(()=>slow.querySelector('[data-status]').textContent.includes('Could not load'));
+   check(slow.querySelector('img')===downloads[1].node,'A failed replacement must retain the last displayed image');
+   render('slow',frame(9),slow); const disposed=downloads.at(-1);
+   renderer.disposeOutputItem('slow'); disposed.finish(); await new Promise(resolve=>setTimeout(resolve,30));
+   check(slow.querySelector('img')===downloads[1].node,'Disposed image loads must not replace the output');
+ } finally { document.createElement=create; renderer.disposeOutputItem('slow'); slow.remove(); }
  const broken=document.createElement('div'); document.body.append(broken);
  render('broken',{ kind:'plot',svgData:'invalid' },broken);
  await new Promise(resolve=>broken.querySelector('img').addEventListener('error',resolve,{ once:true }));
@@ -304,6 +392,7 @@ try {
  renderer.disposeOutputItem();
  // Restore usable examples for manual pointer, Tab/Shift+Tab, and visual checks.
  render('plot',galleryData,plot);
+ render('list',listData,listHost);
  render('table',printedData,table);
  render('large-demo',{ ...largeData,displayId:'large-demo',totalRows:1000 },document.querySelector('#large'));
  document.querySelector('#result').scrollIntoView();

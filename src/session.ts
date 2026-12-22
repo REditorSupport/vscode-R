@@ -1,6 +1,16 @@
 'use strict';
 
-import * as fs from 'fs-extra';
+import {
+    SESS_PROTOCOL_VERSION,
+    type SessAttachJdv,
+    acknowledgeSessAttach,
+    isSessRequestId,
+    rejectSessAttach,
+} from './sessProtocol';
+import { isDeepStrictEqual } from 'node:util';
+import * as fs from 'node:fs';
+import * as fsp from 'node:fs/promises';
+import { pathExists, readJson } from './fileSystem';
 import * as path from 'path';
 import * as os from 'os';
 import * as net from 'net';
@@ -9,19 +19,71 @@ import * as vscode from 'vscode';
 import { commands, Uri, ViewColumn, Webview, window, env } from 'vscode';
 
 import { restartRTerminal } from './rTerminal';
-import { config, readContent, setContext, UriIcon } from './util';
+import { config, readContent, readSessSourceRevision, setContext } from './util';
 import * as rTerminal from './rTerminal';
 import { getProcessAncestors } from './processTree';
+import { TerminalSessionRegistry } from './terminalSessionRegistry';
+import { TerminalStartupMonitor } from './terminalStartupMonitor';
+import { SessionProcessMonitor } from './sessionProcessMonitor';
+import { sessionProcessIdentity } from './sessionIdentity';
+import type { ProviderKind } from './interactive/protocol';
+import { NativeTerminalPidWaitRegistry } from './nativeTerminalPidWait';
+import { WorkspaceRefreshScheduler } from './workspaceRefresh';
+import {
+    NativeRpcConnection,
+    NativeRpcFrames,
+    RpcRequestOptions,
+    withRpcCancellation,
+} from './nativeRpc';
 import { purgeAddinPickerItems, RSEditOperation, RSRange } from './rstudioapi';
 
-import { extensionContext, rWorkspace, globalRHelp, globalPlotManager, sessionStatusBarItem, enableSessionWatcher } from './extension';
+import {
+    extensionContext,
+    rWorkspace,
+    globalRHelp,
+    globalPlotManager,
+    sessionStatusBarItem,
+    enableSessionWatcher,
+} from './extension';
 import { resolveBackend, jgdEnabled, CommonPlotManager } from './plotViewer';
-import type { RSessionConnectionInfo } from './api';
+import type {
+    RExternalTerminalIntegration,
+    RSessionActivationOptions,
+    RSessionConnectionChange,
+    RSessionConnectionInfo,
+    RSessionPreparation,
+    RSessionPreparationOptions,
+    RSessionReference,
+} from './api';
 
 import { showWebView } from './webViewer';
-import { getListViewerScript, ListViewNavigation } from './listViewer';
+import { getListViewerScript, listViewerStyle, ListViewNavigation } from './listViewer';
 import { getDataViewerScript, getDataViewerStyle, getDataViewerToolbarHtml } from './dataViewer';
-import { getDataViewerColumnPanelHtml, getDataViewerColumnPanelScript, getDataViewerColumnPanelStyle } from './dataViewerColumnPanel';
+import { applyJdvRowCount, disposeJdvHost, getJdvAddress } from './jdvViewer';
+import { getFollowScript } from './viewerFollow';
+import type { JdvTracking } from './jdvAdapter';
+import {
+    getDataViewerColumnPanelHtml,
+    getDataViewerColumnPanelScript,
+    getDataViewerColumnPanelStyle,
+} from './dataViewerColumnPanel';
+import {
+    createViewerSessionContext,
+    formatSessionLabel,
+    getViewerSessionScript,
+    ViewerSessionContext,
+    ViewerSessionSource,
+} from './viewerSession';
+import { SessConsentChoice, SessConsentService } from './sessConsent';
+import { ToolConsentService } from './toolConsent';
+import { TOOL_MINIMUM_VERSIONS } from './toolVersions';
+import { createToolConsentService } from './toolConsentAdapter';
+import {
+    assessTerminalStartup,
+    parseTerminalStartupRecord,
+    TerminalStartupRecord,
+    TerminalStartupStatus,
+} from './terminalStartup';
 
 export interface SessionInfo {
     version: string;
@@ -33,35 +95,61 @@ export interface GlobalEnv {
     [key: string]: {
         class: string[] | string;
         type: string;
-        length: number;
+        length?: number;
         str: string;
-        dim?: number[],
-        names?: string[],
-        slots?: string[],
-        has_children?: boolean
-    }
+        dim?: number[];
+        names?: string[];
+        slots?: string[];
+        has_children?: boolean;
+    };
 }
 
 export interface WorkspaceData {
     search: string[];
     loaded_namespaces: string[];
     globalenv: GlobalEnv;
+    revision?: number;
 }
 
 // Thin adapter to track per-socket metadata alongside net.Socket
 interface IpcSocket extends net.Socket {
+    /**
+     * Settles once an attached connection has looked up its terminal and made
+     * its activation decision; the connection is usable before that.
+     */
+    _terminalLookup?: Promise<void>;
     _terminalPid?: number;
     _pipePath?: string;
     _sessionId?: string;
+    _server?: net.Server;
 }
 
 export class Session {
+    private exited = false;
+    public get processExited(): boolean {
+        return this.exited;
+    }
+    public set processExited(value: boolean) {
+        this.exited = value;
+        if (value) {
+            sessionProcessMonitor.markExited(this);
+        }
+    }
     public label?: string;
     public workspaceUnavailable?: string;
+    /**
+     * Whether R loaded a compatible jdv; undefined for an R Interactive
+     * session whose agent predates this capability.
+     */
+    public jdv: boolean | undefined = false;
     public execute?: (code: string) => Promise<void>;
     public rPath?: string;
     public libraryPaths?: string[];
+    public interactiveProvider?: ProviderKind;
+    public languageEnvironmentRevision = 0;
     public requester?: (data: Record<string, unknown>) => Promise<unknown>;
+    public connectionId?: string;
+    public attachmentId?: string;
     public sessionId: string;
     public host: string;
     public sessVersion: string;
@@ -74,7 +162,13 @@ export class Session {
     public workingDir: string;
     public workspaceData: WorkspaceData;
 
-    constructor(sessionId: string, host: string, sessVersion: string, pipePath: string, socket: IpcSocket) {
+    constructor(
+        sessionId: string,
+        host: string,
+        sessVersion: string,
+        pipePath: string,
+        socket: IpcSocket,
+    ) {
         this.sessionId = sessionId;
         this.host = host;
         this.sessVersion = sessVersion;
@@ -101,39 +195,224 @@ let info: SessionInfo;
 export let globalPipePath: string | undefined;
 export let workspaceFile: string;
 
-const SESS_PROTOCOL_VERSION = 2;
-
 const sessions = new Map<string, Session>();
+const sessionConnectionEmitter = new vscode.EventEmitter<RSessionConnectionChange>();
+export const onDidChangeSessionConnection = sessionConnectionEmitter.event;
+const pendingConnectionChanges: RSessionConnectionChange[] = [];
+let dispatchingConnectionChanges = false;
+
+function createSessionReference(target: Session): RSessionReference | undefined {
+    if (!target.connectionId) {
+        return undefined;
+    }
+    return Object.freeze({
+        sessionId: target.sessionId,
+        connectionId: target.connectionId,
+        ...(target.attachmentId ? { attachmentId: target.attachmentId } : {}),
+    });
+}
+
+function enqueueSessionConnectionChanges(changes: readonly RSessionConnectionChange[]): void {
+    for (const change of changes) {
+        pendingConnectionChanges.push(
+            Object.freeze({
+                kind: change.kind,
+                session: Object.freeze({ ...change.session }),
+            }),
+        );
+    }
+    if (dispatchingConnectionChanges) {
+        return;
+    }
+    dispatchingConnectionChanges = true;
+    try {
+        while (pendingConnectionChanges.length) {
+            const change = pendingConnectionChanges.shift()!;
+            try {
+                sessionConnectionEmitter.fire(change);
+            } catch (error) {
+                console.error('[SessionConnection] Listener failed', error);
+            }
+        }
+    } finally {
+        dispatchingConnectionChanges = false;
+    }
+}
+
+function invalidateSessionConnection(target: Session): RSessionConnectionChange | undefined {
+    const reference = createSessionReference(target);
+    if (target.connectionId) {
+        disposeJdvHost(nativeJdvHostKey(target.connectionId));
+    }
+    target.connectionId = undefined;
+    target.attachmentId = undefined;
+    return reference ? Object.freeze({ kind: 'disconnected', session: reference }) : undefined;
+}
+
+export function getSessionReference(sessionId: string): RSessionReference | undefined {
+    const target = sessions.get(sessionId);
+    if (
+        !target ||
+        target.requester ||
+        !target.connectionId ||
+        target.socket._sessionId !== sessionId ||
+        !isLiveSessionSocket(target.socket)
+    ) {
+        return undefined;
+    }
+    return createSessionReference(target);
+}
+
+const sessionProcessMonitor = new SessionProcessMonitor<ViewerSessionSource>(isLocalHost);
+// Only the newest handshake for a stable session ID can publish.
+interface PendingSessionAttachment {
+    readonly socket: IpcSocket;
+    readonly controller: AbortController;
+    releaseHost?: () => void;
+    // A published connection whose terminal lookup must continue until this
+    // attempt replaces it.
+    supersedes?: PendingSessionAttachment;
+    // Set once the terminal lookup has finished.
+    settled?: boolean;
+}
+const nativeJdvAttachments = new WeakMap<IpcSocket, SessAttachJdv>();
+const pendingSessionAttachments = new Map<string, PendingSessionAttachment>();
+function nativeJdvHostKey(connectionId: string): string {
+    return `native:${connectionId}`;
+}
+
+function cancelSessionAttachment(pending: PendingSessionAttachment): void {
+    pending.releaseHost?.();
+    pending.releaseHost = undefined;
+    pending.controller.abort();
+}
+
+// Cancel an attempt that never committed. The published connection it would
+// have replaced becomes the pending attachment for its session again.
+function withdrawSessionAttachment(sessionId: string, pending: PendingSessionAttachment): void {
+    pendingSessionAttachments.delete(sessionId);
+    cancelSessionAttachment(pending);
+    const published = pending.supersedes;
+    pending.supersedes = undefined;
+    if (published && !published.settled && !published.controller.signal.aborted) {
+        pendingSessionAttachments.set(sessionId, published);
+    }
+}
+
+const terminalRegistry = new TerminalSessionRegistry<Session, vscode.Terminal>(
+    (target) => sessions.get(target.sessionId) === target && isConnectedSession(target),
+    (terminal) => !terminal.exitStatus && window.terminals.includes(terminal),
+);
+const nativeTerminalPidWaits = new NativeTerminalPidWaitRegistry<vscode.Terminal>();
+const pendingManualNativePidWaits = new WeakMap<vscode.Terminal, AbortController>();
+interface TerminalIntegrationRun {
+    readonly cancellation: vscode.CancellationTokenSource;
+    cancel(): void;
+}
+interface TerminalIntegrationRegistration {
+    readonly terminal: vscode.Terminal;
+    readonly integration: RExternalTerminalIntegration;
+    readonly closeSubscription: vscode.Disposable;
+    active?: TerminalIntegrationRun;
+}
+const terminalIntegrations = new Map<vscode.Terminal, TerminalIntegrationRegistration>();
 const documentSessions = new Map<string, Session>();
 const sessionDocumentBound = new vscode.EventEmitter<Uri>();
 export const onDidBindSessionDocument = sessionDocumentBound.event;
 
 export function sessionForDocument(uri: Uri): Session | undefined {
-    return boundSessionForDocument(uri) ?? activeSession;
+    const target = boundSessionForDocument(uri) ?? activeSession;
+    if (target) {
+        void ensureSessionWorkspace(target);
+    }
+    return target;
 }
 
 export function boundSessionForDocument(uri: Uri): Session | undefined {
-    return documentSessions.get(uri.toString()) ?? (uri.scheme === 'vscode-notebook-cell'
-        ? documentSessions.get(Uri.from({ scheme: uri.scheme, path: uri.path }).toString()) : undefined);
+    return (
+        documentSessions.get(uri.toString()) ??
+        (uri.scheme === 'vscode-notebook-cell'
+            ? documentSessions.get(Uri.from({ scheme: uri.scheme, path: uri.path }).toString())
+            : undefined)
+    );
 }
 
 export function bindSessionDocument(uri: Uri, session: Session): void {
     const previous = boundSessionForDocument(uri);
     documentSessions.set(uri.toString(), session);
-    if (previous !== session) { sessionDocumentBound.fire(uri); }
+    void ensureSessionWorkspace(session);
+    if (previous !== session) {
+        sessionDocumentBound.fire(uri);
+    }
 }
 
-export function unbindSessionDocument(uri: Uri): void { documentSessions.delete(uri.toString()); }
+export function unbindSessionDocument(uri: Uri): void {
+    const previous = boundSessionForDocument(uri);
+    if (documentSessions.delete(uri.toString()) && previous !== boundSessionForDocument(uri)) {
+        sessionDocumentBound.fire(uri);
+    }
+}
+
+/** Restart bound virtual clients if the runtime reports a new executable or library order. */
+export function updateSessionLanguageEnvironment(
+    target: Session,
+    rPath: string | undefined,
+    libraryPaths: string[] | undefined,
+): void {
+    if (target.rPath === rPath && isDeepStrictEqual(target.libraryPaths, libraryPaths)) {
+        return;
+    }
+    target.rPath = rPath;
+    target.libraryPaths = libraryPaths;
+    target.languageEnvironmentRevision++;
+    retargetDocuments(target, target);
+}
+
+/** Let per-notebook language clients reselect their runtime after restart or detach. */
+function retargetDocuments(previous: Session, next?: Session): void {
+    const changed = new Set<string>();
+    for (const [key, owner] of documentSessions) {
+        if (owner !== previous) {
+            continue;
+        }
+        if (next) {
+            documentSessions.set(key, next);
+        } else {
+            documentSessions.delete(key);
+        }
+        const uri = Uri.parse(key);
+        // All cells of a notebook use the same language client.
+        changed.add(
+            uri.scheme === 'vscode-notebook-cell'
+                ? uri.with({ query: '', fragment: '' }).toString()
+                : key,
+        );
+    }
+    for (const key of changed) {
+        sessionDocumentBound.fire(Uri.parse(key));
+    }
+}
 
 export function unregisterSessionTransport(target: Session): void {
-    for (const [uri, owner] of documentSessions) { if (owner === target) { documentSessions.delete(uri); } }
-    sessions.delete(target.sessionId);
-    if (activeSession === target) { void clearActiveSession(); }
+    workspaceRefreshes.get(target)?.dispose();
+    retargetDocuments(target);
+    terminalRegistry.releaseSession(target);
+    const current = sessions.get(target.sessionId) === target;
+    if (current) {
+        sessions.delete(target.sessionId);
+    }
+    const disconnected = current ? invalidateSessionConnection(target) : undefined;
+    if (activeSession === target) {
+        void clearActiveSession();
+    }
+    if (disconnected) {
+        enqueueSessionConnectionChanges([disconnected]);
+    }
 }
 
 function clearActiveSession(): Promise<void> {
+    sessionSelectionRevision++;
     deferWorkspaceRefresh();
-    workspaceRefreshPending = false;
     activeSession = undefined;
     workspaceData = { search: [], loaded_namespaces: [], globalenv: {} };
     workingDir = '';
@@ -142,20 +421,50 @@ function clearActiveSession(): Promise<void> {
     return setContext('rSessionActive', false);
 }
 
+function isConnectedSession(target: Session): boolean {
+    return (
+        Boolean(target.requester) ||
+        (Boolean(target.connectionId) &&
+            isLiveSessionSocket(target.socket) &&
+            isCurrentSocket(target.socket))
+    );
+}
+
+function assertExecutableSession(target: Session): void {
+    if (
+        sessions.get(target.sessionId) !== target ||
+        !isConnectedSession(target) ||
+        target.workspaceUnavailable
+    ) {
+        throw new Error(
+            target.workspaceUnavailable ??
+                'This R session is no longer attached. Select an attached session in the Workspace viewer.',
+        );
+    }
+}
+
 /** Workspace actions must use the process represented by the tree, even after focus changes. */
 export async function executeSessionCode(target: Session, code: string): Promise<void> {
-    if (sessions.get(target.sessionId) !== target || target.workspaceUnavailable) {
-        throw new Error(target.workspaceUnavailable ?? 'This R session is no longer attached. Select an attached session in the Workspace viewer.');
+    assertExecutableSession(target);
+    if (target.execute) {
+        await target.execute(code);
+        return;
     }
-    if (target.execute) { await target.execute(code); return; }
-    for (const terminal of window.terminals) {
-        const terminalPid = await terminal.processId;
-        if (terminalPid && terminalSessions.get(String(terminalPid)) === target) {
-            await rTerminal.runTextInTerminal(terminal, code);
-            return;
-        }
+    const association = terminalRegistry.forSession(target);
+    if (association) {
+        await rTerminal.runTextInTerminal(association.terminal, code, true, () => {
+            assertExecutableSession(target);
+            if (!terminalRegistry.isCurrent(association)) {
+                throw new Error(
+                    'This R session no longer owns its attached terminal. Activate it with its terminal again.',
+                );
+            }
+        });
+        return;
     }
-    throw new Error('This R session has no attached terminal. Attach its terminal or open it in an Interactive window.');
+    throw new Error(
+        'This R session has no attached terminal. Attach its terminal or open it in an Interactive window.',
+    );
 }
 
 export function updateSessionWorkspace(target: Session, data: WorkspaceData): void {
@@ -165,112 +474,326 @@ export function updateSessionWorkspace(target: Session, data: WorkspaceData): vo
     }
 }
 
+export function invalidateWorkspaceChildren(target: Session): void {
+    if (
+        sessions.get(target.sessionId) === target &&
+        isConnectedSession(target) &&
+        !target.workspaceUnavailable
+    ) {
+        rWorkspace?.invalidateChildren(target);
+    }
+}
+
 /** Move document routing to a new process; existing data viewers keep their old owner. */
 export function replaceSessionTransport(previous: Session, next: Session): void {
-    for (const [uri, owner] of documentSessions) { if (owner === previous) { documentSessions.set(uri, next); } }
-    sessions.delete(previous.sessionId);
-    if (activeSession === previous) { activeSession = next; }
+    workspaceRefreshes.get(previous)?.dispose();
+    retargetDocuments(previous, next);
+    terminalRegistry.releaseSession(previous);
+    const current = sessions.get(previous.sessionId) === previous;
+    if (current) {
+        sessions.delete(previous.sessionId);
+    }
+    const disconnected = current ? invalidateSessionConnection(previous) : undefined;
+    if (activeSession === previous) {
+        sessionSelectionRevision++;
+        activeSession = next;
+    }
+    if (disconnected) {
+        enqueueSessionConnectionChanges([disconnected]);
+    }
 }
 
-export function registerSessionTransport(id: string, host: string, directory: string,
-    requester: (data: Record<string, unknown>) => Promise<unknown>): Session {
-    const target = sessions.get(id) ?? new Session(id, host, '', '', new net.Socket());
+export function registerSessionTransport(
+    id: string,
+    host: string,
+    directory: string,
+    requester: (data: Record<string, unknown>) => Promise<unknown>,
+    provider?: ProviderKind,
+): Session {
+    const previous = sessions.get(id);
+    const target =
+        previous && (previous.connectionId || previous.interactiveProvider !== provider)
+            ? new Session(id, host, '', '', new net.Socket())
+            : (previous ?? new Session(id, host, '', '', new net.Socket()));
     target.requester = requester;
     target.workingDir = directory;
+    target.interactiveProvider = provider;
     sessions.set(id, target);
+    if (previous && previous !== target) {
+        retargetDocuments(previous, target);
+        terminalRegistry.releaseSession(previous);
+        const disconnected = invalidateSessionConnection(previous);
+        if (activeSession === previous) {
+            sessionSelectionRevision++;
+            activeSession = target;
+        }
+        if (!previous.socket.destroyed) {
+            previous.socket.destroy();
+        }
+        if (disconnected) {
+            enqueueSessionConnectionChanges([disconnected]);
+        }
+    }
     return target;
 }
-const terminalSessions = new Map<string, Session>();
-const terminalSessionAttached = new vscode.EventEmitter<string>();
+const SESS_SETUP_TIMEOUT = 600000;
+const TERMINAL_ATTACH_TIMEOUT = 30000;
 
-/** Wait for this terminal's session handshake, not just process creation. */
-export function waitForTerminalReady(terminal: vscode.Terminal, timeout = 30000): Promise<boolean> {
-    return new Promise(resolve => {
-        let terminalPid: string | undefined;
+/** Read the bounded status sidecar written by the R startup helper. */
+async function readTerminalStartupRecord(
+    filePath: string,
+    token?: string,
+): Promise<TerminalStartupRecord | undefined> {
+    let file: fs.promises.FileHandle | undefined;
+    try {
+        file = await fsp.open(filePath, 'r');
+        const buffer = Buffer.alloc(513);
+        const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
+        if (bytesRead > 512) {
+            return undefined;
+        }
+        return parseTerminalStartupRecord(buffer.toString('utf8', 0, bytesRead), token);
+    } catch {
+        return undefined;
+    } finally {
+        await file?.close().catch(() => undefined);
+    }
+}
+
+/**
+ * Wait for this R process's setup attempt and its matching attached owner.
+ * A new manual-attach attempt may satisfy a fresh wait, but can never release
+ * input held by a wait that already observed a different attempt.
+ */
+export function waitForTerminalReady(
+    terminal: vscode.Terminal,
+    timeout = 30000,
+    startupFilePath?: string,
+    startupToken?: string,
+): Promise<boolean> {
+    return new Promise((resolve) => {
         let settled = false;
+        let observedAttemptId: string | undefined;
+        let observedState: TerminalStartupStatus | undefined;
+        let latestRecord: TerminalStartupRecord | undefined;
+        let startupTimer: NodeJS.Timeout | undefined;
+        let pendingTimer: NodeJS.Timeout | undefined;
+        let attachTimer: NodeJS.Timeout | undefined;
+        let pollTimer: NodeJS.Timeout | undefined;
+        let checkingRecord = false;
+
         const finish = (ready: boolean) => {
             if (settled) {
                 return;
             }
             settled = true;
-            clearTimeout(timer);
+            if (startupTimer) {
+                clearTimeout(startupTimer);
+            }
+            if (pendingTimer) {
+                clearTimeout(pendingTimer);
+            }
+            if (attachTimer) {
+                clearTimeout(attachTimer);
+            }
+            if (pollTimer) {
+                clearTimeout(pollTimer);
+            }
             attached.dispose();
             closed.dispose();
             resolve(ready);
         };
-        const attached = terminalSessionAttached.event(pid => {
-            if (pid === terminalPid) {
-                finish(true);
-            }
-        });
-        const closed = window.onDidCloseTerminal(closedTerminal => {
-            if (closedTerminal === terminal) {
-                finish(false);
-            }
-        });
-        // This bounds a failed integration; it never authorizes sending input.
-        const timer = setTimeout(() => finish(false), timeout);
-        void Promise.resolve(terminal.processId).then(pid => {
+        const isClosed = () =>
+            terminalRegistry.isClosed(terminal) || terminal.exitStatus !== undefined;
+        const checkOwner = () => {
             if (settled) {
                 return;
             }
-            if (pid === undefined || isTerminalClosed(terminal) || terminal.exitStatus) {
+            if (isClosed()) {
+                finish(false);
+            } else if (observedState === 'failed') {
+                finish(false);
+            } else if (!startupFilePath && terminalRegistry.ownerOf(terminal)) {
+                finish(true);
+            } else if (observedState === 'ready' && latestRecord) {
+                const owner = terminalRegistry.ownerOf(terminal);
+                if (
+                    assessTerminalStartup(
+                        observedAttemptId,
+                        latestRecord,
+                        owner?.pid,
+                        owner?.pipePath,
+                    ).readyForOwner
+                ) {
+                    finish(true);
+                }
+            }
+        };
+        const setRecord = (record: TerminalStartupRecord | undefined) => {
+            if (settled) {
+                return;
+            }
+            const owner = terminalRegistry.ownerOf(terminal);
+            const decision = assessTerminalStartup(
+                observedAttemptId,
+                record,
+                owner?.pid,
+                owner?.pipePath,
+            );
+            const observation = decision.observation;
+            if (observation === 'unknown') {
+                // A read that cannot identify the current status must not leave an
+                // older ready snapshot available to a later owner event.
+                latestRecord = undefined;
+                return;
+            }
+            if (observation === 'attempt-changed') {
                 finish(false);
                 return;
             }
-            terminalPid = String(pid);
-            // Also covers a handshake received before processId resolved.
-            const session = terminalSessions.get(terminalPid);
-            if (session && !session.socket.destroyed) {
-                finish(true);
+            if (!record) {
+                return;
             }
-        }, () => finish(false));
+            latestRecord = record;
+            if (observedAttemptId === undefined) {
+                observedAttemptId = decision.attemptId;
+            }
+            if (observation === 'failed') {
+                observedState = 'failed';
+                finish(false);
+            } else if (observation === 'pending') {
+                if (observedState !== 'pending') {
+                    observedState = 'pending';
+                    if (startupTimer) {
+                        clearTimeout(startupTimer);
+                        startupTimer = undefined;
+                    }
+                    pendingTimer = setTimeout(() => finish(false), SESS_SETUP_TIMEOUT);
+                }
+            } else if (observation === 'ready') {
+                if (observedState !== 'ready') {
+                    observedState = 'ready';
+                    if (startupTimer) {
+                        clearTimeout(startupTimer);
+                        startupTimer = undefined;
+                    }
+                    if (pendingTimer) {
+                        clearTimeout(pendingTimer);
+                        pendingTimer = undefined;
+                    }
+                    attachTimer = setTimeout(
+                        () => finish(false),
+                        Math.min(timeout, TERMINAL_ATTACH_TIMEOUT),
+                    );
+                }
+                if (decision.readyForOwner) {
+                    finish(true);
+                } else {
+                    checkOwner();
+                }
+            }
+        };
+        const schedulePoll = (delay = 100) => {
+            if (settled) {
+                return;
+            }
+            if (pollTimer) {
+                clearTimeout(pollTimer);
+                pollTimer = undefined;
+            }
+            pollTimer = setTimeout(() => {
+                pollTimer = undefined;
+                beginRead();
+            }, delay);
+        };
+        const readCurrentRecord = async () => {
+            if (settled || !startupFilePath || !startupToken || checkingRecord) {
+                return;
+            }
+            checkingRecord = true;
+            const ownerSnapshotIsCurrent = terminalRegistry.snapshot(terminal);
+            let record: TerminalStartupRecord | undefined;
+            try {
+                record = await readTerminalStartupRecord(startupFilePath, startupToken);
+            } finally {
+                checkingRecord = false;
+            }
+            if (settled) {
+                return;
+            }
+            if (!ownerSnapshotIsCurrent()) {
+                // Ownership changed during the file read. Retry against the
+                // current association before accepting any ready record.
+                latestRecord = undefined;
+                schedulePoll(0);
+                return;
+            }
+            setRecord(record);
+            if (!settled) {
+                checkOwner();
+            }
+            schedulePoll();
+        };
+        const beginRead = () => {
+            void readCurrentRecord().catch(() => {
+                checkingRecord = false;
+                if (!settled) {
+                    latestRecord = undefined;
+                    checkOwner();
+                    schedulePoll();
+                }
+            });
+        };
+        const check = () => {
+            if (settled) {
+                return;
+            }
+            if (isClosed()) {
+                finish(false);
+                return;
+            }
+            if (!startupFilePath || !startupToken) {
+                checkOwner();
+                return;
+            }
+            beginRead();
+        };
+        const attached = terminalRegistry.onDidChange((changed) => {
+            if (changed === terminal) {
+                check();
+            }
+        });
+        const closed = window.onDidCloseTerminal((changed) => {
+            if (changed === terminal) {
+                finish(false);
+            }
+        });
+
+        // Missing or invalid state keeps the ordinary attachment timeout.
+        startupTimer = setTimeout(() => finish(false), timeout);
+        // Preserve the historical immediate path for terminals without profile setup.
+        if (!startupFilePath) {
+            checkOwner();
+        }
+        if (startupFilePath && startupToken) {
+            beginRead();
+        }
+        check();
     });
 }
 export let activeSession: Session | undefined;
+// Older terminal lookups must not overwrite a newer selection or activation.
+let sessionSelectionRevision = 0;
 let activeBrowserUri: Uri | undefined;
-let workspaceRefreshTimer: NodeJS.Timeout | undefined;
-let workspaceRefreshInProgress = false;
-let workspaceRefreshPending = false;
+const workspaceRefreshes = new WeakMap<Session, WorkspaceRefreshScheduler<WorkspaceData>>();
 
-interface DataViewColumnDef {
-    headerName: string;
-    headerTooltip?: string;
-    field: string;
-    type: string;
-    filter?: string | boolean;
-    sortable?: boolean;
-    cellDataType?: string;
-    suppressHeaderMenuButton?: boolean;
-}
-
-interface DataViewInitResult {
-    columns: DataViewColumnDef[];
-    totalRows: number;
-}
-
-interface DataViewPageResult {
-    rows: Record<string, unknown>[];
-    totalRows: number;
-    totalUnfiltered: number;
-    lastRow: number;
-}
-
-interface DataViewRequestMessage {
-    message: 'dataview/request';
-    action: 'init' | 'page';
-    requestId: number;
-    documentGeneration: number;
-    startRow?: number;
-    endRow?: number;
-    sortModel?: unknown[];
-    filterModel?: Record<string, unknown>;
-}
-
-const dynamicDataViewPanels = new Map<string, vscode.WebviewPanel>();
-const dynamicDataViewStateGenerations = new WeakMap<vscode.WebviewPanel, number>();
 const documentGenerations = new WeakMap<Webview, number>();
 let documentGenerationRevision = 0;
+
+/** The generation of the HTML document currently loaded in a viewer webview. */
+export function getDocumentGeneration(webview: Webview): number | undefined {
+    return documentGenerations.get(webview);
+}
 
 function escapeHtml(text: string): string {
     const map: Record<string, string> = {
@@ -278,151 +801,104 @@ function escapeHtml(text: string): string {
         '<': '&lt;',
         '>': '&gt;',
         '"': '&quot;',
-        '\'': '&#39;',
+        "'": '&#39;',
     };
-    return text.replace(/[&<>"']/g, c => map[c]);
-}
-
-function registerDataViewPanel(
-    panel: vscode.WebviewPanel, key: string, viewId: string, sessionId: string | null,
-    stateGeneration?: number,
-): void {
-    // The panel's webview getter throws once onDidDispose fires.
-    const webview = panel.webview;
-    dynamicDataViewPanels.set(key, panel);
-    if (stateGeneration !== undefined) {
-        dynamicDataViewStateGenerations.set(panel, stateGeneration);
-    }
-    panel.onDidDispose(() => {
-        documentGenerations.delete(webview);
-        const currentStateGeneration = dynamicDataViewStateGenerations.get(panel);
-        dynamicDataViewStateGenerations.delete(panel);
-        if (dynamicDataViewPanels.get(key) !== panel) {
-            return;
-        }
-        dynamicDataViewPanels.delete(key);
-        // Interactive transcripts retain this handle after the expanded viewer closes.
-        if (currentStateGeneration === undefined && sessions.get(sessionId ?? '')?.requester) { return; }
-        void sessionRequest({
-            method: 'dataview_dispose',
-            params: { view_id: viewId, state_generation: currentStateGeneration },
-        }, sessionId);
-    });
-}
-
-function attachDynamicDataViewBridge(panel: vscode.WebviewPanel, viewId: string, sessionId: string | null): void {
-    const webview = panel.webview;
-    const postResponse = (
-        documentGeneration: number, requestId: number, ok: boolean, result?: unknown, error?: string
-    ) => {
-        if (documentGeneration !== documentGenerations.get(webview)) {
-            return;
-        }
-        void webview.postMessage({
-            message: 'dataview/response',
-            documentGeneration,
-            requestId,
-            ok,
-            result,
-            error,
-        });
-    };
-
-    webview.onDidReceiveMessage(async (raw: unknown) => {
-        const msg = raw as Partial<DataViewRequestMessage>;
-        if (msg.message !== 'dataview/request' || typeof msg.requestId !== 'number' ||
-            typeof msg.documentGeneration !== 'number' ||
-            msg.documentGeneration !== documentGenerations.get(webview)) {
-            return;
-        }
-
-        try {
-            if (msg.action === 'init') {
-                const result = await sessionRequest({
-                    method: 'dataview_init',
-                    params: { view_id: viewId },
-                }, sessionId) as DataViewInitResult | undefined;
-                if (!result || !Array.isArray(result.columns) || typeof result.totalRows !== 'number') {
-                    throw new Error('Invalid dataview_init response');
-                }
-                postResponse(msg.documentGeneration, msg.requestId, true, result);
-                return;
-            }
-
-            if (msg.action === 'page') {
-                const result = await sessionRequest({
-                    method: 'dataview_page',
-                    params: {
-                        view_id: viewId,
-                        startRow: Number(msg.startRow ?? 0),
-                        endRow: Number(msg.endRow ?? 0),
-                        sortModel: Array.isArray(msg.sortModel) ? msg.sortModel : [],
-                        filterModel: msg.filterModel ?? {},
-                    },
-                }, sessionId) as DataViewPageResult | undefined;
-                if (!result || !Array.isArray(result.rows) ||
-                    typeof result.totalRows !== 'number' ||
-                    typeof result.totalUnfiltered !== 'number') {
-                    throw new Error('Invalid dataview_page response');
-                }
-                postResponse(msg.documentGeneration, msg.requestId, true, result);
-                return;
-            }
-
-            postResponse(msg.documentGeneration, msg.requestId, false, undefined, `Unsupported dataview action: ${String(msg.action)}`);
-        } catch (e) {
-            postResponse(msg.documentGeneration, msg.requestId, false, undefined, e instanceof Error ? e.message : String(e));
-        }
-    });
+    return text.replace(/[&<>"']/g, (c) => map[c]);
 }
 
 export function deploySessionWatcher(extensionPath: string): void {
+    if (attachmentLifecycleStopping) {
+        // A new activation must not inherit endpoints being torn down by the prior host lifecycle.
+        globalSessionServer = undefined;
+        globalSessionServerStartup = undefined;
+        globalPipePath = undefined;
+        attachConsentService = undefined;
+        attachConsentDirectory = undefined;
+        attachConsentStartup = undefined;
+        attachToolConsentService = undefined;
+        attachToolConsentDirectory = undefined;
+        attachToolConsentStartup = undefined;
+        attachSessionScriptPath = undefined;
+    }
+    attachmentLifecycleGeneration++;
+    void terminalStartupWatcher?.dispose();
+    terminalStartupWatcher = undefined;
+    attachmentLifecycleStopping = false;
     console.info(`[deploySessionWatcher] extensionPath: ${extensionPath}`);
     resDir = path.join(extensionPath, 'dist', 'resources');
 
-    void getGlobalPipePath().then(async (pipePath) => {
-        await refreshTerminalDiscoveryFiles(pipePath);
-    }).catch(err => {
-        console.error('Failed to initialize global session server', err);
-    });
-
+    const generation = attachmentLifecycleGeneration;
+    void getGlobalPipePath()
+        .then(async (pipePath) => {
+            await Promise.all([
+                watchTerminalStartupRecords(pipePath, generation),
+                refreshTerminalDiscoveryFiles(pipePath),
+            ]);
+        })
+        .catch((err) => {
+            console.error('Failed to initialize global session server', err);
+        });
 }
 
 let pipeClient: IpcSocket | undefined;
 export const activeConnections = new Set<IpcSocket>();
 
 function isCurrentSocket(socket: IpcSocket): boolean {
-    return !!socket._sessionId && sessions.get(socket._sessionId)?.socket === socket;
+    const target = socket._sessionId ? sessions.get(socket._sessionId) : undefined;
+    return Boolean(target?.connectionId && target.socket === socket && isLiveSessionSocket(socket));
 }
 
-const pendingRequests = new Map<number, {
-    resolve: (value: unknown) => void;
-    reject: (reason?: unknown) => void;
-    socket: IpcSocket;
-}>();
+function isLiveSessionSocket(socket: IpcSocket): boolean {
+    return Boolean(
+        globalSessionServer &&
+        !attachmentLifecycleStopping &&
+        socket._server === globalSessionServer &&
+        !socket.destroyed &&
+        socket.writable,
+    );
+}
 
-const closedTerminals = new WeakSet<vscode.Terminal>();
+const nativeRpcConnections = new WeakMap<IpcSocket, NativeRpcConnection>();
+
 const terminalDiscoveryOperations = new WeakMap<vscode.Terminal, Promise<void>>();
 
-function queueTerminalDiscoveryOperation(terminal: vscode.Terminal, operation: () => Promise<void>): Promise<void> {
+function queueTerminalDiscoveryOperation(
+    terminal: vscode.Terminal,
+    operation: () => Promise<void>,
+): Promise<void> {
     const previous = terminalDiscoveryOperations.get(terminal) ?? Promise.resolve();
     const current = previous.catch(() => undefined).then(operation);
     terminalDiscoveryOperations.set(terminal, current);
-    void current.then(() => {
-        if (terminalDiscoveryOperations.get(terminal) === current) {
-            terminalDiscoveryOperations.delete(terminal);
-        }
-    }, () => {
-        if (terminalDiscoveryOperations.get(terminal) === current) {
-            terminalDiscoveryOperations.delete(terminal);
-        }
-    });
+    void current.then(
+        () => {
+            if (terminalDiscoveryOperations.get(terminal) === current) {
+                terminalDiscoveryOperations.delete(terminal);
+            }
+        },
+        () => {
+            if (terminalDiscoveryOperations.get(terminal) === current) {
+                terminalDiscoveryOperations.delete(terminal);
+            }
+        },
+    );
     return current;
 }
 
 let globalSessionServer: net.Server | undefined;
 let globalSessionServerStartup: Promise<string> | undefined;
 let attachSessionScriptPath: string | undefined;
+let attachConsentDirectory: string | undefined;
+let attachConsentService: SessConsentService | undefined;
+let attachConsentStartup: Promise<string> | undefined;
+let attachToolConsentDirectory: string | undefined;
+let attachToolConsentService: ToolConsentService | undefined;
+let attachToolConsentStartup: Promise<string> | undefined;
+let attachmentLifecycleGeneration = 0;
+let attachmentLifecycleStopping = false;
+let attachScriptPublication: Promise<void> = Promise.resolve();
+const preparedAttachmentScripts = new Set<string>();
+const pendingAttachmentPreparations = new Set<Promise<unknown>>();
+const SESS_INSTALL_PROMPT_DISMISSED_REVISION = 'sessInstallPromptDismissedRevision';
 
 interface SessionDiscoveryFile {
     version: 1;
@@ -439,19 +915,114 @@ function getSessionDiscoveryDir(): string {
 function isExtensionDiscoveryPath(filePath: string): boolean {
     const discoveryDir = path.resolve(getSessionDiscoveryDir());
     const resolvedPath = path.resolve(filePath);
-    return path.dirname(resolvedPath) === discoveryDir && /^[a-f0-9]{32}\.json$/i.test(path.basename(resolvedPath));
+    return (
+        path.dirname(resolvedPath) === discoveryDir &&
+        /^[a-f0-9]{32}\.json$/i.test(path.basename(resolvedPath))
+    );
 }
 
 function terminalDiscoveryPath(terminal: vscode.Terminal): string | undefined {
     const creationOptions = terminal.creationOptions as vscode.TerminalOptions | undefined;
     const candidate = creationOptions?.env?.['SESS_DISCOVERY_FILE'];
-    return typeof candidate === 'string' && candidate.length > 0 && isExtensionDiscoveryPath(candidate)
+    return typeof candidate === 'string' &&
+        candidate.length > 0 &&
+        isExtensionDiscoveryPath(candidate)
         ? candidate
         : undefined;
 }
 
 export function isTerminalClosed(terminal: vscode.Terminal): boolean {
-    return closedTerminals.has(terminal);
+    return terminalRegistry.isClosed(terminal);
+}
+
+function isLiveTerminal(terminal: vscode.Terminal): boolean {
+    return terminalRegistry.isLive(terminal);
+}
+
+/** Called for every terminal close, including extension-owned pseudoterminals. */
+export function cleanupTerminalBinding(terminal: vscode.Terminal): void {
+    nativeTerminalPidWaits.invalidate(terminal);
+    pendingManualNativePidWaits.get(terminal)?.abort();
+    terminalRegistry.closeTerminal(terminal);
+    removeTerminalIntegration(terminal);
+}
+
+function removeTerminalIntegration(terminal: vscode.Terminal): void {
+    removeTerminalIntegrationRegistration(terminalIntegrations.get(terminal));
+}
+
+function removeTerminalIntegrationRegistration(
+    registration: TerminalIntegrationRegistration | undefined,
+): void {
+    if (!registration) {
+        return;
+    }
+    if (terminalIntegrations.get(registration.terminal) !== registration) {
+        return;
+    }
+    // Remove ownership before canceling: cancellation listeners may synchronously
+    // attempt a new registration or start another attach operation.
+    terminalIntegrations.delete(registration.terminal);
+    registration.closeSubscription.dispose();
+    if (window.activeTerminal === registration.terminal) {
+        sessionSelectionRevision++;
+    }
+    registration.active?.cancel();
+}
+
+function revokeTerminalIntegrationSnapshot(
+    registrations: readonly TerminalIntegrationRegistration[],
+): void {
+    for (const registration of registrations) {
+        if (terminalIntegrations.get(registration.terminal) === registration) {
+            terminalIntegrations.delete(registration.terminal);
+        }
+    }
+    for (const registration of registrations) {
+        registration.closeSubscription.dispose();
+    }
+    if (registrations.some((registration) => window.activeTerminal === registration.terminal)) {
+        sessionSelectionRevision++;
+    }
+    for (const registration of registrations) {
+        registration.active?.cancel();
+    }
+}
+
+export function registerTerminalIntegration(
+    terminal: vscode.Terminal,
+    integration: RExternalTerminalIntegration,
+): vscode.Disposable {
+    if (attachmentLifecycleStopping) {
+        throw new Error(
+            'Cannot register a terminal integration while the session watcher is shutting down.',
+        );
+    }
+    if (!terminal || !terminalRegistry.isLive(terminal)) {
+        throw new Error('Cannot register an integration for a closed or unavailable terminal.');
+    }
+    if (terminalIntegrations.has(terminal)) {
+        throw new Error('A terminal integration is already registered for this terminal.');
+    }
+    if (!integration || typeof integration.attach !== 'function') {
+        throw new TypeError('A terminal integration must provide an attach(token) function.');
+    }
+    const registration: TerminalIntegrationRegistration = {
+        terminal,
+        integration,
+        closeSubscription: window.onDidCloseTerminal((changed) => {
+            if (changed === terminal) {
+                cleanupTerminalBinding(terminal);
+            }
+        }),
+    };
+    terminalIntegrations.set(terminal, registration);
+    nativeTerminalPidWaits.invalidate(terminal);
+    // Invalidate an earlier native PID/command path that may still be awaiting I/O.
+    if (window.activeTerminal === terminal) {
+        sessionSelectionRevision++;
+    }
+    return { dispose: () => removeTerminalIntegrationRegistration(registration) };
 }
 
 /**
@@ -460,7 +1031,7 @@ export function isTerminalClosed(terminal: vscode.Terminal): boolean {
  * VS Code also closes terminals while preserving them for a window reload.
  */
 export async function removeTerminalDiscoveryFile(terminal: vscode.Terminal): Promise<void> {
-    closedTerminals.add(terminal);
+    terminalRegistry.closeTerminal(terminal);
 
     await queueTerminalDiscoveryOperation(terminal, async () => {
         let discoveryPath = terminalDiscoveryPath(terminal);
@@ -472,46 +1043,78 @@ export async function removeTerminalDiscoveryFile(terminal: vscode.Terminal): Pr
         }
 
         if (discoveryPath) {
-            await fs.remove(discoveryPath);
+            await Promise.all([
+                fsp.rm(discoveryPath, { recursive: true, force: true }),
+                fsp.rm(`${discoveryPath}.startup`, { force: true }),
+            ]);
         }
     });
 }
 
 export async function createSessionDiscoveryFile(endpoint: string): Promise<string> {
     const discoveryDir = getSessionDiscoveryDir();
-    await fs.ensureDir(discoveryDir);
+    await fsp.mkdir(discoveryDir, { recursive: true });
     const filePath = path.join(discoveryDir, `${crypto.randomBytes(16).toString('hex')}.json`);
-    await writeSessionDiscoveryFile(filePath, endpoint);
-    return filePath;
-}
-
-async function writeSessionDiscoveryFile(filePath: string, endpoint: string, terminalPid?: number): Promise<void> {
-    if (!isExtensionDiscoveryPath(filePath)) {
-        throw new Error('Refusing to write session discovery data outside extension global storage');
-    }
-    const data: SessionDiscoveryFile = { version: 1, endpoint, jgdSocket: getSessionJgdSocket() };
-    if (terminalPid !== undefined) {
-        data.terminalPid = terminalPid;
-    } else if (await fs.pathExists(filePath)) {
-        const existing = await fs.readJson(filePath) as Partial<SessionDiscoveryFile>;
-        if (typeof existing.terminalPid === 'number') {
-            data.terminalPid = existing.terminalPid;
-        }
-    }
-    await fs.ensureDir(path.dirname(filePath));
-    const temporaryPath = `${filePath}.${crypto.randomBytes(8).toString('hex')}.tmp`;
     try {
-        await fs.writeJson(temporaryPath, data, { mode: 0o600 });
-        await setOwnerOnlyPermissions(temporaryPath);
-        await fs.rename(temporaryPath, filePath);
-        await setOwnerOnlyPermissions(filePath);
+        await writeSessionDiscoveryFile(filePath, endpoint);
+        return filePath;
     } catch (error) {
-        await fs.remove(temporaryPath).catch(() => undefined);
+        await fsp.rm(filePath, { recursive: true, force: true }).catch((cleanupError) => {
+            console.error('Failed to clean incomplete session discovery file', cleanupError);
+        });
         throw error;
     }
 }
 
-export async function updateSessionDiscoveryFile(filePath: string, endpoint: string, terminalPid?: number): Promise<void> {
+async function writeSessionDiscoveryFile(
+    filePath: string,
+    endpoint: string,
+    terminalPid?: number,
+    shouldPublish: () => boolean = () => true,
+): Promise<void> {
+    if (!isExtensionDiscoveryPath(filePath)) {
+        throw new Error(
+            'Refusing to write session discovery data outside extension global storage',
+        );
+    }
+    if (!shouldPublish()) {
+        return;
+    }
+    const data: SessionDiscoveryFile = { version: 1, endpoint, jgdSocket: getSessionJgdSocket() };
+    if (terminalPid !== undefined) {
+        data.terminalPid = terminalPid;
+    } else if (await pathExists(filePath)) {
+        const existing = (await readJson(filePath)) as Partial<SessionDiscoveryFile>;
+        if (typeof existing.terminalPid === 'number') {
+            data.terminalPid = existing.terminalPid;
+        }
+        if (!shouldPublish()) {
+            return;
+        }
+    }
+    await fsp.mkdir(path.dirname(filePath), { recursive: true });
+    const temporaryPath = `${filePath}.${crypto.randomBytes(8).toString('hex')}.tmp`;
+    let published = false;
+    try {
+        await fsp.writeFile(temporaryPath, `${JSON.stringify(data)}\n`, { mode: 0o600 });
+        await setOwnerOnlyPermissions(temporaryPath);
+        if (!shouldPublish()) {
+            return;
+        }
+        await fsp.rename(temporaryPath, filePath);
+        published = true;
+    } finally {
+        if (!published) {
+            await fsp.rm(temporaryPath, { recursive: true, force: true }).catch(() => undefined);
+        }
+    }
+}
+
+export async function updateSessionDiscoveryFile(
+    filePath: string,
+    endpoint: string,
+    terminalPid?: number,
+): Promise<void> {
     await writeSessionDiscoveryFile(filePath, endpoint, terminalPid);
 }
 
@@ -520,21 +1123,22 @@ export async function updateTerminalSessionDiscoveryFile(
     filePath: string,
     endpoint: string,
     terminalPid?: number,
+    isCurrent: () => boolean = () => true,
 ): Promise<void> {
     await queueTerminalDiscoveryOperation(terminal, async () => {
-        if (!isTerminalClosed(terminal)) {
-            await writeSessionDiscoveryFile(filePath, endpoint, terminalPid);
+        if (!isTerminalClosed(terminal) && isCurrent()) {
+            await writeSessionDiscoveryFile(filePath, endpoint, terminalPid, isCurrent);
         }
     });
 }
 
 async function findDiscoveryFileForTerminal(terminalPid: number): Promise<string | undefined> {
     const discoveryDir = getSessionDiscoveryDir();
-    if (!await fs.pathExists(discoveryDir)) {
+    if (!(await pathExists(discoveryDir))) {
         return undefined;
     }
     const candidates: Array<{ filePath: string; mtimeMs: number }> = [];
-    for (const file of await fs.readdir(discoveryDir)) {
+    for (const file of await fsp.readdir(discoveryDir)) {
         if (!file.endsWith('.json')) {
             continue;
         }
@@ -543,9 +1147,13 @@ async function findDiscoveryFileForTerminal(terminalPid: number): Promise<string
             continue;
         }
         try {
-            const discovery = await fs.readJson(filePath) as Partial<SessionDiscoveryFile>;
-            if (discovery.version === 1 && discovery.terminalPid === terminalPid && typeof discovery.endpoint === 'string') {
-                const stat = await fs.stat(filePath);
+            const discovery = (await readJson(filePath)) as Partial<SessionDiscoveryFile>;
+            if (
+                discovery.version === 1 &&
+                discovery.terminalPid === terminalPid &&
+                typeof discovery.endpoint === 'string'
+            ) {
+                const stat = await fsp.stat(filePath);
                 candidates.push({ filePath, mtimeMs: stat.mtimeMs });
             }
         } catch (e) {
@@ -556,39 +1164,165 @@ async function findDiscoveryFileForTerminal(terminalPid: number): Promise<string
     return candidates[0]?.filePath;
 }
 
+// A full editor restart gives a restored terminal a new process ID and omits
+// its original env from Terminal.creationOptions. R's managed startup helper
+// publishes a new attempt in its original sidecar even before it can attach.
+let terminalStartupWatcher: TerminalStartupMonitor | undefined;
+
+async function watchTerminalStartupRecords(endpoint: string, generation: number): Promise<void> {
+    const isCurrent = () =>
+        generation === attachmentLifecycleGeneration && !attachmentLifecycleStopping;
+    if (!isCurrent()) {
+        return;
+    }
+    terminalStartupWatcher = new TerminalStartupMonitor(
+        getSessionDiscoveryDir(),
+        readTerminalStartupRecord,
+        async (file, record, observedRetry) => {
+            const discovery = file.slice(0, -'.startup'.length);
+            if (!isCurrent() || !isExtensionDiscoveryPath(discovery)) {
+                return;
+            }
+            await refreshRevivedTerminal(discovery, endpoint, isCurrent, record, observedRetry);
+        },
+    );
+    await terminalStartupWatcher.start();
+}
+
+async function refreshRevivedTerminal(
+    discovery: string,
+    endpoint: string,
+    isCurrent: () => boolean,
+    record: TerminalStartupRecord,
+    observedRetry: boolean,
+): Promise<void> {
+    const file = discovery + '.startup';
+    if (
+        !window.terminals.some(
+            (term) =>
+                isNativeTerminalEligible(term) &&
+                (observedRetry || terminalDiscoveryPath(term) === discovery),
+        )
+    ) {
+        return;
+    }
+    if (await pathExists(discovery)) {
+        const saved = (await readJson(discovery)) as Partial<SessionDiscoveryFile>;
+        if (
+            saved.version !== 1 ||
+            saved.endpoint !== record.endpoint ||
+            saved.endpoint === endpoint
+        ) {
+            return;
+        }
+    }
+    const candidate = await findLocalTerminal(String(record.pid));
+    const options = candidate?.terminal.creationOptions as vscode.TerminalOptions | undefined;
+    const envPath = options?.env?.['SESS_DISCOVERY_FILE'];
+    if (
+        !candidate?.isCurrent() ||
+        !isCurrent() ||
+        (envPath !== discovery && (!observedRetry || envPath !== undefined))
+    ) {
+        return;
+    }
+    const latest = await readTerminalStartupRecord(file, record.token);
+    if (
+        latest?.attemptId !== record.attemptId ||
+        latest.pid !== record.pid ||
+        latest.endpoint !== record.endpoint ||
+        latest.status !== 'failed'
+    ) {
+        return;
+    }
+    await updateTerminalSessionDiscoveryFile(
+        candidate.terminal,
+        discovery,
+        endpoint,
+        Number(candidate.pid),
+        () => isCurrent() && candidate.isCurrent(),
+    );
+}
+
 export async function refreshTerminalDiscoveryFiles(
     pipePath: string,
     terminals: readonly vscode.Terminal[] = vscode.window.terminals,
 ): Promise<void> {
-    for (const term of terminals) {
-        if (isTerminalClosed(term)) {
-            continue;
-        }
-        const envPath = terminalDiscoveryPath(term);
-        const terminalPid = await term.processId;
-        if (!terminalPid || isTerminalClosed(term)) {
-            continue;
-        }
-        let discoveryPath = envPath;
-        discoveryPath ??= await findDiscoveryFileForTerminal(terminalPid);
-        if (discoveryPath && !isTerminalClosed(term)) {
-            await updateTerminalSessionDiscoveryFile(term, discoveryPath, pipePath, terminalPid);
-        }
+    const generation = attachmentLifecycleGeneration;
+    if (attachmentLifecycleStopping) {
+        return;
     }
+    await Promise.all(
+        terminals.map(async (term) => {
+            if (generation !== attachmentLifecycleGeneration || attachmentLifecycleStopping) {
+                return;
+            }
+            if (!isNativeTerminalEligible(term)) {
+                return;
+            }
+            const envPath = terminalDiscoveryPath(term);
+            const pidWait = await nativeTerminalPidWaits.waitFor(term, () => term.processId, {
+                isEligible: () => isNativeTerminalEligible(term),
+            });
+            if (pidWait.kind === 'invalidated') {
+                return;
+            }
+            const terminalPid = pidWait.value;
+            const isCurrent = () =>
+                generation === attachmentLifecycleGeneration &&
+                !attachmentLifecycleStopping &&
+                pidWait.isCurrent() &&
+                isNativeTerminalEligible(term);
+            if (!terminalPid || !isCurrent()) {
+                return;
+            }
+            let discoveryPath = envPath;
+            discoveryPath ??= await findDiscoveryFileForTerminal(terminalPid);
+            if (discoveryPath && isCurrent()) {
+                await updateTerminalSessionDiscoveryFile(
+                    term,
+                    discoveryPath,
+                    pipePath,
+                    terminalPid,
+                    isCurrent,
+                );
+            }
+        }),
+    );
 }
 
 export async function updateTerminalDiscovery(terminal: vscode.Terminal): Promise<void> {
-    if (!globalPipePath || isTerminalClosed(terminal)) {
+    const generation = attachmentLifecycleGeneration;
+    const endpoint = globalPipePath;
+    if (!endpoint || attachmentLifecycleStopping || !isNativeTerminalEligible(terminal)) {
         return;
     }
-    const terminalPid = await terminal.processId;
-    if (terminalPid === undefined || isTerminalClosed(terminal)) {
+    const pidWait = await nativeTerminalPidWaits.waitFor(terminal, () => terminal.processId, {
+        isEligible: () => isNativeTerminalEligible(terminal),
+    });
+    if (pidWait.kind === 'invalidated') {
+        return;
+    }
+    const terminalPid = pidWait.value;
+    const isCurrent = () =>
+        generation === attachmentLifecycleGeneration &&
+        !attachmentLifecycleStopping &&
+        endpoint === globalPipePath &&
+        pidWait.isCurrent() &&
+        isNativeTerminalEligible(terminal);
+    if (terminalPid === undefined || !isCurrent()) {
         return;
     }
     let discoveryPath = terminalDiscoveryPath(terminal);
     discoveryPath ??= await findDiscoveryFileForTerminal(terminalPid);
-    if (discoveryPath && !isTerminalClosed(terminal)) {
-        await updateTerminalSessionDiscoveryFile(terminal, discoveryPath, globalPipePath, terminalPid);
+    if (discoveryPath && isCurrent()) {
+        await updateTerminalSessionDiscoveryFile(
+            terminal,
+            discoveryPath,
+            endpoint,
+            terminalPid,
+            isCurrent,
+        );
     }
 }
 
@@ -597,7 +1331,7 @@ async function setOwnerOnlyPermissions(filePath: string): Promise<void> {
         return;
     }
 
-    await fs.chmod(filePath, 0o600);
+    await fsp.chmod(filePath, 0o600);
 }
 
 function makePipePath(): string {
@@ -610,20 +1344,31 @@ function makePipePath(): string {
 }
 
 export async function getGlobalPipePath(): Promise<string> {
+    const generation = attachmentLifecycleGeneration;
+    if (!isAttachmentLifecycleCurrent(generation)) {
+        throw new Error('The session watcher is shutting down.');
+    }
     if (globalPipePath) {
         return globalPipePath;
     }
 
     if (!globalSessionServerStartup) {
-        globalSessionServerStartup = startGlobalSessionServer().catch((err: unknown) => {
-            globalSessionServerStartup = undefined;
+        const startup = startGlobalSessionServer(generation).catch((err: unknown) => {
+            if (globalSessionServerStartup === startup) {
+                globalSessionServerStartup = undefined;
+            }
             throw err;
         });
+        globalSessionServerStartup = startup;
     }
-    return globalSessionServerStartup;
+    const endpoint = await globalSessionServerStartup;
+    if (!isAttachmentLifecycleCurrent(generation)) {
+        throw new Error('The session watcher shut down while starting its IPC server.');
+    }
+    return endpoint;
 }
 
-function startGlobalSessionServer(): Promise<string> {
+function startGlobalSessionServer(generation: number): Promise<string> {
     return new Promise((resolve, reject) => {
         const pipePath = makePipePath();
         let listening = false;
@@ -636,12 +1381,13 @@ function startGlobalSessionServer(): Promise<string> {
                 return;
             }
             const socket = rawSocket as IpcSocket;
+            socket._server = server;
             socket._pipePath = pipePath;
             console.info('[SessionServer] Client connected via IPC pipe');
             activeConnections.add(socket);
 
-            let readBuffers: Buffer[] = [];
-            let readBufferLength = 0;
+            const rpc = new NativeRpcConnection(socket);
+            nativeRpcConnections.set(socket, rpc);
 
             const handleLine = (buf: Buffer) => {
                 let lineEnd = buf.length;
@@ -656,21 +1402,15 @@ function startGlobalSessionServer(): Promise<string> {
                 void (async () => {
                     try {
                         const message = JSON.parse(line) as Record<string, unknown>;
-                        if (message.method !== 'attach' && !isCurrentSocket(socket)) {
+                        if (message.method === 'attach') {
+                            await handleAttach(message, socket);
+                            return;
+                        }
+                        if (!isCurrentSocket(socket)) {
                             return;
                         }
                         if (message.id !== undefined && !message.method) {
-                            // Response to a request we sent
-                            const id = Number(message.id);
-                            const pending = pendingRequests.get(id);
-                            if (pending?.socket === socket) {
-                                pendingRequests.delete(id);
-                                if (message.error) {
-                                    pending.reject(message.error);
-                                } else {
-                                    pending.resolve(message.result);
-                                }
-                            }
+                            rpc.response(message);
                         } else if (message.id === undefined || message.id === null) {
                             await handleNotification(message, socket);
                         } else {
@@ -682,49 +1422,25 @@ function startGlobalSessionServer(): Promise<string> {
                 })();
             };
 
+            const frames = new NativeRpcFrames(handleLine);
             socket.on('data', (data: Buffer) => {
-                let start = 0;
-                let newline = data.indexOf(0x0a, start);
-
-                while (newline !== -1) {
-                    const incoming = data.subarray(start, newline);
-                    let buf: Buffer;
-
-                    if (readBuffers.length === 0) {
-                        buf = incoming;
-                    } else {
-                        if (incoming.length > 0) {
-                            readBuffers.push(incoming);
-                            readBufferLength += incoming.length;
-                        }
-                        buf = readBuffers.length === 1
-                            ? readBuffers[0]
-                            : Buffer.concat(readBuffers, readBufferLength);
-                        readBuffers = [];
-                        readBufferLength = 0;
-                    }
-
-                    handleLine(buf);
-                    start = newline + 1;
-                    newline = data.indexOf(0x0a, start);
-                }
-
-                if (start < data.length) {
-                    const incoming = data.subarray(start);
-                    readBuffers.push(incoming);
-                    readBufferLength += incoming.length;
+                try {
+                    frames.push(data);
+                } catch (error) {
+                    console.error('[SessionServer] Invalid IPC frame', error);
+                    socket.destroy();
                 }
             });
 
             socket.on('close', () => {
                 console.info('[SessionServer] Client disconnected');
-                readBuffers = [];
-                readBufferLength = 0;
+                frames.clear();
+                rpc.close();
+                nativeRpcConnections.delete(socket);
                 activeConnections.delete(socket);
-                for (const [id, pending] of pendingRequests.entries()) {
+                for (const [id, pending] of pendingSessionAttachments) {
                     if (pending.socket === socket) {
-                        pendingRequests.delete(id);
-                        pending.reject(new Error('IPC socket disconnected'));
+                        withdrawSessionAttachment(id, pending);
                     }
                 }
                 if (pipeClient === socket) {
@@ -765,17 +1481,27 @@ function startGlobalSessionServer(): Promise<string> {
         try {
             server.listen(pipePath, () => {
                 listening = true;
-                void setOwnerOnlyPermissions(pipePath).then(() => {
-                    if (settled) {
-                        return;
-                    }
-                    settled = true;
-                    initialized = true;
-                    globalPipePath = pipePath;
-                    globalSessionServer = server;
-                    console.info(`[SessionServer] Listening on ${pipePath}`);
-                    resolve(pipePath);
-                }).catch(failStartup);
+                void setOwnerOnlyPermissions(pipePath)
+                    .then(() => {
+                        if (settled) {
+                            return;
+                        }
+                        if (!isAttachmentLifecycleCurrent(generation)) {
+                            failStartup(
+                                new Error(
+                                    'The session watcher shut down while starting its IPC server.',
+                                ),
+                            );
+                            return;
+                        }
+                        settled = true;
+                        initialized = true;
+                        globalPipePath = pipePath;
+                        globalSessionServer = server;
+                        console.info(`[SessionServer] Listening on ${pipePath}`);
+                        resolve(pipePath);
+                    })
+                    .catch(failStartup);
             });
         } catch (err) {
             failStartup(err);
@@ -786,7 +1512,7 @@ function startGlobalSessionServer(): Promise<string> {
 // Keep managed discovery, the public API, and manual attach on the same renderer.
 function getSessionJgdSocket(): string {
     return jgdEnabled()
-        ? (globalPlotManager as CommonPlotManager)?.getJgdEnvVars()?.['JGD_SOCKET'] ?? ''
+        ? ((globalPlotManager as CommonPlotManager)?.getJgdEnvVars()?.['JGD_SOCKET'] ?? '')
         : '';
 }
 
@@ -808,7 +1534,31 @@ export async function getConnectionInfo(): Promise<RSessionConnectionInfo | unde
 }
 
 function asRStringLiteral(value: string): string {
-    return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+    let escaped = '';
+    for (const character of value) {
+        const code = character.codePointAt(0)!;
+        if (character === '\\') {
+            escaped += '\\\\';
+        } else if (character === '"') {
+            escaped += '\\"';
+        } else if (character === '\n') {
+            escaped += '\\n';
+        } else if (character === '\r') {
+            escaped += '\\r';
+        } else if (character === '\t') {
+            escaped += '\\t';
+        } else if (code < 0x20 || code === 0x7f) {
+            escaped += `\\${code.toString(8).padStart(3, '0')}`;
+        } else {
+            escaped += character;
+        }
+    }
+    return `"${escaped}"`;
+}
+
+/** Whether the data viewer should follow the variable passed to View(); on unless disabled. */
+export function trackVariablesSetting(resource?: vscode.Uri): boolean {
+    return config(resource).get<boolean>('session.viewers.trackVariables') !== false;
 }
 
 function getAttachSessionScriptPath(pipePath: string): string {
@@ -816,49 +1566,426 @@ function getAttachSessionScriptPath(pipePath: string): string {
     return path.join(extensionContext.globalStorageUri.fsPath, 'tmp', 'attach', `${scriptBase}.R`);
 }
 
-function buildAttachSessionScript(pipePath: string, sessPath: string, installSessScriptPath: string): string {
+function buildAttachSessionScript(
+    pipePath: string,
+    sessPath: string,
+    consentDirectory: string,
+    toolConsentDirectory: string,
+    attachment?: { attachmentId: string; autoActivate: boolean },
+): string {
     const backend = resolveBackend();
     const jgdSocket = getSessionJgdSocket();
+    const jgdCanPrompt = toolConsentDirectory.length > 0 && canPromptForJgdInstall(backend);
+    const jdvCanPrompt = toolConsentDirectory.length > 0 && canPromptForJdvInstall();
+    const rstudioapiCanPrompt = toolConsentDirectory.length > 0 && canPromptForRStudioApiInstall();
     return [
         'local({',
+        '  tryCatch({',
+        '    attached <- local({',
         `  endpoint <- ${asRStringLiteral(pipePath)}`,
         `  sess_src <- ${asRStringLiteral(sessPath)}`,
-        `  install_sess_script <- ${asRStringLiteral(installSessScriptPath)}`,
-        ...(backend === 'native' ? [] : [
-            jgdSocket ? `  Sys.setenv(JGD_SOCKET = ${asRStringLiteral(jgdSocket)})` : '  Sys.unsetenv("JGD_SOCKET")',
-        ]),
-        `  source(${asRStringLiteral(extensionContext.asAbsolutePath(path.join('R', 'sess_source.R')).replace(/\\/g, '/'))}, local = TRUE)`,
-        '  if (sess_install_required(sess_src)) {',
-        '    if (!file.exists(install_sess_script)) {',
-        '      stop(sprintf("install_sess.R not found: %s", install_sess_script))',
-        '    }',
-        '    Sys.setenv(VSCODE_R_SESS_PKG_PATH = sess_src)',
-        '    on.exit(Sys.unsetenv(c("VSCODE_R_SESS_PKG_PATH", "VSCODE_R_SESS_REPO")), add = TRUE)',
-        '    source(install_sess_script, local = TRUE)',
-        '  }',
-        `  sess::connect(endpoint = endpoint, plot_backend = ${asRStringLiteral(backend)})`,
+        `  managed_root <- ${asRStringLiteral(path.join(extensionContext.globalStorageUri.fsPath, 'sess').replace(/\\/g, '/'))}`,
+        `  consent_dir <- ${asRStringLiteral(consentDirectory.replace(/\\/g, '/'))}`,
+        `  source_helper <- ${asRStringLiteral(extensionContext.asAbsolutePath(path.join('R', 'sess_source.R')).replace(/\\/g, '/'))}`,
+        `  installer_helper <- ${asRStringLiteral(extensionContext.asAbsolutePath(path.join('R', 'sess-package-install.R')).replace(/\\/g, '/'))}`,
+        `  tool_root <- ${asRStringLiteral(extensionContext.globalStorageUri.fsPath.replace(/\\/g, '/'))}`,
+        `  tool_consent_dir <- ${asRStringLiteral(toolConsentDirectory.replace(/\\/g, '/'))}`,
+        `  tool_library_helper <- ${asRStringLiteral(extensionContext.asAbsolutePath(path.join('R', 'tool-library.R')).replace(/\\/g, '/'))}`,
+        `  tool_consent_helper <- ${asRStringLiteral(extensionContext.asAbsolutePath(path.join('R', 'tool-consent.R')).replace(/\\/g, '/'))}`,
+        `  tool_prepare_helper <- ${asRStringLiteral(extensionContext.asAbsolutePath(path.join('R', 'prepare-tools.R')).replace(/\\/g, '/'))}`,
+        `  jgd_can_prompt <- ${jgdCanPrompt ? 'TRUE' : 'FALSE'}`,
+        `  rstudioapi_can_prompt <- ${rstudioapiCanPrompt ? 'TRUE' : 'FALSE'}`,
+        `  startup_helper <- ${asRStringLiteral(extensionContext.asAbsolutePath(path.join('R', 'terminal-startup.R')).replace(/\\/g, '/'))}`,
+        `  attach_helper <- ${asRStringLiteral(extensionContext.asAbsolutePath(path.join('R', 'attach_sess.R')).replace(/\\/g, '/'))}`,
+        ...(backend === 'native'
+            ? []
+            : [
+                  jgdSocket
+                      ? `  Sys.setenv(JGD_SOCKET = ${asRStringLiteral(jgdSocket)})`
+                      : '  Sys.unsetenv("JGD_SOCKET")',
+              ]),
+        '  source(startup_helper, local = TRUE)',
+        '  source(attach_helper, local = TRUE)',
+        `  vscode_r_attach_sess(endpoint, sess_src, managed_root, consent_dir, source_helper, installer_helper, ${asRStringLiteral(backend)}, tool_root = tool_root, tool_consent_directory = tool_consent_dir, tool_library_helper = tool_library_helper, tool_consent_helper = tool_consent_helper, tool_prepare_helper = tool_prepare_helper, jgd_can_prompt = jgd_can_prompt, jgd_minimum_version = ${asRStringLiteral(TOOL_MINIMUM_VERSIONS.jgd)}, jdv_can_prompt = ${jdvCanPrompt ? 'TRUE' : 'FALSE'}, jdv_minimum_version = ${asRStringLiteral(TOOL_MINIMUM_VERSIONS.jdv)}, rstudioapi_can_prompt = rstudioapi_can_prompt, rstudioapi_minimum_version = ${asRStringLiteral(TOOL_MINIMUM_VERSIONS.rstudioapi)}, use_rstudioapi = ${config().get<boolean>('session.emulateRStudioAPI') ? 'TRUE' : 'FALSE'}, track_variables = ${trackVariablesSetting() ? 'TRUE' : 'FALSE'}${attachment ? `, attachment_id = ${asRStringLiteral(attachment.attachmentId)}, auto_activate = ${attachment.autoActivate ? 'TRUE' : 'FALSE'}` : ''})`,
+        '    })',
+        '    invisible(isTRUE(attached))',
+        '  }, error = function(error) {',
+        '    message("vscode-R could not prepare the session watcher: ", conditionMessage(error))',
+        '    invisible(FALSE)',
+        '  }, interrupt = function(error) {',
+        '    message("vscode-R session watcher preparation was interrupted; you can continue using this R session.")',
+        '    invisible(FALSE)',
+        '  })',
         '})',
         '',
     ].join('\n');
 }
 
-export async function getAttachSessionCommand(): Promise<string> {
+function isAttachmentLifecycleCurrent(generation: number): boolean {
+    return !attachmentLifecycleStopping && generation === attachmentLifecycleGeneration;
+}
+
+async function ensureAttachSessConsentService(
+    generation = attachmentLifecycleGeneration,
+): Promise<string> {
+    if (!isAttachmentLifecycleCurrent(generation)) {
+        throw new Error('The session watcher is shutting down.');
+    }
+    if (attachConsentStartup) {
+        return attachConsentStartup;
+    }
+    if (attachConsentService && attachConsentDirectory) {
+        return attachConsentDirectory;
+    }
+
+    const startup = (async (): Promise<string> => {
+        const directory = path.join(
+            extensionContext.globalStorageUri.fsPath,
+            'tmp',
+            'attach',
+            'consent',
+            crypto.randomBytes(16).toString('hex'),
+        );
+        const sessDescription = await readContent(
+            extensionContext.asAbsolutePath(path.join('dist', 'resources', 'sess', 'DESCRIPTION')),
+            'utf8',
+        );
+        const sourceRevision = readSessSourceRevision(sessDescription);
+        if (!sourceRevision) {
+            throw new Error('The bundled sess package has no valid source revision.');
+        }
+        const service = new SessConsentService({
+            directory,
+            expectedRevision: sourceRevision,
+            isEnabled: () => config().get<boolean>('sessionWatcher') === true,
+            getDismissedRevision: () => {
+                const value = extensionContext.globalState.get<unknown>(
+                    SESS_INSTALL_PROMPT_DISMISSED_REVISION,
+                );
+                return typeof value === 'string' ? value : undefined;
+            },
+            rememberDismissedRevision: async (revision) => {
+                await Promise.resolve(
+                    extensionContext.globalState.update(
+                        SESS_INSTALL_PROMPT_DISMISSED_REVISION,
+                        revision,
+                    ),
+                );
+            },
+            prompt: async (request) => {
+                const mismatch = request.reason === 'mismatch';
+                const message = mismatch
+                    ? 'The installed sess does not match this build of vscode-R. Install the bundled copy in a vscode-R-managed library? Your existing sess installation will not be modified. “Don’t ask again” applies to this bundled sess revision.'
+                    : 'vscode-R needs bundled sess to attach the session watcher. Install it in a vscode-R-managed library? Your existing sess installation will not be modified. “Don’t ask again” applies to this bundled sess revision.';
+                const choice = await window.showWarningMessage(
+                    message,
+                    'Install bundled sess',
+                    'Not now',
+                    "Don't ask again",
+                );
+                const choices: Record<string, SessConsentChoice> = {
+                    'Install bundled sess': 'install',
+                    'Not now': 'notNow',
+                    "Don't ask again": 'dontAskAgain',
+                };
+                return choices[choice ?? ''] ?? 'dismiss';
+            },
+        });
+        try {
+            await service.start();
+            if (!isAttachmentLifecycleCurrent(generation)) {
+                await service.stop();
+                await removePathIfExists(directory);
+                throw new Error('The session watcher shut down while preparing sess consent.');
+            }
+            attachConsentDirectory = directory;
+            attachConsentService = service;
+            return directory;
+        } catch (error) {
+            await service.stop();
+            await removePathIfExists(directory);
+            throw error;
+        }
+    })();
+    attachConsentStartup = startup;
+    try {
+        return await startup;
+    } catch (error) {
+        if (attachConsentStartup === startup) {
+            attachConsentStartup = undefined;
+        }
+        throw error;
+    }
+}
+
+export async function getSessConsentDirectory(): Promise<string> {
+    return ensureAttachSessConsentService();
+}
+
+async function ensureAttachToolConsentService(
+    generation = attachmentLifecycleGeneration,
+): Promise<string> {
+    if (!isAttachmentLifecycleCurrent(generation)) {
+        return '';
+    }
+    if (attachToolConsentStartup) {
+        return attachToolConsentStartup;
+    }
+    if (attachToolConsentService && attachToolConsentDirectory) {
+        return attachToolConsentDirectory;
+    }
+
+    const startup = (async (): Promise<string> => {
+        const directory = path.join(
+            extensionContext.globalStorageUri.fsPath,
+            'tmp',
+            'attach',
+            'tool-consent',
+            crypto.randomBytes(16).toString('hex'),
+        );
+        let service: ToolConsentService | undefined;
+        try {
+            service = createToolConsentService(
+                directory,
+                () => config().get<boolean>('sessionWatcher') === true,
+                extensionContext.globalState,
+                200,
+            );
+            await service.start();
+            if (!isAttachmentLifecycleCurrent(generation)) {
+                await service.stop();
+                await removePathIfExists(directory);
+                return '';
+            }
+            attachToolConsentDirectory = directory;
+            attachToolConsentService = service;
+            return directory;
+        } catch (error) {
+            await service?.stop().catch(() => undefined);
+            await removePathIfExists(directory);
+            console.error('[session] Failed to start managed tool consent service', error);
+            return '';
+        }
+    })();
+    attachToolConsentStartup = startup;
+    try {
+        return await startup;
+    } finally {
+        if (attachToolConsentStartup === startup) {
+            attachToolConsentStartup = undefined;
+        }
+    }
+}
+
+/** Return the dedicated request directory for managed R tool installation consent. */
+export async function getToolConsentDirectory(): Promise<string> {
+    return ensureAttachToolConsentService();
+}
+
+/** Whether the running consent service may offer to install jgd for this plot backend. */
+export function canPromptForJgdInstall(backend: string): boolean {
+    const policy = backend === 'jgd' ? 'always' : backend === 'auto' ? 'once' : undefined;
+    return policy !== undefined && attachToolConsentService?.canPrompt(['jgd'], policy) === true;
+}
+
+/** Whether the running consent service may offer to install jdv. */
+export function canPromptForJdvInstall(): boolean {
+    return attachToolConsentService?.canPrompt(['jdv'], 'once') === true;
+}
+
+/** Whether the running consent service may offer to install rstudioapi. */
+export function canPromptForRStudioApiInstall(): boolean {
+    return attachToolConsentService?.canPrompt(['rstudioapi'], 'once') === true;
+}
+
+function validateAttachmentEndpoint(endpoint: unknown): asserts endpoint is string {
+    if (typeof endpoint !== 'string' || endpoint.length === 0 || endpoint.includes('\0')) {
+        throw new TypeError('A non-empty local sess IPC endpoint is required.');
+    }
+    const localNamedPipe = /^\\\\\.\\pipe\\[A-Za-z0-9_.-]+$/i.test(endpoint);
+    const valid = process.platform === 'win32' ? localNamedPipe : path.isAbsolute(endpoint);
+    if (!valid) {
+        throw new TypeError(
+            'The sess IPC endpoint must be a local absolute path or Windows named pipe.',
+        );
+    }
+}
+
+function makeAttachmentScriptPath(): string {
+    return path.join(
+        extensionContext.globalStorageUri.fsPath,
+        'tmp',
+        'attach',
+        `consumer-${crypto.randomBytes(16).toString('hex')}.R`,
+    );
+}
+
+/** Prepare the managed sess bootstrap for an R process owned by a downstream consumer. */
+async function prepareAttachmentCore(
+    options?: RSessionPreparationOptions,
+): Promise<RSessionPreparation | undefined> {
+    if (!enableSessionWatcher) {
+        return undefined;
+    }
+    if (options?.autoActivate !== undefined && typeof options.autoActivate !== 'boolean') {
+        throw new TypeError('autoActivate must be a boolean.');
+    }
+    const connection = options?.connection;
+    if (connection && connection.transport !== 'sess') {
+        throw new TypeError('Only the sess transport is supported.');
+    }
+    const generation = attachmentLifecycleGeneration;
+    if (!isAttachmentLifecycleCurrent(generation)) {
+        throw new Error('The session watcher is shutting down.');
+    }
+    const endpoint = connection ? connection.endpoint : await getGlobalPipePath();
+    validateAttachmentEndpoint(endpoint);
+    const sessPath = extensionContext
+        .asAbsolutePath(path.join('dist', 'resources', 'sess'))
+        .replace(/\\/g, '/');
+    const consentDirectory = await ensureAttachSessConsentService(generation);
+    const toolConsentDirectory = await ensureAttachToolConsentService(generation);
+    if (!isAttachmentLifecycleCurrent(generation)) {
+        throw new Error('The session watcher shut down while preparing sess attachment.');
+    }
+    const attachmentId = crypto.randomBytes(16).toString('hex');
+    const autoActivate = options?.autoActivate ?? true;
+    const scriptPath = makeAttachmentScriptPath();
+    await fsp.mkdir(path.dirname(scriptPath), { recursive: true });
+    const temporaryPath = `${scriptPath}.${crypto.randomBytes(8).toString('hex')}.tmp`;
+    try {
+        await fsp.writeFile(
+            temporaryPath,
+            buildAttachSessionScript(endpoint, sessPath, consentDirectory, toolConsentDirectory, {
+                attachmentId,
+                autoActivate,
+            }),
+            { encoding: 'utf-8', mode: 0o600, flag: 'wx' },
+        );
+        await setOwnerOnlyPermissions(temporaryPath);
+        if (!isAttachmentLifecycleCurrent(generation)) {
+            throw new Error('The session watcher shut down while publishing sess attachment.');
+        }
+        await fsp.rename(temporaryPath, scriptPath);
+        if (!isAttachmentLifecycleCurrent(generation)) {
+            await removePathIfExists(scriptPath);
+            throw new Error('The session watcher shut down while publishing sess attachment.');
+        }
+        preparedAttachmentScripts.add(scriptPath);
+        let disposed = false;
+        return Object.freeze({
+            attachmentId,
+            scriptPath,
+            command: `source(${asRStringLiteral(scriptPath)})`,
+            dispose: () => {
+                if (disposed) {
+                    return;
+                }
+                disposed = true;
+                preparedAttachmentScripts.delete(scriptPath);
+                const cleanup = removePathIfExists(scriptPath);
+                pendingAttachmentPreparations.add(cleanup);
+                void cleanup
+                    .finally(() => pendingAttachmentPreparations.delete(cleanup))
+                    .catch(() => undefined);
+            },
+        });
+    } catch (error) {
+        await removePathIfExists(temporaryPath);
+        await removePathIfExists(scriptPath);
+        throw error;
+    }
+}
+
+export function prepareAttachment(
+    options?: RSessionPreparationOptions,
+): Promise<RSessionPreparation | undefined> {
+    const preparation = prepareAttachmentCore(options);
+    pendingAttachmentPreparations.add(preparation);
+    void preparation
+        .finally(() => pendingAttachmentPreparations.delete(preparation))
+        .catch(() => undefined);
+    return preparation;
+}
+
+async function getAttachSessionCommandCore(): Promise<string> {
+    const generation = attachmentLifecycleGeneration;
+    if (!isAttachmentLifecycleCurrent(generation)) {
+        throw new Error('The session watcher is shutting down.');
+    }
     const pipePath = await getGlobalPipePath();
-    const sessPath = extensionContext.asAbsolutePath(path.join('dist', 'resources', 'sess')).replace(/\\/g, '/');
-    const installSessScriptPath = extensionContext.asAbsolutePath(path.join('R', 'install_sess.R')).replace(/\\/g, '/');
+    const sessPath = extensionContext
+        .asAbsolutePath(path.join('dist', 'resources', 'sess'))
+        .replace(/\\/g, '/');
+    const consentDirectory = await ensureAttachSessConsentService(generation);
+    const toolConsentDirectory = await ensureAttachToolConsentService(generation);
+    if (!isAttachmentLifecycleCurrent(generation)) {
+        throw new Error('The session watcher is shutting down.');
+    }
     const scriptPath = getAttachSessionScriptPath(pipePath);
-    await fs.ensureDir(path.dirname(scriptPath));
-    await fs.writeFile(scriptPath, buildAttachSessionScript(pipePath, sessPath, installSessScriptPath), { encoding: 'utf-8', mode: 0o600 });
-    await setOwnerOnlyPermissions(scriptPath);
-    attachSessionScriptPath = scriptPath;
+    await fsp.mkdir(path.dirname(scriptPath), { recursive: true });
+    const publish = attachScriptPublication
+        .catch(() => undefined)
+        .then(async () => {
+            if (!isAttachmentLifecycleCurrent(generation)) {
+                throw new Error('The session watcher is shutting down.');
+            }
+            const temporaryPath = `${scriptPath}.${crypto.randomBytes(8).toString('hex')}.tmp`;
+            let published = false;
+            try {
+                await fsp.writeFile(
+                    temporaryPath,
+                    buildAttachSessionScript(
+                        pipePath,
+                        sessPath,
+                        consentDirectory,
+                        toolConsentDirectory,
+                    ),
+                    { encoding: 'utf-8', mode: 0o600, flag: 'wx' },
+                );
+                await setOwnerOnlyPermissions(temporaryPath);
+                if (!isAttachmentLifecycleCurrent(generation)) {
+                    throw new Error('The session watcher is shutting down.');
+                }
+                await fsp.rename(temporaryPath, scriptPath);
+                published = true;
+                if (!isAttachmentLifecycleCurrent(generation)) {
+                    throw new Error(
+                        'The session watcher shut down while publishing attach command.',
+                    );
+                }
+                // Keep this check and ownership registration synchronous so shutdown cannot miss the script.
+                attachSessionScriptPath = scriptPath;
+            } catch (error) {
+                await removePathIfExists(temporaryPath);
+                if (published && !isAttachmentLifecycleCurrent(generation)) {
+                    await removePathIfExists(scriptPath);
+                }
+                throw error;
+            }
+        });
+    attachScriptPublication = publish;
+    await publish;
+    if (!isAttachmentLifecycleCurrent(generation)) {
+        throw new Error('The session watcher shut down before returning the attach command.');
+    }
 
     return `source(${asRStringLiteral(scriptPath)})`;
 }
 
+export function getAttachSessionCommand(): Promise<string> {
+    const operation = getAttachSessionCommandCore();
+    pendingAttachmentPreparations.add(operation);
+    void operation
+        .finally(() => pendingAttachmentPreparations.delete(operation))
+        .catch(() => undefined);
+    return operation;
+}
+
 async function removePathIfExists(pathLike: string): Promise<void> {
     try {
-        if (await fs.pathExists(pathLike)) {
-            await fs.remove(pathLike);
+        if (await pathExists(pathLike)) {
+            await fsp.rm(pathLike, { recursive: true, force: true });
         }
     } catch (e) {
         console.warn(`[session cleanup] Failed to remove ${pathLike}`, e);
@@ -866,120 +1993,400 @@ async function removePathIfExists(pathLike: string): Promise<void> {
 }
 
 export async function shutdownSessionWatcher(): Promise<void> {
-    // Startup publishes the server only after listen and permission setup finish.
-    // Wait before capturing it, otherwise it could survive extension shutdown.
-    await globalSessionServerStartup?.catch(() => undefined);
-    const pipePath = globalPipePath;
-
-    for (const socket of activeConnections) {
-        socket.destroy();
+    nativeTerminalPidWaits.invalidateAll();
+    attachmentLifecycleGeneration++;
+    attachmentLifecycleStopping = true;
+    const startupMonitorStopped = terminalStartupWatcher?.dispose();
+    terminalStartupWatcher = undefined;
+    const terminalIntegrationSnapshot = [...terminalIntegrations.values()];
+    const shutdownGeneration = attachmentLifecycleGeneration;
+    const consentStartup = attachConsentStartup;
+    const consentService = attachConsentService;
+    const consentDirectory = attachConsentDirectory;
+    const toolConsentStartup = attachToolConsentStartup;
+    const toolConsentService = attachToolConsentService;
+    const toolConsentDirectory = attachToolConsentDirectory;
+    const serverStartup = globalSessionServerStartup;
+    const pipePathAtShutdown = globalPipePath;
+    const serverAtShutdown = globalSessionServer;
+    const manualScriptPath = attachSessionScriptPath;
+    const preparationScripts = [...preparedAttachmentScripts];
+    const pendingOperations = [...pendingAttachmentPreparations];
+    const sessionsAtShutdown = serverAtShutdown
+        ? [...sessions.values()].filter((target) => target.socket._server === serverAtShutdown)
+        : [];
+    const shutdownChanges: RSessionConnectionChange[] = [];
+    let clearActive = false;
+    for (const target of sessionsAtShutdown) {
+        if (sessions.get(target.sessionId) !== target) {
+            continue;
+        }
+        sessions.delete(target.sessionId);
+        terminalRegistry.releaseSession(target);
+        const disconnected = invalidateSessionConnection(target);
+        if (disconnected) {
+            shutdownChanges.push(disconnected);
+        }
+        if (activeSession === target) {
+            clearActive = true;
+        }
     }
-    activeConnections.clear();
-    pipeClient = undefined;
+    if (clearActive) {
+        void clearActiveSession();
+    }
+    for (const [sessionId, pending] of pendingSessionAttachments) {
+        if (pending.socket._server === serverAtShutdown) {
+            pendingSessionAttachments.delete(sessionId);
+            cancelSessionAttachment(pending);
+        }
+    }
+    // Queue removal of the fixed manual-attach path before a redeployed lifecycle
+    // can publish a replacement at the same path.
+    const manualCleanup = attachScriptPublication
+        .catch(() => undefined)
+        .then(async () => {
+            if (manualScriptPath) {
+                await removePathIfExists(manualScriptPath);
+            }
+        });
+    attachScriptPublication = manualCleanup;
+    // Snapshot and revoke before notifying; listeners may redeploy synchronously.
+    sessionSelectionRevision++;
+    revokeTerminalIntegrationSnapshot(terminalIntegrationSnapshot);
+    enqueueSessionConnectionChanges(shutdownChanges);
+    await Promise.allSettled([...pendingOperations, startupMonitorStopped]);
+    await manualCleanup.catch(() => undefined);
+    await consentStartup?.catch(() => undefined);
+    await consentService?.stop();
+    await toolConsentStartup?.catch(() => undefined);
+    await toolConsentService?.stop();
+    if (attachConsentService === consentService) {
+        attachConsentService = undefined;
+    }
+    if (consentDirectory) {
+        await removePathIfExists(consentDirectory);
+        if (attachConsentDirectory === consentDirectory) {
+            attachConsentDirectory = undefined;
+        }
+    }
+    if (attachConsentStartup === consentStartup) {
+        attachConsentStartup = undefined;
+    }
+    if (attachToolConsentService === toolConsentService) {
+        attachToolConsentService = undefined;
+    }
+    if (toolConsentDirectory) {
+        await removePathIfExists(toolConsentDirectory);
+        if (attachToolConsentDirectory === toolConsentDirectory) {
+            attachToolConsentDirectory = undefined;
+        }
+    }
+    if (attachToolConsentStartup === toolConsentStartup) {
+        attachToolConsentStartup = undefined;
+    }
+    // Await the startup snapshot so a server published by it can be closed below.
+    await serverStartup?.catch(() => undefined);
+    const pipePath = pipePathAtShutdown;
+    const server = serverAtShutdown;
 
-    if (globalSessionServer) {
+    const oldSockets = server
+        ? [...activeConnections].filter((socket) => socket._server === server)
+        : [];
+    for (const socket of oldSockets) {
+        socket.destroy();
+        for (const [sessionId, pending] of pendingSessionAttachments) {
+            if (pending.socket === socket) {
+                pendingSessionAttachments.delete(sessionId);
+                cancelSessionAttachment(pending);
+            }
+        }
+    }
+    if (pipeClient && pipeClient._server === server) {
+        pipeClient = undefined;
+    }
+
+    if (server) {
         await new Promise<void>((resolve) => {
             try {
-                globalSessionServer?.close(() => resolve());
+                server.close(() => resolve());
             } catch {
                 resolve();
             }
         });
-        globalSessionServer = undefined;
+        if (globalSessionServer === server) {
+            globalSessionServer = undefined;
+        }
     }
 
-    if (attachSessionScriptPath) {
-        await removePathIfExists(attachSessionScriptPath);
-        attachSessionScriptPath = undefined;
+    for (const scriptPath of preparationScripts) {
+        await removePathIfExists(scriptPath);
+        preparedAttachmentScripts.delete(scriptPath);
     }
 
     if (pipePath && pipePath.endsWith('.sock')) {
         await removePathIfExists(pipePath);
     }
 
-    globalPipePath = undefined;
-    globalSessionServerStartup = undefined;
+    if (attachmentLifecycleGeneration === shutdownGeneration) {
+        if (globalPipePath === pipePath) {
+            globalPipePath = undefined;
+        }
+        if (globalSessionServerStartup === serverStartup) {
+            globalSessionServerStartup = undefined;
+        }
+        if (attachSessionScriptPath === manualScriptPath) {
+            attachSessionScriptPath = undefined;
+        }
+        attachScriptPublication = Promise.resolve();
+    }
 }
 
 export async function activateRSession(): Promise<void> {
-    if (config().get<boolean>('sessionWatcher')) {
-        console.info('[activateRSession]');
-        const terminal = window.activeTerminal;
-        const pidArg = await terminal?.processId;
-        if (terminal) {
-            if (pidArg) {
-                const session = terminalSessions.get(String(pidArg));
-                if (session) {
-                    console.info(`[activateRSession] Found existing session for PID: ${pidArg}`);
-                    await activateSession(session);
-                    terminal.show();
+    const lifecycleGeneration = attachmentLifecycleGeneration;
+    if (!config().get<boolean>('sessionWatcher')) {
+        void window.showInformationMessage(
+            'This command requires that r.sessionWatcher be enabled.',
+        );
+        return;
+    }
+    const terminal = window.activeTerminal;
+    const focusOwner = (): Promise<void> | undefined => {
+        const owner = terminalRegistry.ownerOf(terminal);
+        if (!terminal || !owner) {
+            return undefined;
+        }
+        const activating = activateSession(owner);
+        const activationRevision = sessionSelectionRevision;
+        return activating.then(() => {
+            if (
+                activationRevision === sessionSelectionRevision &&
+                terminalRegistry.ownerOf(terminal) === owner
+            ) {
+                terminal.show();
+            }
+        });
+    };
+    const registration = terminal ? terminalIntegrations.get(terminal) : undefined;
+    if (registration?.active) {
+        void window.showInformationMessage(
+            'An R session attach is already in progress for this terminal.',
+        );
+        return;
+    }
+    if (terminal) {
+        pendingManualNativePidWaits.get(terminal)?.abort();
+    }
+    const focused = focusOwner();
+    if (focused) {
+        await focused;
+        return;
+    }
+
+    if (terminal) {
+        if (registration) {
+            if (!isLiveTerminal(terminal) || window.activeTerminal !== terminal) {
+                return;
+            }
+            // Supersede native attach operations that may still be waiting for PID or command I/O.
+            sessionSelectionRevision++;
+            const integrationSelectionRevision = sessionSelectionRevision;
+            const cancellation = new vscode.CancellationTokenSource();
+            let focusSubscription: vscode.Disposable = { dispose: () => undefined };
+            const run: TerminalIntegrationRun = {
+                cancellation,
+                cancel: () => {
+                    focusSubscription.dispose();
+                    cancellation.cancel();
+                },
+            };
+            registration.active = run;
+            focusSubscription = window.onDidChangeActiveTerminal((changed) => {
+                if (changed !== terminal) {
+                    run.cancel();
+                }
+            });
+            const isCurrentIntegration = () =>
+                terminalIntegrations.get(terminal) === registration &&
+                registration.active === run &&
+                !cancellation.token.isCancellationRequested &&
+                isLiveTerminal(terminal) &&
+                window.activeTerminal === terminal;
+            try {
+                if (!isCurrentIntegration()) {
                     return;
                 }
+                const attached = await registration.integration.attach(cancellation.token);
+                if (!isCurrentIntegration()) {
+                    return;
+                }
+                if (attached !== true) {
+                    return;
+                }
+                const owner = terminalRegistry.ownerOf(terminal);
+                if (!owner) {
+                    void window.showErrorMessage(
+                        'The external R terminal reported a successful attach but has no current session binding.',
+                    );
+                    return;
+                }
+                if (
+                    sessionSelectionRevision !== integrationSelectionRevision &&
+                    activeSession !== owner
+                ) {
+                    return;
+                }
+                const activation =
+                    activeSession === owner ? Promise.resolve() : activateSession(owner);
+                const activationRevision = sessionSelectionRevision;
+                await activation;
+                if (sessionSelectionRevision !== activationRevision) {
+                    return;
+                }
+                if (!isCurrentIntegration() || terminalRegistry.ownerOf(terminal) !== owner) {
+                    return;
+                }
+                terminal.show();
+            } catch (error) {
+                if (isCurrentIntegration()) {
+                    const detail = error instanceof Error ? error.message : String(error);
+                    void window.showErrorMessage(
+                        `Failed to attach the R session in this external terminal: ${detail}`,
+                    );
+                }
+            } finally {
+                focusSubscription.dispose();
+                cancellation.dispose();
+                if (registration.active === run) {
+                    registration.active = undefined;
+                }
+            }
+            return;
+        }
+    }
+
+    const selectionRevision = ++sessionSelectionRevision;
+    let nativePidWaitIsCurrent = () => true;
+    const isCurrent = () =>
+        lifecycleGeneration === attachmentLifecycleGeneration &&
+        !attachmentLifecycleStopping &&
+        selectionRevision === sessionSelectionRevision &&
+        terminal === window.activeTerminal &&
+        nativePidWaitIsCurrent() &&
+        (!terminal || (!isTerminalClosed(terminal) && !terminal.exitStatus));
+
+    let discoveryPath = terminal && terminalDiscoveryPath(terminal);
+    if (terminal && !discoveryPath) {
+        const controller = new AbortController();
+        pendingManualNativePidWaits.set(terminal, controller);
+        const focusSubscription = window.onDidChangeActiveTerminal((changed) => {
+            if (changed !== terminal) {
+                controller.abort();
+            }
+        });
+        let terminalPid: number | undefined;
+        try {
+            if (!isCurrent()) {
+                return;
+            }
+            const pidWait = await nativeTerminalPidWaits.waitFor(
+                terminal,
+                () => terminal.processId,
+                {
+                    signal: controller.signal,
+                    isEligible: () => isNativeTerminalEligible(terminal),
+                },
+            );
+            if (pidWait.kind === 'invalidated' || !pidWait.isCurrent() || !isCurrent()) {
+                return;
+            }
+            nativePidWaitIsCurrent = pidWait.isCurrent;
+            terminalPid = pidWait.value;
+        } finally {
+            focusSubscription.dispose();
+            if (pendingManualNativePidWaits.get(terminal) === controller) {
+                pendingManualNativePidWaits.delete(terminal);
             }
         }
-
-        // Restore the selected managed terminal before focusing another session.
-        const discoveryPath = terminal && (terminalDiscoveryPath(terminal) ||
-            (pidArg ? await findDiscoveryFileForTerminal(pidArg) : undefined));
-        if (terminal && discoveryPath && !isTerminalClosed(terminal)) {
-            const command = await getAttachSessionCommand();
+        if (!isCurrent()) {
+            return;
+        }
+        const focused = focusOwner();
+        if (focused) {
+            await focused;
+            return;
+        }
+        discoveryPath = terminalPid ? await findDiscoveryFileForTerminal(terminalPid) : undefined;
+        if (!isCurrent()) {
+            return;
+        }
+    }
+    const sendAttachCommand = async (): Promise<void> => {
+        const command = await getAttachSessionCommand();
+        if (!isCurrent()) {
+            return;
+        }
+        const focused = focusOwner();
+        if (focused) {
+            await focused;
+            return;
+        }
+        if (terminal && isLiveTerminal(terminal) && !terminalIntegrations.has(terminal)) {
             terminal.sendText(command, true);
             terminal.show();
-            return;
         }
-
-        if (activeSession) {
-            console.info('[activateRSession] Focusing terminal of the active session');
-            for (const term of window.terminals) {
-                const termPid = await term.processId;
-                if (termPid && terminalSessions.get(String(termPid)) === activeSession) {
-                    term.show();
-                    return;
-                }
-            }
-        }
-
-        if (config().get<boolean>('alwaysUseActiveTerminal')) {
-            if (terminal) {
-                const command = await getAttachSessionCommand();
-                terminal.sendText(command, true);
-                terminal.show();
-                return;
-            }
-
-            const action = await window.showInformationMessage(
-                'No active terminal is available. You can copy the attach command or create a managed R terminal.',
-                'Copy Attach Command',
-                'Create R Terminal'
-            );
-
-            if (action === 'Copy Attach Command') {
-                await connectToSession();
-                return;
-            }
-            if (action === 'Create R Terminal') {
-                await rTerminal.createRTerm();
-            }
-            return;
-        }
-
-        console.info('[activateRSession] Creating new R terminal');
-        await rTerminal.createRTerm();
-    } else {
-        void window.showInformationMessage('This command requires that r.sessionWatcher be enabled.');
+    };
+    if (!isCurrent()) {
+        return;
     }
+    const recovered = focusOwner();
+    if (recovered) {
+        await recovered;
+        return;
+    }
+    if (terminal && discoveryPath) {
+        await sendAttachCommand();
+        return;
+    }
+
+    // Focus the same association that execution and readiness recognize.
+    const active = activeSession && terminalRegistry.forSession(activeSession);
+    if (active) {
+        active.terminal.show();
+        return;
+    }
+
+    if (config().get<boolean>('alwaysUseActiveTerminal')) {
+        if (terminal) {
+            await sendAttachCommand();
+            return;
+        }
+        const action = await window.showInformationMessage(
+            'No active terminal is available. You can copy the attach command or create a managed R terminal.',
+            'Copy Attach Command',
+            'Create R Terminal',
+        );
+        if (!isCurrent()) {
+            return;
+        }
+        if (action === 'Copy Attach Command') {
+            await connectToSession();
+        } else if (action === 'Create R Terminal') {
+            await rTerminal.createRTerm();
+        }
+        return;
+    }
+    await rTerminal.createRTerm();
 }
 
 export function removeDirectory(dir: string): void {
     console.info(`[removeDirectory] dir: ${dir}`);
     if (fs.existsSync(dir)) {
         console.info('[removeDirectory] dir exists');
-        fs.readdirSync(dir)
-            .forEach((file) => {
-                const curPath = path.join(dir, file);
-                console.info(`[removeDirectory] Remove ${curPath}`);
-                fs.unlinkSync(curPath);
-            });
+        fs.readdirSync(dir).forEach((file) => {
+            const curPath = path.join(dir, file);
+            console.info(`[removeDirectory] Remove ${curPath}`);
+            fs.unlinkSync(curPath);
+        });
         console.info(`[removeDirectory] Remove dir ${dir}`);
         fs.rmdirSync(dir);
     }
@@ -987,7 +2394,7 @@ export function removeDirectory(dir: string): void {
 }
 
 export function sessionDirectoryExists(): boolean {
-    return (fs.existsSync(sessionDir));
+    return fs.existsSync(sessionDir);
 }
 
 export function removeSessionFiles(): void {
@@ -998,60 +2405,76 @@ export function removeSessionFiles(): void {
     console.info('[removeSessionFiles] Done');
 }
 
-async function updatePlot() {
-    if (!globalPipePath) {return;}
-    await globalPlotManager?.showStandardPlot();
-}
-
-export function deferWorkspaceRefresh(): void {
-    if (workspaceRefreshTimer) {
-        clearTimeout(workspaceRefreshTimer);
-        workspaceRefreshTimer = undefined;
+export function deferWorkspaceRefresh(terminal?: vscode.Terminal): void {
+    const target = terminal ? terminalRegistry.ownerOf(terminal) : activeSession;
+    if (target) {
+        workspaceRefreshes.get(target)?.defer();
     }
 }
 
-function scheduleWorkspaceRefresh(delayMs: number = 500): void {
-    workspaceRefreshPending = true;
-    if (workspaceRefreshTimer) {
-        clearTimeout(workspaceRefreshTimer);
+function workspaceRefreshFor(target: Session): WorkspaceRefreshScheduler<WorkspaceData> {
+    let refresh = workspaceRefreshes.get(target);
+    if (!refresh) {
+        refresh = new WorkspaceRefreshScheduler<WorkspaceData>(
+            async () => {
+                const response = await sessionRequest(
+                    { method: 'workspace', params: { revision: target.workspaceData.revision } },
+                    target,
+                );
+                if (!response) {
+                    return undefined;
+                }
+                if ((response as { unchanged?: boolean }).unchanged) {
+                    return target.workspaceData;
+                }
+                return response as WorkspaceData;
+            },
+            (data) => {
+                if (data === target.workspaceData) {
+                    invalidateWorkspaceChildren(target);
+                } else {
+                    updateSessionWorkspace(target, data);
+                }
+            },
+            () =>
+                sessions.get(target.sessionId) === target &&
+                !target.workspaceUnavailable &&
+                isConnectedSession(target),
+            (error) => console.error('[updateWorkspace]', error),
+        );
+        workspaceRefreshes.set(target, refresh);
     }
-    workspaceRefreshTimer = setTimeout(() => {
-        workspaceRefreshTimer = undefined;
-        void runWorkspaceRefresh();
-    }, delayMs);
+    return refresh;
 }
 
-async function runWorkspaceRefresh(): Promise<void> {
-    if (workspaceRefreshInProgress || !workspaceRefreshPending) {
-        return;
-    }
-    workspaceRefreshPending = false;
-    workspaceRefreshInProgress = true;
-    try {
-        await updateWorkspace();
-    } finally {
-        workspaceRefreshInProgress = false;
-        if (workspaceRefreshPending) {
-            scheduleWorkspaceRefresh();
-        }
+function scheduleWorkspaceRefresh(delayMs: number = 500, target = activeSession): void {
+    if (target) {
+        workspaceRefreshFor(target).invalidate(delayMs);
     }
 }
 
-export async function updateWorkspace() {
-    const requestedSession = activeSession;
-    if ((!globalPipePath && !requestedSession?.requester) || !requestedSession || requestedSession.workspaceUnavailable) {return;}
-    try {
-        const response = await sessionRequest({ method: 'workspace' }, requestedSession);
-        if (response && sessions.get(requestedSession.sessionId) === requestedSession) {
-            updateSessionWorkspace(requestedSession, response as WorkspaceData);
-            console.info('[updateWorkspace] Done');
-        }
-    } catch (e) {
-        console.error(e);
+/** Resolve dirty metadata for the document's owner without selecting that session. */
+export function ensureSessionWorkspace(target: Session): Promise<void> {
+    // Interactive agents own invalidation and publish their complete cached workspace.
+    if (target.requester) {
+        return Promise.resolve();
+    }
+    return workspaceRefreshFor(target).ensure();
+}
+
+export async function updateWorkspace(): Promise<void> {
+    if (activeSession) {
+        const refresh = workspaceRefreshFor(activeSession);
+        refresh.invalidate();
+        await refresh.ensure();
     }
 }
 
-export async function showBrowser(url: string, title: string, viewer: string | boolean): Promise<void> {
+export async function showBrowser(
+    url: string,
+    title: string,
+    viewer: string | boolean,
+): Promise<void> {
     console.info(`[showBrowser] uri: ${url}, viewer: ${viewer.toString()}`);
     const uri = Uri.parse(url);
     if (viewer === false) {
@@ -1083,154 +2506,82 @@ export function openExternalBrowser(): void {
     }
 }
 
-export async function showDataView(
-    source: string, type: string, title: string, file: string, viewer: string,
-    viewId?: string, navigation?: ListViewNavigation,
-    sessionId: string | null = activeSession?.sessionId ?? null,
-    stateGeneration?: number,
-): Promise<void> {
-    resDir ??= path.join(extensionContext.extensionPath, 'dist', 'resources');
-    console.info(`[showDataView] source: ${source}, type: ${type}, title: ${title}, file: ${file}, viewer: ${viewer}, viewId: ${String(viewId ?? '')}`);
-    const panelKey = JSON.stringify([sessionId, viewId]);
-
-    if (source === 'table') {
-        if (viewId) {
-            const existing = dynamicDataViewPanels.get(panelKey);
-            if (existing) {
-                if (stateGeneration !== undefined) {
-                    dynamicDataViewStateGenerations.set(existing, stateGeneration);
-                }
-                existing.title = title;
-                existing.reveal(existing.viewColumn, true);
-                existing.webview.html = await getTableHtml(existing.webview, undefined, title);
-                return;
-            }
-        }
-
-        const panel = window.createWebviewPanel('dataview', title,
-            {
-                preserveFocus: true,
-                viewColumn: ViewColumn[viewer as keyof typeof ViewColumn],
-            },
-            {
-                enableScripts: true,
-                enableFindWidget: true,
-                retainContextWhenHidden: true,
-                localResourceRoots: [Uri.file(resDir)],
-            });
-        panel.iconPath = new UriIcon('open-preview');
-        if (viewId) {
-            registerDataViewPanel(panel, panelKey, viewId, sessionId, stateGeneration);
-            attachDynamicDataViewBridge(panel, viewId, sessionId);
-        }
-        const content = await getTableHtml(panel.webview, file || undefined, title);
-        panel.webview.html = content;
-    } else if (source === 'list') {
-        if (viewId) {
-            const existing = dynamicDataViewPanels.get(panelKey);
-            if (existing) {
-                if (stateGeneration !== undefined) {
-                    dynamicDataViewStateGenerations.set(existing, stateGeneration);
-                }
-                existing.title = title;
-                existing.reveal(existing.viewColumn, true);
-                existing.webview.html = getListHtml(
-                    existing.webview, title, navigation
-                );
-                return;
-            }
-        }
-
-        const panel = window.createWebviewPanel('dataview', title,
-            {
-                preserveFocus: true,
-                viewColumn: ViewColumn[viewer as keyof typeof ViewColumn],
-            },
-            {
-                enableScripts: true,
-                enableFindWidget: true,
-                retainContextWhenHidden: true,
-                localResourceRoots: [Uri.file(resDir)],
-            });
-        panel.iconPath = new UriIcon('preview');
-        if (viewId) {
-            registerDataViewPanel(panel, panelKey, viewId, sessionId, stateGeneration);
-            const webview = panel.webview;
-            webview.onDidReceiveMessage(async (message: {
-                message?: string; index?: number; start?: number; requestId?: number;
-                path?: number[]; documentGeneration?: number;
-            }) => {
-                if (message.documentGeneration !== documentGenerations.get(webview)) {
-                    return;
-                }
-                if (!Array.isArray(message.path) || !message.path.every(index => Number.isSafeInteger(index) && index > 0)) {
-                    return;
-                }
-                if (message.message === 'listview/navigate' ||
-                    (message.message === 'listview/view' && Number.isSafeInteger(message.index))) {
-                    const result = await sessionRequest({
-                        method: message.message === 'listview/navigate' ? 'listview_navigate' : 'listview_view',
-                        params: { view_id: viewId, index: message.index, path: message.path },
-                    }, sessionId) as ListViewNavigation | boolean | undefined;
-                    if (message.documentGeneration !== documentGenerations.get(webview)) {
-                        return;
-                    }
-                    const navigation = result && typeof result === 'object' && Array.isArray(result.breadcrumbs)
-                        ? result : undefined;
-                    if (navigation) {
-                        panel.title = navigation.title;
-                    }
-                    void webview.postMessage({
-                        message: 'listview/navigation',
-                        documentGeneration: message.documentGeneration,
-                        requestId: message.requestId,
-                        navigation,
-                        error: result ? undefined : 'Unable to open this item. Check the R session and try again.',
-                    });
-                } else if (message.message === 'listview/page' && typeof message.start === 'number' &&
-                    Number.isInteger(message.start) && typeof message.requestId === 'number') {
-                    const page = await sessionRequest({
-                        method: 'workspace_children',
-                        params: { view_id: viewId, start: message.start, path: message.path },
-                    }, sessionId) as { children?: unknown; next_start?: number | null } | undefined;
-                    if (message.documentGeneration !== documentGenerations.get(webview)) {
-                        return;
-                    }
-                    void webview.postMessage({
-                        message: 'listview/page',
-                        documentGeneration: message.documentGeneration,
-                        requestId: message.requestId,
-                        ...page,
-                        error: Array.isArray(page?.children) ? undefined : 'Unable to load items. Check the R session and try again.',
-                    });
-                }
-            });
-        }
-        panel.webview.html = getListHtml(
-            panel.webview, title, navigation
-        );
-    } else {
-        await commands.executeCommand('vscode.open', Uri.file(file), {
-            preserveFocus: true,
-            preview: true,
-            viewColumn: ViewColumn[viewer as keyof typeof ViewColumn],
-        });
-    }
-    console.info('[showDataView] Done');
+function getViewerSessionHtml(sessionId: string | null): string {
+    return getViewerSessionContext(sessionId)?.getHtml() ?? '';
 }
 
-export async function getTableHtml(webview: Webview, file: string | undefined, title: string): Promise<string> {
-    const pageSize = config().get<number>('session.data.pageSize', 500);
-    if (!file) {
-        const documentGeneration = ++documentGenerationRevision;
-        documentGenerations.set(webview, documentGeneration);
-        return `
+export function attachViewerSessionBridge(
+    panel: vscode.WebviewPanel,
+    sessionId: string | null,
+): void {
+    getViewerSessionContext(sessionId)?.attach(panel);
+}
+
+export function getViewerSessionContext(
+    sessionId: string | null,
+    saved?: ViewerSessionSource,
+): ViewerSessionContext | undefined {
+    const attached = sessions.get(sessionId ?? '');
+    // A saved Viewer belongs to its original process, never a replacement.
+    const owner =
+        saved &&
+        (saved.processExited ||
+            !attached ||
+            sessionProcessIdentity(attached) !== sessionProcessIdentity(saved))
+            ? saved
+            : attached;
+    return owner ? createViewerSessionContext(owner, sessionProcessMonitor) : undefined;
+}
+
+export function resolvePlotSession(source: ViewerSessionSource): Session | undefined {
+    const target = sessions.get(source.sessionId);
+    return target &&
+        !target.processExited &&
+        isConnectedSession(target) &&
+        sessionProcessIdentity(target) === sessionProcessIdentity(source)
+        ? target
+        : undefined;
+}
+
+// JGD connects over a local socket and labels devices as r-<pid>-<device>.
+// Never infer ownership from whichever terminal happens to be active.
+export function resolveJgdSessionSource(deviceLabel: string): ViewerSessionSource | undefined {
+    const match = /^r-(\d+)-\d+$/.exec(deviceLabel);
+    if (!match) {
+        return undefined;
+    }
+    const owners = [...sessions.values()].filter(
+        (owner) =>
+            owner.pid === match[1] &&
+            owner.rVer &&
+            isLocalHost(owner.host) &&
+            !owner.processExited &&
+            isConnectedSession(owner),
+    );
+    return owners.length === 1 ? getViewerSessionContext(owners[0].sessionId)?.source : undefined;
+}
+
+export function getTableHtml(
+    webview: Webview,
+    title: string,
+    sessionId: string | null = null,
+    refreshable = false,
+    tracking?: JdvTracking,
+    resources = resDir,
+): string {
+    const sessionHtml = getViewerSessionHtml(sessionId);
+    const codicons = webview.asWebviewUri(Uri.file(path.join(resources, 'codicon.css'))).toString();
+    const pageSize = config().get<number>('session.data.pageSize', 0);
+    const documentGeneration = ++documentGenerationRevision;
+    documentGenerations.set(webview, documentGeneration);
+    return `
 <!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>${escapeHtml(title)}</title>
+    <link rel="stylesheet" href="${codicons}">
     <style media="only screen">
     html, body {
         height: 100%;
@@ -1398,7 +2749,7 @@ export async function getTableHtml(webview: Webview, file: string | undefined, t
     ${getDataViewerColumnPanelStyle()}
     ${getDataViewerStyle()}
     </style>
-    <script src="${String(webview.asWebviewUri(Uri.file(path.join(resDir, 'ag-grid-community.min.noStyle.js'))))}"></script>
+    <script src="${String(webview.asWebviewUri(Uri.file(path.join(resources, 'ag-grid-community.min.noStyle.js'))))}"></script>
     <script>
     const vscode = typeof acquireVsCodeApi === 'function' ? acquireVsCodeApi() : { postMessage: () => {} };
     const documentGeneration = ${documentGeneration};
@@ -1412,11 +2763,24 @@ export async function getTableHtml(webview: Webview, file: string | undefined, t
     let filteredRows = 0;
     let totalRows = 0;
     let isFiltered = false;
+    let sequentialKnownTotal;
+    let sequentialProgress;
     let verticalScrollbar;
     let scrollbarPositionAttached = false;
     let scrollbarPressed = false;
     const LONG_FETCH_DELAY_MS = 2000;
     const rowNumberFormatter = new Intl.NumberFormat();
+    function renderSequentialRowCount() {
+        if (sequentialProgress) {
+            const { loadedRows, totalRows, notice } = sequentialProgress;
+            const complete = Number.isFinite(totalRows);
+            const rowCount = document.querySelector('#viewerRowCount');
+            rowCount.textContent = formatSequentialRowCount(
+                complete ? totalRows : loadedRows, sequentialKnownTotal, complete
+            );
+            rowCount.title = notice || '';
+        }
+    }
     function clearLongFetchTimer() {
         if (longFetchTimer) {
             clearTimeout(longFetchTimer);
@@ -1598,6 +2962,11 @@ export async function getTableHtml(webview: Webview, file: string | undefined, t
 
     window.addEventListener('message', (event) => {
         const data = event.data;
+        if (data?.message === 'dataview/rowCount' && data.documentGeneration === documentGeneration) {
+            sequentialKnownTotal = data.knownTotal;
+            renderSequentialRowCount();
+            return;
+        }
         if (!data || data.message !== 'dataview/response' ||
             data.documentGeneration !== documentGeneration) {
             return;
@@ -1640,10 +3009,30 @@ export async function getTableHtml(webview: Webview, file: string | undefined, t
             const info = document.createElement('span');
             info.textContent = 'Full data';
             info.title = 'This view retains the full object without a copy. Reference edits may appear here. Reopen from the cell to refresh after edits. Sorting and filtering scan the full data.';
-            document.querySelector('#viewerToolbar').append(info);
+            document.querySelector('#viewerInfo').prepend(info);
+        }
+        if (init.sequential) {
+            viewerMissingText = 'null';
+            sequentialProgress = { loadedRows: 0, totalRows: null };
+            sequentialKnownTotal ??= init.knownTotal;
+            const info = document.createElement('span');
+            info.textContent = 'Arrow stream';
+            info.title = 'Rows are read from the Arrow stream as you scroll. Sorting and filtering are not available.';
+            document.querySelector('#viewerInfo').prepend(info);
         }
         const bigintFields = prepareViewerColumns(columns);
         updateViewerRowCount(filteredRows, totalRows);
+        let sequentialTooltips = init.headerTooltips;
+        if (init.sequential) {
+            renderSequentialRowCount();
+            // Types are named from the descriptor until a decoded page gives the full type.
+            for (const column of columns) {
+                const descriptorTooltip = column.headerTooltip;
+                if (typeof descriptorTooltip === 'string') {
+                    column.headerTooltip = () => sequentialTooltips?.[column.field] ?? descriptorTooltip;
+                }
+            }
+        }
         const rowIndexColumn = columns.find(column => column.field === '0');
         if (rowIndexColumn) {
             rowIndexColumn.headerValueGetter = () => isFiltered
@@ -1662,12 +3051,29 @@ export async function getTableHtml(webview: Webview, file: string | undefined, t
                         endRow: params.endRow,
                         sortModel: params.sortModel,
                         filterModel: params.filterModel,
+                        // Fetch only displayed columns; wide tables otherwise cost R a lot per block.
+                        columns: params.api.getAllDisplayedColumns()
+                            .map(column => column.getColDef().field)
+                            .filter(field => field !== '0'),
                     });
-                    filteredRows = result.totalRows;
-                    totalRows = result.totalUnfiltered;
-                    isFiltered = Object.keys(params.filterModel || {}).length > 0;
+                    const nextFilteredRows = Number.isFinite(result.totalRows) ? result.totalRows : result.loadedRows;
+                    const nextTotalRows = Number.isFinite(result.totalUnfiltered) ? result.totalUnfiltered : result.loadedRows;
+                    const nextIsFiltered = Object.keys(params.filterModel || {}).length > 0;
+                    const headerNeedsRefresh = filteredRows !== nextFilteredRows ||
+                        totalRows !== nextTotalRows || isFiltered !== nextIsFiltered;
+                    filteredRows = nextFilteredRows;
+                    totalRows = nextTotalRows;
+                    isFiltered = nextIsFiltered;
                     updateViewerRowCount(filteredRows, totalRows);
-                    gridApi?.refreshHeader();
+                    if (init.sequential) {
+                        sequentialKnownTotal ??= result.knownTotal;
+                        sequentialTooltips ??= result.headerTooltips;
+                        sequentialProgress = result;
+                        renderSequentialRowCount();
+                    }
+                    if (headerNeedsRefresh) {
+                        gridApi?.refreshHeader();
+                    }
                     updateScrollPosition();
                     const resolvedLastRow = Number.isFinite(result.totalRows) ? result.totalRows : result.lastRow;
                     const rows = prepareViewerRows(result.rows || [], bigintFields);
@@ -1691,6 +3097,12 @@ export async function getTableHtml(webview: Webview, file: string | undefined, t
             onPaginationChanged: updateScrollPosition,
             onGridSizeChanged: updateFetchStatusPosition,
             onDisplayedColumnsChanged: updateFetchStatusPosition,
+            onColumnVisible: function(event) {
+                // Cached rows lack columns that were hidden when they were fetched.
+                if (!init.sequential && (event.columns || []).some(column => column.isVisible())) {
+                    event.api.purgeInfiniteCache();
+                }
+            },
             onFirstDataRendered: function() {
                 updateFetchStatusPosition();
                 attachScrollbarPositionIndicator();
@@ -1702,6 +3114,10 @@ export async function getTableHtml(webview: Webview, file: string | undefined, t
             console.log('[dataview] Creating grid with options:', gridOptions);
             gridApi = window.agGrid.createGrid(gridDiv, gridOptions);
             initializeViewerToolbar();
+            if (init.sequential) {
+                // Arrow streams are read forward only; jdv offers no sorting or filtering.
+                document.querySelector('#viewerFilters').disabled = true;
+            }
             console.log('[dataview] Grid created successfully');
             updateFetchStatusPosition();
         } catch (e) {
@@ -1715,6 +3131,43 @@ export async function getTableHtml(webview: Webview, file: string | undefined, t
         const retryBtn = document.querySelector('#fetchRetryBtn');
         if (retryBtn) {
             retryBtn.addEventListener('click', retryCurrentPage);
+        }
+
+        window.addEventListener('message', (event) => {
+            const data = event.data;
+            if (data && data.message === 'viewer/openFailed' &&
+                data.documentGeneration === documentGeneration) {
+                setFetchStatus('error', data.error || 'Unable to open this cell.', false);
+            }
+        });
+
+        const refreshBtn = document.querySelector('#viewerRefresh');
+        if (refreshBtn) {
+            refreshBtn.addEventListener('click', () => {
+                refreshBtn.disabled = true;
+                setFetchStatus('loading', 'Refreshing...', false);
+                vscode.postMessage({ message: 'dataview/refresh', documentGeneration });
+            });
+            // A successful refresh replaces this document, so only failures arrive.
+            window.addEventListener('message', (event) => {
+                const data = event.data;
+                if (data && data.message === 'viewer/refreshFailed' &&
+                    data.documentGeneration === documentGeneration) {
+                    refreshBtn.disabled = false;
+                    setFetchStatus('error', data.error || 'Unable to refresh.', false);
+                }
+            });
+        }
+
+        ${
+            tracking
+                ? getFollowScript(
+                      tracking,
+                      'viewerFollow',
+                      '',
+                      "setFetchStatus('error', message.error || 'Unable to change following.', false);",
+                  )
+                : ''
         }
 
         updateTheme();
@@ -1737,7 +3190,7 @@ export async function getTableHtml(webview: Webview, file: string | undefined, t
     </script>
 </head>
 <body>
-    ${getDataViewerToolbarHtml()}
+    ${getDataViewerToolbarHtml(sessionHtml, refreshable, tracking !== undefined)}
     <div id="gridContainer">
         <div id="myGrid" style="height: 100%;"></div>
         ${getDataViewerColumnPanelHtml()}
@@ -1747,170 +3200,7 @@ export async function getTableHtml(webview: Webview, file: string | undefined, t
             <button id="fetchRetryBtn" type="button">Retry</button>
         </div>
     </div>
-</body>
-</html>
-`;
-    }
-
-    const content = await readContent(file, 'utf8');
-    return `
-<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>${escapeHtml(title)}</title>
-    <style media="only screen">
-    html, body {
-        height: 100%;
-        width: 100%;
-        margin: 0;
-        box-sizing: border-box;
-        -webkit-overflow-scrolling: touch;
-    }
-
-    html {
-        position: absolute;
-        top: 0;
-        left: 0;
-        padding: 0;
-        overflow: auto;
-    }
-
-    body {
-        padding: 0;
-        overflow: auto;
-    }
-
-    /* Styling for wrapper and header */
-
-    [class*="vscode"] div.ag-root-wrapper {
-        background-color: var(--vscode-editor-background);
-    }
-
-    [class*="vscode"] div.ag-header {
-        background-color: var(--vscode-sideBar-background);
-    }
-
-    [class*="vscode"] div.ag-header-cell[aria-sort="ascending"], div.ag-header-cell[aria-sort="descending"] {
-        color: var(--vscode-textLink-activeForeground);
-    }
-
-    /* Styling for rows and cells */
-
-    [class*="vscode"] div.ag-row {
-        color: var(--vscode-editor-foreground);
-    }
-
-    [class*="vscode"] .ag-row-hover {
-        background-color: var(--vscode-list-hoverBackground) !important;
-        color: var(--vscode-list-hoverForeground);
-    }
-
-    [class*="vscode"] .ag-row-selected {
-        background-color: var(--vscode-editor-selectionBackground) !important;
-        color: var(--vscode-editor-selectionForeground) !important;
-    }
-
-    [class*="vscode"] div.ag-row-even {
-        border: 0px;
-        background-color: var(--vscode-editor-background);
-    }
-
-    [class*="vscode"] div.ag-row-odd {
-        border: 0px;
-        background-color: var(--vscode-sideBar-background);
-    }
-
-    [class*="vscode"] div.ag-ltr div.ag-has-focus div.ag-cell-focus:not(div.ag-cell-range-selected) {
-        border-color: var(--vscode-editorCursor-foreground);
-    }
-
-    /* Styling for the filter pop-up */
-
-    [class*="vscode"] div.ag-menu {
-        background-color: var(--vscode-notifications-background);
-        color: var(--vscode-notifications-foreground);
-        border-color: var(--vscode-notifications-border);
-    }
-
-    [class*="vscode"] div.ag-filter-apply-panel-button {
-        background-color: var(--vscode-button-background);
-        color: var(--vscode-button-foreground);
-        border: 0;
-        padding: 5px 10px;
-        font-size: 12px;
-    }
-
-    [class*="vscode"] div.ag-picker-field-wrapper {
-        background-color: var(--vscode-editor-background);
-        color: var(--vscode-editor-foreground);
-        border-color: var(--vscode-notificationCenter-border);
-    }
-
-    [class*="vscode"] input[class^=ag-] {
-        border-color: var(--vscode-notificationCenter-border) !important;
-    }
-
-    [class*="vscode"] .text-left {
-        text-align: left;
-    }
-
-    [class*="vscode"] .text-right {
-        text-align: right;
-    }
-    ${getDataViewerStyle()}
-    ${getDataViewerColumnPanelStyle()}
-    </style>
-    <script src="${String(webview.asWebviewUri(Uri.file(path.join(resDir, 'ag-grid-community.min.noStyle.js'))))}"></script>
-    <script>
-    const vscode = typeof acquireVsCodeApi === 'function' ? acquireVsCodeApi() : {};
-    let gridApi;
-    ${getDataViewerColumnPanelScript()}
-    ${getDataViewerScript()}
-    const data = ${String(content).replace(/</g, '\\u003c')};
-    const bigintFields = prepareViewerColumns(data.columns);
-    function updateTheme() {
-        if (gridApi) {
-            gridApi.setGridOption('theme', getAgTheme());
-        }
-    }
-    document.addEventListener('DOMContentLoaded', () => {
-        const gridOptions = {
-            ...getViewerGridOptions(${pageSize}),
-            columnDefs: data.columns,
-            rowData: prepareViewerRows(data.data, bigintFields),
-            rowSelection: {
-                mode: 'multiRow', checkboxes: false, headerCheckbox: false,
-                enableClickSelection: true
-            },
-            onModelUpdated: event => updateViewerRowCount(event.api.getDisplayedRowCount(), data.data.length)
-        };
-        const gridDiv = document.querySelector('#myGrid');
-        gridApi = window.agGrid.createGrid(gridDiv, gridOptions);
-        initializeViewerToolbar();
-        updateTheme();
-    });
-    function onload() {
-        updateTheme();
-        const observer = new MutationObserver(function (event) {
-            updateTheme();
-        });
-        observer.observe(document.body, {
-            attributes: true,
-            attributeFilter: ['class'],
-            childList: false,
-            characterData: false
-        });
-    }
-    </script>
-</head>
-<body onload='onload()'>
-    ${getDataViewerToolbarHtml()}
-    <div id="gridContainer">
-        <div id="myGrid" style="height: 100%;"></div>
-        ${getDataViewerColumnPanelHtml()}
-    </div>
+    <script>${getViewerSessionScript()}</script>
 </body>
 </html>
 `;
@@ -1919,13 +3209,15 @@ export async function getTableHtml(webview: Webview, file: string | undefined, t
 export function getListHtml(
     webview: Webview,
     title: string,
-    navigation?: ListViewNavigation
+    navigation?: ListViewNavigation,
+    sessionId: string | null = null,
+    refreshable = false,
+    tracking?: JdvTracking,
+    resources = resDir,
 ): string {
     const documentGeneration = ++documentGenerationRevision;
     documentGenerations.set(webview, documentGeneration);
-    const codicons = webview.asWebviewUri(
-        Uri.file(path.join(resDir, 'codicon.css'))
-    ).toString();
+    const codicons = webview.asWebviewUri(Uri.file(path.join(resources, 'codicon.css'))).toString();
 
     return `
 <!doctype HTML>
@@ -1947,98 +3239,32 @@ export function getListHtml(
         font-family: var(--vscode-font-family);
         font-size: var(--vscode-font-size);
     }
-    #list { flex: 1; min-height: 0; overflow: auto; }
-    .navigation {
-        display: flex;
-        align-items: center;
-        gap: 12px;
-        padding: 6px 8px;
-        min-height: 28px;
-        border-bottom: 1px solid var(--vscode-panel-border);
-        background: var(--vscode-breadcrumb-background, var(--vscode-editor-background));
-    }
-    #back { gap: 4px; padding: 4px 6px; flex-shrink: 0; border-radius: 3px; }
-    #back:disabled { opacity: 0.4; cursor: default; background: transparent; }
-    .codicon { flex-shrink: 0; }
-    #breadcrumbs {
-        display: flex;
-        align-items: center;
-        gap: 2px;
-        overflow-x: auto;
-        color: var(--vscode-breadcrumb-foreground);
-    }
-    .breadcrumb { padding: 4px; white-space: nowrap; border-radius: 3px; }
-    button.breadcrumb:hover { color: var(--vscode-breadcrumb-focusForeground); }
-    .breadcrumb[aria-current] { color: var(--vscode-breadcrumb-activeSelectionForeground); }
-    #navigation-status { padding: 0 8px; color: var(--vscode-errorForeground); }
-    .item {
-        display: flex;
-        align-items: center;
-        gap: 12px;
-        min-height: 28px;
-        padding: 2px 8px;
-    }
-    .item:hover {
-        background-color: var(--vscode-list-hoverBackground);
-        color: var(--vscode-list-hoverForeground);
-    }
-    summary.item { cursor: pointer; list-style: none; }
-    summary.item::-webkit-details-marker { display: none; }
-    .arrow { width: 16px; height: 16px; flex-shrink: 0; }
-    summary > .arrow {
-        color: var(--vscode-icon-foreground, currentColor);
-    }
-    details[open] > summary > .arrow { transform: rotate(90deg); }
-    .children { margin-left: 24px; }
-    button:focus-visible, summary:focus-visible { outline: 1px solid var(--vscode-focusBorder); }
-    .label {
-        min-width: 140px;
-        color: var(--vscode-symbolIcon-fieldForeground);
-        white-space: nowrap;
-    }
-    body.vector .label {
-        min-width: 64px;
-    }
-    body.vector .item {
-        gap: 8px;
-    }
-    .str {
-        flex: 1;
-        color: var(--vscode-descriptionForeground);
-        white-space: pre-wrap;
-    }
-    button {
-        display: flex;
-        align-items: center;
-        border: 0;
-        padding: 2px;
-        color: var(--vscode-foreground);
-        background: transparent;
-        cursor: pointer;
-        font: inherit;
-    }
-    button:hover {
-        background-color: var(--vscode-toolbar-hoverBackground);
-    }
-    .load-more {
-        margin: 8px;
-    }
-    .load-more[hidden] {
-        display: none;
-    }
+    ${listViewerStyle}
     </style>
 </head>
-<body>
+<body class="r-list-viewer">
     <div class="navigation">
-        <button id="back" title="Back" aria-label="Back" disabled><span class="codicon codicon-arrow-left" aria-hidden="true"></span>Back</button>
-        <nav id="breadcrumbs" aria-label="Object path"></nav>
+        <button id="back" class="back" title="Back" aria-label="Back" disabled><span class="codicon codicon-arrow-left" aria-hidden="true"></span>Back</button>
+        <nav id="breadcrumbs" class="breadcrumbs" aria-label="Object path"></nav>
+        <button id="reset" class="reset" title="Reset to initial view" aria-label="Reset to initial view"><span class="codicon codicon-discard" aria-hidden="true"></span>Reset</button>
+        ${refreshable ? '<button id="refresh" class="refresh" title="Rebuild this view from the current value of the R object" aria-label="Refresh"><span class="codicon codicon-refresh" aria-hidden="true"></span>Refresh</button>' : ''}
+        ${tracking ? '<button id="follow" class="follow" aria-pressed="false" aria-label="Follow"><span class="codicon codicon-eye" aria-hidden="true"></span>Follow</button>' : ''}
+        ${getViewerSessionHtml(sessionId)}
     </div>
-    <div id="navigation-status" role="status"></div>
-    <div id="list"></div>
+    <div id="navigation-status" class="navigation-status" role="status"></div>
+    <div id="list" class="list"></div>
     <script>
-    ${getListViewerScript(documentGeneration, navigation ?? {
-        title, path: [], breadcrumbs: [{ label: title, path: [] }],
-    })}
+    ${getListViewerScript(
+        documentGeneration,
+        navigation ?? {
+            title,
+            path: [],
+            breadcrumbs: [{ label: title, path: [] }],
+        },
+        refreshable,
+        tracking,
+    )}
+    ${getViewerSessionScript()}
     </script>
 </body>
 </html>
@@ -2048,15 +3274,50 @@ export function getListHtml(
 import * as rstudioapi from './rstudioapi';
 
 export async function activateSession(session: Session): Promise<void> {
+    sessionSelectionRevision++;
+    if (activeSession && activeSession !== session) {
+        workspaceRefreshes.get(activeSession)?.defer();
+    }
     activeSession = session;
     const refreshed = refreshActiveSession(session);
-    if (!session.workspaceUnavailable) { scheduleWorkspaceRefresh(); }
+    if (!session.workspaceUnavailable) {
+        scheduleWorkspaceRefresh();
+    }
     await refreshed;
+}
+
+/** Reconcile the selected connection before considering automatic attach selection. */
+function activateAttachedSession(
+    session: Session,
+    previous: Session | undefined,
+    selectionRevision: number,
+    selectedTerminal: vscode.Terminal | undefined,
+): Promise<void> {
+    // Replacing the selected connection preserves the user's logical session choice,
+    // even if that same session was reselected while discovery was pending.
+    if (previous && activeSession === previous) {
+        return activateSession(session);
+    }
+
+    // Automatic selection may not override a newer choice of a different session.
+    if (
+        selectionRevision !== sessionSelectionRevision ||
+        selectedTerminal !== window.activeTerminal
+    ) {
+        return Promise.resolve();
+    }
+    const selected = terminalRegistry.associationFor(selectedTerminal);
+    const hasNativeTerminal = terminalRegistry.forSession(session)?.kind === 'native';
+    const shouldPreserveSelectedTerminal = hasNativeTerminal || selected?.kind === 'explicit';
+    const preferred = shouldPreserveSelectedTerminal ? selected?.session : undefined;
+    return activateSession(preferred ?? session);
 }
 
 async function refreshActiveSession(session: Session): Promise<void> {
     pipeClient = session.socket;
-    if (!session.requester) { globalPipePath = session.pipePath; }
+    if (!session.requester) {
+        globalPipePath = session.pipePath;
+    }
     pid = session.pid;
     rVer = session.rVer;
     info = session.info;
@@ -2065,8 +3326,7 @@ async function refreshActiveSession(session: Session): Promise<void> {
     workspaceData = session.workspaceData;
 
     if (sessionStatusBarItem) {
-        const version = rVer.replace(/^R (?:version )?/, '').replace(/\s+\(.*/, '');
-        sessionStatusBarItem.text = `R ${version}: ${pid}`;
+        sessionStatusBarItem.text = formatSessionLabel(rVer, pid);
         sessionStatusBarItem.tooltip = `${info.version || rVer}\nProcess ID: ${pid}\nCommand: ${info.command}\nStart time: ${info.start_time}\nClick to attach to active terminal.`;
         sessionStatusBarItem.show();
     }
@@ -2075,17 +3335,43 @@ async function refreshActiveSession(session: Session): Promise<void> {
 }
 
 /** Activate a connected session by its stable protocol identity. */
-export async function activateSessionById(sessionId: string): Promise<boolean> {
+export async function activateSessionById(
+    sessionId: string,
+    options?: RSessionActivationOptions,
+): Promise<boolean> {
     if (typeof sessionId !== 'string' || !sessionId.trim()) {
         return false;
     }
     const target = sessions.get(sessionId);
-    if (!enableSessionWatcher && !target?.requester) { return false; }
-    if (!target || (!target.requester && (!isCurrentSocket(target.socket) || target.socket.destroyed || !target.socket.writable))) {
+    if (!enableSessionWatcher && !target?.requester) {
         return false;
     }
+    if (
+        !target ||
+        !isConnectedSession(target) ||
+        (options?.connectionId !== undefined &&
+            (target.requester ||
+                !target.connectionId ||
+                target.connectionId !== options.connectionId)) ||
+        (options?.select !== undefined && typeof options.select !== 'boolean')
+    ) {
+        return false;
+    }
+    const connectionId = target.connectionId;
+    const terminal = options?.terminal;
+    if (terminal && !terminalRegistry.bindExplicit(terminal, target)) {
+        return false;
+    }
+    const isStillCurrent = () =>
+        sessions.get(sessionId) === target &&
+        isConnectedSession(target) &&
+        target.connectionId === connectionId &&
+        (!terminal || terminalRegistry.ownerOf(terminal) === target);
+    if (options?.select === false) {
+        return isStillCurrent();
+    }
     await activateSession(target);
-    return true;
+    return isStillCurrent();
 }
 
 export function resetStatusBar(): void {
@@ -2099,39 +3385,137 @@ function isLocalHost(host: string): boolean {
     return host.length > 0 && host.toLocaleLowerCase() === os.hostname().toLocaleLowerCase();
 }
 
-async function findLocalTerminalPid(rPid: string): Promise<string | undefined> {
-    const candidates = new Map<number, vscode.Terminal>();
-    for (const terminal of window.terminals) {
-        const terminalPid = await terminal.processId;
-        if (terminalPid === undefined || isTerminalClosed(terminal) || terminal.exitStatus) { continue; }
-        if (String(terminalPid) === rPid) {
-            return String(terminalPid);
+interface NativeTerminalCandidate {
+    terminal: vscode.Terminal;
+    pid: string;
+    isCurrent: () => boolean;
+}
+
+function isNativeTerminalEligible(terminal: vscode.Terminal): boolean {
+    return isLiveTerminal(terminal) && !terminalIntegrations.has(terminal);
+}
+
+async function findLocalTerminal(
+    rPid: string,
+    signal?: AbortSignal,
+): Promise<NativeTerminalCandidate | undefined> {
+    const candidates = new Map<number, NativeTerminalCandidate>();
+    const pending = new Map<vscode.Terminal, AbortController>();
+    const cancelPending = (): void => {
+        for (const controller of pending.values()) {
+            controller.abort();
         }
-        candidates.set(terminalPid, terminal);
+    };
+    let invalidated = false;
+    let exactMatch!: (candidate: NativeTerminalCandidate) => void;
+    const exact = new Promise<NativeTerminalCandidate>((resolve) => {
+        exactMatch = resolve;
+    });
+    // A terminal's processId can remain pending indefinitely. Read candidates
+    // concurrently, return exact matches immediately, and bound other PID waits.
+    const timer = setTimeout(cancelPending, 1000);
+    signal?.addEventListener('abort', cancelPending, { once: true });
+    try {
+        if (signal?.aborted) {
+            return undefined;
+        }
+        const reads = window.terminals.filter(isNativeTerminalEligible).map(async (terminal) => {
+            if (signal?.aborted || invalidated) {
+                return;
+            }
+            const isCurrent = terminalRegistry.snapshot(terminal);
+            const controller = new AbortController();
+            pending.set(terminal, controller);
+            try {
+                const pidWait = await nativeTerminalPidWaits.waitFor(
+                    terminal,
+                    () => terminal.processId,
+                    {
+                        signal: controller.signal,
+                        isEligible: () => isNativeTerminalEligible(terminal),
+                    },
+                );
+                if (pidWait.kind === 'invalidated') {
+                    if (pidWait.reason === 'lifecycle') {
+                        invalidated = true;
+                        cancelPending();
+                    }
+                    return;
+                }
+                const terminalPid = pidWait.value;
+                const candidate = {
+                    terminal,
+                    pid: String(terminalPid),
+                    isCurrent: () =>
+                        !signal?.aborted &&
+                        pidWait.isCurrent() &&
+                        isCurrent() &&
+                        isNativeTerminalEligible(terminal),
+                };
+                if (terminalPid === undefined || !candidate.isCurrent()) {
+                    return;
+                }
+                candidates.set(terminalPid, candidate);
+                if (candidate.pid === rPid) {
+                    exactMatch(candidate);
+                }
+            } finally {
+                // Completed candidates keep their validity checks after we
+                // cancel unfinished reads on early return or at the deadline.
+                pending.delete(terminal);
+            }
+        });
+        const complete = Promise.all(reads).then(() => undefined);
+        const direct = await Promise.race([exact, complete]);
+        if (signal?.aborted || invalidated) {
+            return undefined;
+        }
+        if (direct?.isCurrent()) {
+            return direct;
+        }
+        await complete;
+    } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', cancelPending);
+        cancelPending();
     }
-    if (!candidates.size) { return undefined; }
-    // R.exe and other launchers may keep running while R attaches from a child.
+    if (signal?.aborted || invalidated) {
+        return undefined;
+    }
+    if (!candidates.size) {
+        return undefined;
+    }
     // Prefer the nearest terminal ancestor; never associate a sibling process.
     const ancestors = await getProcessAncestors(Number(rPid));
-    const attachedRPids = new Set([...sessions.values()]
-        .filter(session => isLocalHost(session.host) && !session.socket.destroyed)
-        .map(session => session.pid));
+    if (!ancestors) {
+        // Not knowing the ancestors does not rule out any terminal.
+        throw new Error('Could not read the process table');
+    }
+    const attachedRPids = new Set(
+        [...sessions.values()]
+            .filter((session) => isLocalHost(session.host) && !session.socket.destroyed)
+            .map((session) => session.pid),
+    );
     for (const pid of ancestors) {
         // A connected R owns its descendants; they must not take over its console.
-        if (attachedRPids.has(String(pid))) { return undefined; }
-        const terminal = candidates.get(pid);
-        if (terminal && !isTerminalClosed(terminal) && !terminal.exitStatus && window.terminals.includes(terminal)) {
-            return String(pid);
+        if (attachedRPids.has(String(pid))) {
+            return undefined;
+        }
+        const candidate = candidates.get(pid);
+        if (candidate?.isCurrent()) {
+            return candidate;
         }
     }
     return undefined;
 }
 
-export async function switchSessionByTerminal(terminal: vscode.Terminal | undefined): Promise<void> {
-    const terminalPid = await terminal?.processId;
-    const session = terminalPid ? terminalSessions.get(String(terminalPid)) : undefined;
-    if (session) {
-        await activateSession(session);
+export async function switchSessionByTerminal(
+    terminal: vscode.Terminal | undefined,
+): Promise<void> {
+    sessionSelectionRevision++;
+    const owner = terminalRegistry.ownerOf(terminal);
+    if (owner) {
+        await activateSession(owner);
     } else {
         resetStatusBar();
     }
@@ -2143,6 +3527,362 @@ function sendToSocket(socket: IpcSocket, data: Record<string, unknown>): void {
     }
 }
 
+const NATIVE_JDV_LISTENER_TIMEOUT = 3000;
+
+async function prepareNativeJdv(
+    sessionId: string,
+    hostKey: string,
+    pending: PendingSessionAttachment,
+): Promise<SessAttachJdv> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+        const address = await withRpcCancellation(
+            () =>
+                Promise.race([
+                    getJdvAddress(sessionId, hostKey),
+                    new Promise<never>((_resolve, reject) => {
+                        timer = setTimeout(
+                            () => reject(new Error('Timed out starting the jdv listener.')),
+                            NATIVE_JDV_LISTENER_TIMEOUT,
+                        );
+                    }),
+                ]),
+            pending.controller.signal,
+        );
+        return { address };
+    } catch (error) {
+        pending.releaseHost?.();
+        pending.releaseHost = undefined;
+        return {
+            unavailable: {
+                code: 'listener_failed',
+                message: error instanceof Error && error.message ? error.message : String(error),
+            },
+        };
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+function unsupportedSessProtocol(protocolVersion: unknown): string {
+    const found = protocolVersion === undefined ? 'missing' : JSON.stringify(protocolVersion);
+    return (
+        `Cannot attach R session: unsupported sess protocol version ${found}; this extension requires protocol version ${SESS_PROTOCOL_VERSION}. ` +
+        'Restart R terminals that VS Code started; in other R consoles, update sess to a version that supports this protocol.'
+    );
+}
+
+async function handleAttach(message: Record<string, unknown>, socket: IpcSocket) {
+    if (!isLiveSessionSocket(socket)) {
+        socket.destroy();
+        return;
+    }
+    const reject = (reason: string) => {
+        socket.end(rejectSessAttach(message.id, reason), () => socket.destroy());
+        void window.showErrorMessage(reason);
+    };
+    const id = message.id;
+    const legacyParams =
+        message.params && typeof message.params === 'object' && !Array.isArray(message.params)
+            ? (message.params as Record<string, unknown>)
+            : undefined;
+    if (
+        message.jsonrpc === '2.0' &&
+        id === undefined &&
+        legacyParams?.protocol_version !== undefined &&
+        legacyParams.protocol_version !== SESS_PROTOCOL_VERSION
+    ) {
+        // sess before protocol 3 sends attach as a notification without an id;
+        // tell its user how to recover instead of reporting a malformed request.
+        reject(unsupportedSessProtocol(legacyParams.protocol_version));
+        return;
+    }
+    if (message.jsonrpc !== '2.0' || !isSessRequestId(id)) {
+        reject('Cannot attach R session: expected a JSON-RPC 2.0 request with an id.');
+        return;
+    }
+    if (!message.params || typeof message.params !== 'object' || Array.isArray(message.params)) {
+        reject('Cannot attach R session: expected an attach metadata object.');
+        return;
+    }
+    const params = message.params as Record<string, unknown>;
+    const protocolVersion = params.protocol_version;
+    const sessionId = typeof params.session_id === 'string' ? params.session_id.trim() : '';
+    const host = typeof params.host === 'string' ? params.host : '';
+    const attachmentId =
+        params.attachment_id === undefined || params.attachment_id === null
+            ? undefined
+            : params.attachment_id;
+    const autoActivateValue = params.auto_activate;
+    if (
+        attachmentId !== undefined &&
+        (typeof attachmentId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(attachmentId))
+    ) {
+        reject(
+            'Cannot attach R session: invalid attachment_id metadata; expected 1–128 ASCII letters, digits, underscores, or hyphens.',
+        );
+        return;
+    }
+    if (autoActivateValue !== undefined && typeof autoActivateValue !== 'boolean') {
+        reject('Cannot attach R session: invalid auto_activate metadata; expected a boolean.');
+        return;
+    }
+    if (autoActivateValue === false && attachmentId === undefined) {
+        reject(
+            'Cannot attach R session: auto_activate=false requires a valid attachment_id. Update the external console and try again.',
+        );
+        return;
+    }
+    const autoActivate = autoActivateValue !== false;
+    if (protocolVersion !== SESS_PROTOCOL_VERSION) {
+        reject(unsupportedSessProtocol(protocolVersion));
+        return;
+    }
+    if (!sessionId) {
+        reject(
+            'Cannot attach R session: the sess attach handshake has no session_id. Update the sess package and try again.',
+        );
+        return;
+    }
+    if (
+        typeof params.tempdir !== 'string' ||
+        !params.tempdir ||
+        typeof params.wd !== 'string' ||
+        !params.wd
+    ) {
+        reject(
+            'Cannot attach R session: the sess attach handshake has missing or invalid session paths. Update the sess package and try again.',
+        );
+        return;
+    }
+
+    const boundSessionId = socket._sessionId;
+    if (boundSessionId) {
+        if (boundSessionId !== sessionId) {
+            reject(
+                `Cannot attach R session ${sessionId}: this IPC connection is already bound to session ${boundSessionId}. Reconnect using a new IPC connection.`,
+            );
+        } else {
+            socket.write(acknowledgeSessAttach(id, nativeJdvAttachments.get(socket)));
+        }
+        return;
+    }
+
+    const rPid =
+        typeof params.pid === 'string' || typeof params.pid === 'number' ? String(params.pid) : '';
+    if ([...pendingSessionAttachments.values()].some((pending) => pending.socket === socket)) {
+        return;
+    }
+    const superseded = pendingSessionAttachments.get(sessionId);
+    let supersedes: PendingSessionAttachment | undefined;
+    if (superseded?.socket._sessionId) {
+        // The published connection stays live until this attempt commits.
+        supersedes = superseded;
+    } else if (superseded) {
+        supersedes = superseded.supersedes;
+        cancelSessionAttachment(superseded);
+        superseded.socket.destroy();
+    }
+    const connectionId = crypto.randomBytes(16).toString('hex');
+    const hostKey = nativeJdvHostKey(connectionId);
+    const pendingAttachment: PendingSessionAttachment = {
+        socket,
+        controller: new AbortController(),
+        releaseHost: () => disposeJdvHost(hostKey),
+        supersedes,
+    };
+    pendingSessionAttachments.set(sessionId, pendingAttachment);
+    const selectionRevision = sessionSelectionRevision;
+    const selectedTerminal = window.activeTerminal;
+
+    const jdv = await prepareNativeJdv(sessionId, hostKey, pendingAttachment);
+    if (
+        pendingSessionAttachments.get(sessionId) !== pendingAttachment ||
+        !isLiveSessionSocket(socket) ||
+        pendingAttachment.controller.signal.aborted
+    ) {
+        if (pendingSessionAttachments.get(sessionId) === pendingAttachment) {
+            withdrawSessionAttachment(sessionId, pendingAttachment);
+        } else {
+            cancelSessionAttachment(pendingAttachment);
+        }
+        socket.destroy();
+        return;
+    }
+
+    const previous = sessions.get(sessionId);
+    // A reconnect from the same local R process keeps its native terminal,
+    // so selecting that terminal still selects the session meanwhile.
+    const inherited =
+        previous &&
+        rPid &&
+        previous.pid === rPid &&
+        isLocalHost(host) &&
+        previous.host === (host || 'unknown')
+            ? terminalRegistry.forSession(previous)
+            : undefined;
+    const inheritedTerminalPid = previous?.socket._terminalPid;
+    if (previous) {
+        terminalRegistry.releaseSession(previous);
+    }
+    const session = new Session(
+        sessionId,
+        host || 'unknown',
+        typeof params.sess_version === 'string' ? params.sess_version : 'unknown',
+        socket._pipePath ?? globalPipePath ?? '',
+        socket,
+    );
+    session.connectionId = connectionId;
+    session.attachmentId = attachmentId;
+    session.rVer = String(params.version);
+    session.jdv = params.jdv === true;
+    session.pid = rPid;
+    session.info = (params.info as SessionInfo | undefined) ?? {
+        version: session.rVer,
+        command: '',
+        start_time: '',
+    };
+    session.sessionDir = params.tempdir;
+    session.workingDir = params.wd;
+    let lookupDone!: () => void;
+    socket._terminalLookup = new Promise<void>((resolve) => {
+        lookupDone = resolve;
+    });
+    socket.write(acknowledgeSessAttach(id, jdv));
+    nativeJdvAttachments.set(socket, jdv);
+    pendingAttachment.releaseHost = undefined;
+    if (pendingAttachment.supersedes) {
+        cancelSessionAttachment(pendingAttachment.supersedes);
+        pendingAttachment.supersedes = undefined;
+    }
+    socket._sessionId = sessionId;
+    sessions.set(sessionId, session);
+    const changes: RSessionConnectionChange[] = [];
+    const disconnected = previous ? invalidateSessionConnection(previous) : undefined;
+    if (disconnected) {
+        changes.push(disconnected);
+    }
+    if (previous && previous.socket !== socket) {
+        previous.socket.destroy();
+    }
+    // Only an attach that would look up its terminal inherits it, and
+    // only while the terminal is still eligible: one that gained a
+    // terminal integration since must go through that integration.
+    // The lookup below confirms or releases this provisional binding.
+    const provisional =
+        autoActivate &&
+        inherited?.kind === 'native' &&
+        isNativeTerminalEligible(inherited.terminal) &&
+        terminalRegistry.attachNative(inherited.terminal, session)
+            ? terminalRegistry.forSession(session)
+            : undefined;
+    if (provisional && inheritedTerminalPid) {
+        socket._terminalPid = inheritedTerminalPid;
+    }
+    // Replacing the selected connection keeps the user's logical choice.
+    const replacesSelection = previous !== undefined && activeSession === previous;
+    let activation: Promise<void> = replacesSelection
+        ? activateSession(session)
+        : Promise.resolve();
+    // The lookup below can take seconds; observe a rejection now and
+    // still surface it when the activation is awaited.
+    activation.catch(() => undefined);
+    const isCurrentAttachment = () =>
+        sessions.get(sessionId) === session &&
+        session.socket === socket &&
+        socket._sessionId === sessionId &&
+        isLiveSessionSocket(socket) &&
+        !pendingAttachment.controller.signal.aborted;
+    // Start the lookup before notifying listeners, so its ownership snapshot
+    // detects a terminal a listener binds explicitly.
+    let lookupFailed = false;
+    const discovery =
+        autoActivate && rPid && isLocalHost(host)
+            ? findLocalTerminal(rPid, pendingAttachment.controller.signal).catch(
+                  (error: unknown) => {
+                      lookupFailed = true;
+                      console.error(
+                          `[startSessionWatcher] terminal lookup for session ${sessionId} failed`,
+                          error,
+                      );
+                      return undefined;
+                  },
+              )
+            : Promise.resolve(undefined);
+    const connected = createSessionReference(session);
+    if (connected) {
+        changes.push(Object.freeze({ kind: 'connected', session: connected }));
+    }
+    enqueueSessionConnectionChanges(changes);
+    purgeAddinPickerItems();
+
+    let candidate: NativeTerminalCandidate | undefined;
+    try {
+        candidate = await discovery;
+    } finally {
+        pendingAttachment.settled = true;
+        if (pendingSessionAttachments.get(sessionId) === pendingAttachment) {
+            pendingSessionAttachments.delete(sessionId);
+        }
+    }
+    if (!isCurrentAttachment()) {
+        lookupDone();
+        await activation;
+        return;
+    }
+    const native = candidate?.isCurrent() ? candidate : undefined;
+    if (native && terminalRegistry.attachNative(native.terminal, session)) {
+        socket._terminalPid = Number(native.pid);
+    } else if (
+        provisional &&
+        (!lookupFailed || !isNativeTerminalEligible(provisional.terminal)) &&
+        terminalRegistry.forSession(session) === provisional
+    ) {
+        // The lookup ruled out the inherited terminal, for example
+        // because a connected R process is between it and this one, or
+        // the terminal gained an integration while the lookup failed.
+        // A binding made during the lookup is kept.
+        terminalRegistry.releaseSession(session);
+        socket._terminalPid = undefined;
+    }
+    const terminalPid =
+        terminalRegistry.forSession(session)?.kind === 'native' ? socket._terminalPid : undefined;
+
+    const canUseLegacyUiEffects =
+        autoActivate &&
+        selectionRevision === sessionSelectionRevision &&
+        selectedTerminal === window.activeTerminal;
+    if (!replacesSelection && autoActivate) {
+        activation = activateAttachedSession(
+            session,
+            previous,
+            selectionRevision,
+            selectedTerminal,
+        );
+    }
+    // Capture after the synchronous activation decision, so a later
+    // user or listener selection cancels stale effects.
+    const committedSelectionRevision = sessionSelectionRevision;
+
+    console.info(
+        `[startSessionWatcher] attach session ${sessionId} (${host || 'unknown'}:${rPid || 'unknown'}), terminal PID: ${terminalPid ?? 'unassociated'}`,
+    );
+    lookupDone();
+    await activation;
+    const mayApplyUiEffects = () =>
+        activeSession === session ||
+        (canUseLegacyUiEffects && sessionSelectionRevision === committedSelectionRevision);
+    if (!isLiveSessionSocket(socket) || !isCurrentSocket(socket) || !mayApplyUiEffects()) {
+        return;
+    }
+    if (typeof params.plot_url === 'string' && params.plot_url) {
+        await globalPlotManager?.showHttpgdPlot(params.plot_url, session);
+    }
+    if (isLiveSessionSocket(socket) && isCurrentSocket(socket) && mayApplyUiEffects()) {
+        scheduleWorkspaceRefresh(0);
+    }
+}
+
 async function handleNotification(message: Record<string, unknown>, socket: IpcSocket) {
     if (typeof message.method !== 'string') {
         return;
@@ -2151,114 +3891,15 @@ async function handleNotification(message: Record<string, unknown>, socket: IpcS
     const params = (message.params as Record<string, unknown>) || {};
 
     switch (method) {
-        case 'attach': {
-            const protocolVersion = params.protocol_version;
-            const sessionId = typeof params.session_id === 'string' ? params.session_id.trim() : '';
-            const host = typeof params.host === 'string' ? params.host : '';
-            if (protocolVersion !== SESS_PROTOCOL_VERSION) {
-                const found = protocolVersion === undefined ? 'missing' : JSON.stringify(protocolVersion);
-                void window.showErrorMessage(`Cannot attach R session: unsupported sess protocol version ${found}; this extension requires protocol version ${SESS_PROTOCOL_VERSION}.`);
-                socket.destroy();
-                return;
-            }
-            if (!sessionId) {
-                void window.showErrorMessage('Cannot attach R session: the sess attach handshake has no session_id. Update the sess package and try again.');
-                socket.destroy();
-                return;
-            }
-            if (typeof params.tempdir !== 'string' || !params.tempdir || typeof params.wd !== 'string' || !params.wd) {
-                void window.showErrorMessage('Cannot attach R session: the sess attach handshake has missing or invalid session paths. Update the sess package and try again.');
-                socket.destroy();
-                return;
-            }
-
-            const boundSessionId = socket._sessionId;
-            if (boundSessionId) {
-                if (boundSessionId !== sessionId) {
-                    void window.showErrorMessage(`Cannot attach R session ${sessionId}: this IPC connection is already bound to session ${boundSessionId}. Reconnect using a new IPC connection.`);
-                    socket.destroy();
-                }
-                // An attach notification is only accepted once per socket. Treat a
-                // repeated handshake for the same session as an idempotent no-op.
-                return;
-            }
-
-            const rPid = typeof params.pid === 'string' || typeof params.pid === 'number' ? String(params.pid) : '';
-            const terminalPid = rPid && isLocalHost(host)
-                ? await findLocalTerminalPid(rPid)
-                : undefined;
-            const selectedTerminal = window.activeTerminal;
-            const selectedTerminalPid = terminalPid ? await selectedTerminal?.processId : undefined;
-            if (socket.destroyed) {
-                return;
-            }
-            // Another attach notification on this socket may have completed while
-            // local terminal association was being resolved above.
-            const attachedSessionId = socket._sessionId;
-            if (attachedSessionId) {
-                if (attachedSessionId !== sessionId) {
-                    void window.showErrorMessage(`Cannot attach R session ${sessionId}: this IPC connection is already bound to session ${attachedSessionId}. Reconnect using a new IPC connection.`);
-                    socket.destroy();
-                }
-                return;
-            }
-            const previous = sessions.get(sessionId);
-            if (previous) {
-                for (const [key, associated] of terminalSessions.entries()) {
-                    if (associated === previous) {
-                        terminalSessions.delete(key);
-                    }
-                }
-            }
-            const session = new Session(
-                sessionId,
-                host || 'unknown',
-                typeof params.sess_version === 'string' ? params.sess_version : 'unknown',
-                socket._pipePath ?? globalPipePath ?? '',
-                socket,
-            );
-            socket._sessionId = sessionId;
-            if (terminalPid) {
-                socket._terminalPid = Number(terminalPid);
-                terminalSessions.set(terminalPid, session);
-            }
-            sessions.set(sessionId, session);
-            if (previous && previous.socket !== socket) {
-                previous.socket.destroy();
-            }
-            session.rVer = String(params.version);
-            session.pid = rPid;
-            session.info = (params.info as SessionInfo | undefined) ?? { version: session.rVer, command: '', start_time: '' };
-            session.sessionDir = params.tempdir;
-            session.workingDir = params.wd;
-
-            if (terminalPid) {
-                terminalSessionAttached.fire(terminalPid);
-            }
-
-            if (terminalPid) {
-                terminalSessionAttached.fire(terminalPid);
-            }
-
-            // Reload does not trigger a terminal-selection event after every attach.
-            // Prefer its connected session when a terminal reconnects in the background.
-            const selectedSession = terminalPid && selectedTerminal === window.activeTerminal && selectedTerminalPid
-                ? terminalSessions.get(String(selectedTerminalPid))
-                : undefined;
-            await activateSession(selectedSession && !selectedSession.socket.destroyed ? selectedSession : session);
-
-            console.info(`[startSessionWatcher] attach session ${sessionId} (${host || 'unknown'}:${rPid || 'unknown'}), terminal PID: ${terminalPid ?? 'unassociated'}`);
-            purgeAddinPickerItems();
-            if (typeof params.plot_url === 'string' && params.plot_url) {
-                await globalPlotManager?.showHttpgdPlot(params.plot_url);
-            }
-            scheduleWorkspaceRefresh(0);
-            break;
-        }
-
         case 'workspace_updated': {
-            if (socket === activeSession?.socket) {
-                scheduleWorkspaceRefresh();
+            const target = socket._sessionId && sessions.get(socket._sessionId);
+            if (target && target.socket === socket) {
+                const refresh = workspaceRefreshFor(target);
+                if (target === activeSession) {
+                    refresh.invalidate(500);
+                } else {
+                    refresh.invalidate();
+                }
             }
             break;
         }
@@ -2268,7 +3909,12 @@ async function handleNotification(message: Record<string, unknown>, socket: IpcS
         }
         case 'httpgd': {
             if (typeof params.url === 'string' && params.url) {
-                await globalPlotManager?.showHttpgdPlot(params.url);
+                const target = socket._sessionId ? sessions.get(socket._sessionId) : undefined;
+                await globalPlotManager?.showHttpgdPlot(
+                    params.url,
+                    target,
+                    params.restoring === true,
+                );
             }
             break;
         }
@@ -2277,10 +3923,23 @@ async function handleNotification(message: Record<string, unknown>, socket: IpcS
         case 'webview': {
             if (typeof params.url === 'string' && params.url) {
                 const url = params.url;
-                const title = typeof params.title === 'string' ? params.title : (method === 'browser' ? 'Browser' : method === 'page_viewer' ? 'Page Viewer' : 'Viewer');
+                const title =
+                    typeof params.title === 'string'
+                        ? params.title
+                        : method === 'browser'
+                          ? 'Browser'
+                          : method === 'page_viewer'
+                            ? 'Page Viewer'
+                            : 'Viewer';
 
-                const viewColumnConfig = config().get<Record<string, string>>('session.viewers.viewColumn') ?? {};
-                const configKey = method === 'page_viewer' ? 'pageViewer' : (method === 'browser' ? 'browser' : 'viewer');
+                const viewColumnConfig =
+                    config().get<Record<string, string>>('session.viewers.viewColumn') ?? {};
+                const configKey =
+                    method === 'page_viewer'
+                        ? 'pageViewer'
+                        : method === 'browser'
+                          ? 'browser'
+                          : 'viewer';
                 const viewerChoice = viewColumnConfig[configKey] ?? 'Active';
                 const viewColumn = viewerChoice === 'Disable' ? false : viewerChoice;
 
@@ -2294,45 +3953,34 @@ async function handleNotification(message: Record<string, unknown>, socket: IpcS
                     }
                 } else {
                     if (url.toLowerCase().endsWith('.html') || url.toLowerCase().endsWith('.htm')) {
-                        await showWebView(url, title, viewColumn);
+                        // Standalone HTML can arrive through page_viewer (e.g. profvis)
+                        // or browseURL as well as viewer; all belong to the source session.
+                        await showWebView(
+                            url,
+                            title,
+                            viewColumn,
+                            getViewerSessionContext(socket._sessionId ?? null),
+                        );
                     } else {
-                        await showDataView('object', 'txt', title, url, String(viewColumn));
+                        await commands.executeCommand('vscode.open', Uri.file(url), {
+                            preserveFocus: true,
+                            preview: true,
+                            viewColumn: ViewColumn[String(viewColumn) as keyof typeof ViewColumn],
+                        });
                     }
                 }
             }
             break;
         }
-        case 'dataview': {
-            // R's deparse() can return several title lines. Preserve the
-            // comma-separated title previously produced by String(array).
-            const title = typeof params.title === 'string' ? params.title
-                : Array.isArray(params.title) && params.title.every((line: unknown) => typeof line === 'string')
-                    ? params.title.join(',') : undefined;
-            if (typeof params.source === 'string' && params.source
-                && typeof params.type === 'string' && params.type
-                && title
-                && (params.file === undefined || params.file === null || typeof params.file === 'string')
-                && (params.view_id === undefined || params.view_id === null || typeof params.view_id === 'string')) {
-                const viewColumnConfig = config().get<Record<string, string>>('session.viewers.viewColumn') ?? {};
-                const viewer = viewColumnConfig['view'] ?? 'Two';
-                if (viewer !== 'Disable') {
-                    await showDataView(
-                        params.source,
-                        params.type,
-                        title,
-                        params.file ?? '',
-                        viewer,
-                        params.view_id || undefined,
-                        params.navigation as ListViewNavigation | undefined,
-                        socket._sessionId ?? null,
-                        typeof params.state_generation === 'number' ? params.state_generation : undefined,
-                    );
-                }
-            }
+        case 'jdv/rowCount': {
+            applyJdvRowCount(socket._sessionId ?? null, params);
             break;
         }
         case 'plot_updated': {
-            void updatePlot();
+            const target = socket._sessionId && sessions.get(socket._sessionId);
+            if (target && target.socket === socket) {
+                void globalPlotManager?.showStandardPlot(target, params.restoring === true);
+            }
             break;
         }
         case 'restart_r': {
@@ -2340,7 +3988,11 @@ async function handleNotification(message: Record<string, unknown>, socket: IpcS
             break;
         }
         case 'rstudioapi/send_to_console': {
-            await rstudioapi.sendCodeToRTerminal(String(params.code), Boolean(params.execute), Boolean(params.focus));
+            await rstudioapi.sendCodeToRTerminal(
+                String(params.code),
+                Boolean(params.execute),
+                Boolean(params.focus),
+            );
             break;
         }
         default:
@@ -2353,13 +4005,17 @@ export async function showHelpNotification(params: Record<string, unknown>): Pro
         return;
     }
 
-    const viewer = config().get<Record<string, string>>('session.viewers.viewColumn')?.helpPanel ?? 'Two';
+    const viewer =
+        config().get<Record<string, string>>('session.viewers.viewColumn')?.helpPanel ?? 'Two';
     if (viewer !== 'Disable') {
         await globalRHelp.showHelpForPath(params.requestPath, viewer);
     }
 }
 
-export async function handleEditorRequest(method: string, params: Record<string, unknown>): Promise<unknown> {
+export async function handleEditorRequest(
+    method: string,
+    params: Record<string, unknown>,
+): Promise<unknown> {
     return handleRequest({ method, params });
 }
 
@@ -2376,11 +4032,17 @@ async function handleRequest(message: Record<string, unknown>, socket?: IpcSocke
                     result = rstudioapi.activeEditorContext();
                     break;
                 case 'rstudioapi/insert_or_modify_text':
-                    await rstudioapi.insertOrModifyText(params.query as RSEditOperation[], params.id as string | null);
+                    await rstudioapi.insertOrModifyText(
+                        params.query as RSEditOperation[],
+                        params.id as string | null,
+                    );
                     result = true;
                     break;
                 case 'rstudioapi/replace_text_in_current_selection':
-                    await rstudioapi.replaceTextInCurrentSelection(String(params.text), params.id as string | null);
+                    await rstudioapi.replaceTextInCurrentSelection(
+                        String(params.text),
+                        params.id as string | null,
+                    );
                     result = true;
                     break;
                 case 'rstudioapi/show_dialog':
@@ -2388,17 +4050,28 @@ async function handleRequest(message: Record<string, unknown>, socket?: IpcSocke
                     result = true;
                     break;
                 case 'rstudioapi/show_prompt':
-                    result = await rstudioapi.showPrompt(String(params.title), String(params.message), params.default as string | undefined);
+                    result = await rstudioapi.showPrompt(
+                        String(params.title),
+                        String(params.message),
+                        params.default as string | undefined,
+                    );
                     break;
                 case 'rstudioapi/ask_for_password':
                     result = await rstudioapi.askForPassword(String(params.prompt));
                     break;
                 case 'rstudioapi/navigate_to_file':
-                    await rstudioapi.navigateToFile(String(params.file), Number(params.line), Number(params.column));
+                    await rstudioapi.navigateToFile(
+                        String(params.file),
+                        Number(params.line),
+                        Number(params.column),
+                    );
                     result = true;
                     break;
                 case 'rstudioapi/set_selection_ranges':
-                    await rstudioapi.setSelections(params.ranges as RSRange[], params.id as string | null);
+                    await rstudioapi.setSelections(
+                        params.ranges as RSRange[],
+                        params.id as string | null,
+                    );
                     result = true;
                     break;
                 case 'rstudioapi/document_save':
@@ -2416,11 +4089,18 @@ async function handleRequest(message: Record<string, unknown>, socket?: IpcSocke
                     result = await rstudioapi.documentContext(params.id as string | null);
                     break;
                 case 'rstudioapi/document_new':
-                    await rstudioapi.documentNew(String(params.text), String(params.type), params.position as number[]);
+                    await rstudioapi.documentNew(
+                        String(params.text),
+                        String(params.type),
+                        params.position as number[],
+                    );
                     result = true;
                     break;
                 case 'rstudioapi/document_close':
-                    await rstudioapi.documentClose(params.id as string | null, Boolean(params.save));
+                    await rstudioapi.documentClose(
+                        params.id as string | null,
+                        Boolean(params.save),
+                    );
                     result = true;
                     break;
                 default:
@@ -2431,20 +4111,18 @@ async function handleRequest(message: Record<string, unknown>, socket?: IpcSocke
         }
 
         if (!socket) {
-            if (error) { throw new Error(JSON.stringify(error)); }
+            if (error) {
+                throw new Error(JSON.stringify(error));
+            }
             return result;
         }
         sendToSocket(socket, {
             jsonrpc: '2.0',
             id: message.id,
             result: result,
-            error: error
+            error: error,
         });
     }
-}
-
-export function cleanupTerminalAssociation(terminalPid: string): void {
-    terminalSessions.delete(terminalPid);
 }
 
 export async function cleanupSession(sessionId: string, closingSocket?: IpcSocket): Promise<void> {
@@ -2452,60 +4130,48 @@ export async function cleanupSession(sessionId: string, closingSocket?: IpcSocke
     if (!session || (closingSocket && session.socket !== closingSocket)) {
         return;
     }
+    workspaceRefreshes.get(session)?.dispose();
     sessions.delete(sessionId);
-    for (const [terminalPid, associated] of terminalSessions.entries()) {
-        if (associated === session) {
-            terminalSessions.delete(terminalPid);
-        }
-    }
+    terminalRegistry.releaseSession(session);
+    const disconnected = invalidateSessionConnection(session);
     if (pipeClient === session.socket) {
         pipeClient = undefined;
     }
     if (!session.socket.destroyed && session.socket !== closingSocket) {
         session.socket.destroy();
     }
-    if (activeSession === session) {
-        await clearActiveSession();
+    const clearActive = activeSession === session ? clearActiveSession() : undefined;
+    if (disconnected) {
+        enqueueSessionConnectionChanges([disconnected]);
     }
+    await clearActive;
 }
 
 export async function sessionRequest(
-    data: Record<string, unknown>, target: Session | string | null | undefined = activeSession,
+    data: Record<string, unknown>,
+    target: Session | string | null | undefined = activeSession,
+    options: RpcRequestOptions & { throwOnError?: boolean } = {},
 ): Promise<unknown> {
     try {
         const owner = typeof target === 'string' ? sessions.get(target) : target;
-        if (owner?.requester) { return await owner.requester(data); }
+        const requester = owner?.requester;
+        if (requester) {
+            return await withRpcCancellation(() => requester(data), options.signal);
+        }
         // An explicitly bound viewer must never fall back to the active session.
         const socket = owner?.socket ?? (target === undefined ? pipeClient : undefined);
-        if (!socket || socket.destroyed) {
+        const rpc = socket && nativeRpcConnections.get(socket);
+        if (!socket || socket.destroyed || !rpc) {
             throw new Error('IPC socket is not connected');
         }
-
-        return await new Promise((resolve, reject) => {
-            const id = data.id !== undefined ? Number(data.id) : Math.floor(Math.random() * 1000000);
-            const payload = data.jsonrpc ? data : {
-                jsonrpc: '2.0',
-                id,
-                ...data
-            };
-
-            pendingRequests.set(id, { resolve, reject, socket });
-
-            try {
-                socket.write(JSON.stringify(payload) + '\n');
-            } catch (e) {
-                pendingRequests.delete(id);
-                reject(e);
-            }
-
-            setTimeout(() => {
-                if (pendingRequests.has(id)) {
-                    pendingRequests.delete(id);
-                    reject(new Error('Request timed out'));
-                }
-            }, 5000);
-        });
+        return await rpc.request(data, options);
     } catch (error) {
+        if (options.throwOnError) {
+            throw error;
+        }
+        if (error instanceof Error && error.name === 'AbortError') {
+            return undefined;
+        }
         if (error instanceof Error) {
             console.log('error message: ', error.message);
         } else {
@@ -2517,6 +4183,12 @@ export async function sessionRequest(
 }
 
 export async function connectToSession(): Promise<void> {
+    if (!config().get<boolean>('sessionWatcher')) {
+        void window.showInformationMessage(
+            'This command requires that r.sessionWatcher be enabled.',
+        );
+        return;
+    }
     const command = await getAttachSessionCommand();
     void vscode.env.clipboard.writeText(command);
     void vscode.window.showInformationMessage(`R command copied to clipboard: ${command}`);

@@ -3,6 +3,20 @@ import { PlotViewer } from './types';
 import { PlotHistory, PlotFrame } from './jgdPlotHistory';
 import { JgdSocketServer, JgdMessage } from './jgdSocketServer';
 import { config, UriIcon } from '../util';
+import {
+    getViewerSessionContext,
+    onDidChangeSessionConnection,
+    resolveJgdSessionSource,
+} from '../session';
+import {
+    getViewerSessionScript,
+    viewerSessionStyle,
+    ViewerSessionContext,
+    ViewerSessionSource,
+} from '../viewerSession';
+import { sessionProcessIdentity } from '../sessionIdentity';
+import { PlotLifecycle } from './plotLifecycle';
+import { PlotViewerRegistry } from './plotViewerRegistry';
 
 interface MetricsRequest {
     id: number;
@@ -80,6 +94,7 @@ interface WebviewDeleteCurrent {
 }
 
 type WebviewMessage =
+    | { type: 'ready' }
     | WebviewMetricsResponse
     | WebviewMetricsWarmup
     | WebviewExportData
@@ -91,19 +106,63 @@ type WebviewMessage =
 export class JgdManager {
     public server: JgdSocketServer;
     public history: PlotHistory;
-    private viewer: JgdViewer | null = null;
+    private viewers: PlotViewerRegistry<JgdViewer>;
     private extensionUri: vscode.Uri | null = null;
     private historyChangeDisposable: { dispose(): void } | null = null;
+    private sessionConnectionDisposable: vscode.Disposable | undefined;
     private started = false;
+    private receivedPlots = new WeakSet<PlotFrame>();
 
-    constructor() {
+    constructor(lifecycle?: PlotLifecycle) {
         const maxPlots = config().get<number>('plot.jgd.historyLimit', 50);
         this.history = new PlotHistory(maxPlots);
         this.server = new JgdSocketServer(this.history);
+        this.viewers = new PlotViewerRegistry((source) => {
+            const key = sessionProcessIdentity(source);
+            for (const id of this.history.sessionIds()) {
+                const owner = this.history.sessionSource(id);
+                if (owner && sessionProcessIdentity(owner) === key) {
+                    this.server.disconnect(id);
+                }
+            }
+            this.history.removeSession(source);
+        }, lifecycle);
     }
 
     initialize(extensionUri: vscode.Uri) {
         this.extensionUri = extensionUri;
+        // Observe history owners even when their viewer is closed or only restored
+        // from storage. A transport disconnect alone never proves process exit.
+        this.historyChangeDisposable = this.history.onDidChange((id, selectionOnly) => {
+            if (!selectionOnly) {
+                for (const device of id ? [id] : this.history.sessionIds()) {
+                    const source = this.history.sessionSource(device);
+                    if (source) {
+                        this.viewers.lifecycle.observe(source);
+                    }
+                }
+            }
+            if (id) {
+                this.findViewer(id)?.updateToolbar();
+            } else {
+                for (const viewer of this.viewers.values()) {
+                    viewer.updateToolbar();
+                }
+            }
+        });
+        this.sessionConnectionDisposable = onDidChangeSessionConnection((event) => {
+            if (event.kind === 'connected') {
+                // Binding an owner can rekey or merge viewers during this pass.
+                const viewers = Array.from(this.viewers.values());
+                for (const viewer of viewers) {
+                    const id = viewer.sessionId;
+                    if (this.server.isConnected(id) && !this.history.sessionSource(id)) {
+                        viewer.updateToolbar();
+                        this.getOrCreateViewer(id);
+                    }
+                }
+            }
+        });
     }
 
     start() {
@@ -111,74 +170,156 @@ export class JgdManager {
             return;
         }
         this.started = true;
-        this.server.setOnFrame((_sessionId, msg: JgdMessage) => {
-            const current = this.history.currentPlot();
+        this.server.setOnFrame((sessionId, message) => {
+            // Resolve the owner before reading the session cursor: the first frame
+            // from an explicit jgd() device may join an existing timeline here.
+            this.sourceForDevice(sessionId);
+            const current = this.history.currentPlot(sessionId);
             if (current) {
-                this.getOrCreateViewer().showPlot(current);
-            } else if (msg.plot) {
-                this.getOrCreateViewer().showPlot(msg.plot as PlotFrame);
+                const metadata = message.ext?.vscodeR;
+                const restoring = Boolean(
+                    metadata &&
+                    typeof metadata === 'object' &&
+                    'restoring' in metadata &&
+                    metadata.restoring === true,
+                );
+                const latest = this.history.latestPlot(sessionId)!;
+                const newPlot = !this.receivedPlots.has(latest);
+                this.receivedPlots.add(latest);
+                // Receiving more drawing for an existing plot updates retained
+                // content without reopening a panel the user closed.
+                this.getOrCreateViewer(sessionId).showPlot(
+                    current,
+                    newPlot && !restoring && !message.resizeReplay,
+                );
             }
         });
 
-        this.server.setOnDeviceClosed((_sessionId) => {
-            this.viewer?.updateToolbar();
+        this.server.setOnDeviceClosed((sessionId) => {
+            this.findViewer(sessionId)?.updateToolbar();
+        });
+        this.server.onConnectionChange((_count, sessionId) =>
+            this.findViewer(sessionId)?.updateToolbar(),
+        );
+
+        this.server.setMeasureText((request: JgdMessage, _dpi, sessionId) => {
+            // Metrics can arrive before the first frame identifies the device.
+            // They must not create an ownerless viewer for the temporary socket ID.
+            // Known devices share their owner's renderer even when that viewer
+            // is displaying another device. Measuring must not switch the plot.
+            const viewer =
+                this.findViewer(sessionId) ?? this.viewers.get(this.viewerKey(sessionId));
+            return (
+                viewer?.measureText(request as unknown as MetricsRequest) ??
+                Promise.resolve({
+                    type: 'metrics_response',
+                    id: request.id,
+                    width: 0,
+                    ascent: 0,
+                    descent: 0,
+                })
+            );
         });
 
-        this.server.setMeasureText((request: JgdMessage) => {
-            return this.getOrCreateViewer().measureText(request as unknown as MetricsRequest);
-        });
-
-        this.server.setGetDimensions(() => {
-            return this.viewer?.getPanelDimensions() ?? null;
+        this.server.setGetDimensions((sessionId) => {
+            return this.findViewer(sessionId)?.getPanelDimensions() ?? null;
         });
 
         this.server.start();
-
-        this.historyChangeDisposable = this.history.onDidChange(() => {
-            void vscode.commands.executeCommand('setContext', 'r.plot.canGoBack',
-                this.history.currentIndex() > 1);
-            void vscode.commands.executeCommand('setContext', 'r.plot.canGoForward',
-                this.history.currentIndex() < this.history.count());
-        });
     }
 
     stop() {
         this.started = false;
         this.server.stop();
         this.historyChangeDisposable?.dispose();
-        this.viewer?.dispose();
-        this.viewer = null;
+        this.sessionConnectionDisposable?.dispose();
+        this.viewers.dispose();
     }
 
-    getViewer(): JgdViewer | null {
-        return this.viewer;
+    getViewers(): JgdViewer[] {
+        return [...this.viewers.values()];
+    }
+
+    showForSession(source: ViewerSessionSource): boolean {
+        const viewer = this.getViewerForSession(source);
+        if (!viewer) {
+            return false;
+        }
+        viewer.show(true);
+        return true;
+    }
+
+    getViewerForSession(source: ViewerSessionSource): JgdViewer | undefined {
+        const key = sessionProcessIdentity(source);
+        const ids = this.history.sessionIds().filter((id) => {
+            const owner = this.sourceForDevice(id);
+            return owner && sessionProcessIdentity(owner) === key && this.history.count(id) > 0;
+        });
+        const current = this.viewers.get(key)?.sessionId ?? this.history.getActiveSessionId();
+        const id = ids.includes(current) ? current : ids.at(-1);
+        return id ? this.getOrCreateViewer(id) : undefined;
+    }
+
+    private sourceForDevice(id: string): ViewerSessionSource | undefined {
+        const source =
+            this.history.sessionSource(id) ??
+            (this.server.isConnected(id)
+                ? resolveJgdSessionSource(this.history.sessionLabel(id) ?? '')
+                : undefined);
+        if (source) {
+            this.history.setSessionSource(id, source);
+        }
+        return source;
+    }
+
+    private viewerKey(id: string): string {
+        const source = this.sourceForDevice(id);
+        return source ? sessionProcessIdentity(source) : id;
+    }
+
+    private findViewer(id: string): JgdViewer | undefined {
+        const source = this.history.sessionSource(id);
+        return this.viewers.get(id) ?? this.viewers.forSession(source);
+    }
+
+    getViewer(sessionId = this.history.getActiveSessionId()): JgdViewer | null {
+        return sessionId && this.extensionUri ? this.getOrCreateViewer(sessionId) : null;
     }
 
     getEnvVars(): Record<string, string> {
         return this.server.getEnvVars();
     }
 
-    private getOrCreateViewer(): JgdViewer {
-        if (!this.viewer) {
-            this.viewer = new JgdViewer(this.extensionUri!, this.history, this.server);
-        }
-        return this.viewer;
+    private getOrCreateViewer(sessionId: string): JgdViewer {
+        const viewer = this.viewers.getOrCreate(
+            this.sourceForDevice(sessionId),
+            sessionId,
+            () => new JgdViewer(this.extensionUri!, this.history, this.server, sessionId),
+        );
+        viewer.sessionId = sessionId;
+        return viewer;
     }
 }
 
 export class JgdViewer implements PlotViewer {
-    readonly id = 'jgd';
+    get id(): string {
+        return `jgd:${this.sessionId}`;
+    }
     private panel: vscode.WebviewPanel | null = null;
     private pendingMetrics: Map<number, (response: MetricsResponse) => void> = new Map();
     private metricsIdCounter = 0;
     private metricsCache: Map<string, MetricsCacheEntry> = new Map();
     private panelWidth = 800;
     private panelHeight = 600;
+    private lastToolbarState: string | undefined;
+    private lastPanelVisibility: boolean | undefined;
+    private sessionContext: ViewerSessionContext | undefined;
 
     constructor(
         private extensionUri: vscode.Uri,
         private history: PlotHistory,
         private server: JgdSocketServer,
+        public sessionId: string,
     ) {}
 
     show(preserveFocus?: boolean): void {
@@ -187,70 +328,70 @@ export class JgdViewer implements PlotViewer {
         } else {
             this.createPanel(preserveFocus);
         }
-        const plot = this.history.currentPlot();
+        const plot = this.history.currentPlot(this.sessionId);
         if (plot) {
             this.sendPlotToWebview(plot);
         }
+        this.updateToolbar();
     }
 
-    dispose(): void {
-        this.panel?.dispose();
+    get isActive(): boolean {
+        return this.panel?.active ?? false;
+    }
+
+    dispose(keepPanel = false): void {
+        if (!keepPanel) {
+            this.panel?.dispose();
+        }
         this.panel = null;
+        this.metricsCache.clear();
     }
 
     async handleCommand(command: string, ...args: unknown[]): Promise<void> {
         switch (command) {
             case 'nextPlot': {
-                const plot = this.history.navigateNext();
+                const plot = this.history.navigateNext(this.sessionId);
                 if (plot) {
                     this.sendPlotToWebview(plot);
                     this.updateToolbar();
-                    if (plot.device.width !== this.panelWidth || plot.device.height !== this.panelHeight) {
-                        this.server.handleResize(this.panelWidth, this.panelHeight);
+                    if (
+                        plot.device.width !== this.panelWidth ||
+                        plot.device.height !== this.panelHeight
+                    ) {
+                        this.server.handleResize(this.panelWidth, this.panelHeight, this.sessionId);
                     }
                 }
                 break;
             }
             case 'prevPlot': {
-                const plot = this.history.navigatePrevious();
+                const plot = this.history.navigatePrevious(this.sessionId);
                 if (plot) {
                     this.sendPlotToWebview(plot);
                     this.updateToolbar();
-                    if (plot.device.width !== this.panelWidth || plot.device.height !== this.panelHeight) {
-                        this.server.handleResize(this.panelWidth, this.panelHeight);
+                    if (
+                        plot.device.width !== this.panelWidth ||
+                        plot.device.height !== this.panelHeight
+                    ) {
+                        this.server.handleResize(this.panelWidth, this.panelHeight, this.sessionId);
                     }
                 }
                 break;
             }
             case 'firstPlot': {
-                let plot = this.history.navigatePrevious();
-                while (plot) {
-                    const prev = this.history.navigatePrevious();
-                    if (!prev) {
-                        break;
-                    }
-                    plot = prev;
-                }
+                const plot = this.history.navigateFirst(this.sessionId);
                 if (plot) {
                     this.sendPlotToWebview(plot);
                     this.updateToolbar();
-                    this.server.handleResize(this.panelWidth, this.panelHeight);
+                    this.server.handleResize(this.panelWidth, this.panelHeight, this.sessionId);
                 }
                 break;
             }
             case 'lastPlot': {
-                let plot = this.history.navigateNext();
-                while (plot) {
-                    const next = this.history.navigateNext();
-                    if (!next) {
-                        break;
-                    }
-                    plot = next;
-                }
+                const plot = this.history.navigateLast(this.sessionId);
                 if (plot) {
                     this.sendPlotToWebview(plot);
                     this.updateToolbar();
-                    this.server.handleResize(this.panelWidth, this.panelHeight);
+                    this.server.handleResize(this.panelWidth, this.panelHeight, this.sessionId);
                 }
                 break;
             }
@@ -264,7 +405,7 @@ export class JgdViewer implements PlotViewer {
             }
             case 'closePlot':
             case 'hidePlot': {
-                const plot = this.history.removeCurrent();
+                const plot = this.history.removeCurrent(this.sessionId);
                 if (plot) {
                     this.sendPlotToWebview(plot);
                 } else {
@@ -274,7 +415,7 @@ export class JgdViewer implements PlotViewer {
                 break;
             }
             case 'resetPlots':
-                this.history.clear();
+                this.history.clear(this.sessionId);
                 void this.panel?.webview.postMessage({ type: 'clear' });
                 this.updateToolbar();
                 break;
@@ -291,24 +432,77 @@ export class JgdViewer implements PlotViewer {
         }
     }
 
-    showPlot(plot: PlotFrame) {
+    showPlot(plot: PlotFrame, reveal = true) {
         if (!this.panel) {
+            if (!reveal) {
+                return;
+            }
             this.createPanel(true);
         }
         this.sendPlotToWebview(plot);
         this.updateToolbar();
+        // A device can join an already-sized panel without a ResizeObserver event.
+        // The server deduplicates requests per device while R is still drawing.
+        if (plot.device.width !== this.panelWidth || plot.device.height !== this.panelHeight) {
+            this.server.handleResize(this.panelWidth, this.panelHeight, this.sessionId);
+        }
     }
 
-    updateToolbar() {
-        void this.panel?.webview.postMessage({
+    updateToolbar(force = false) {
+        if (this.resolveSessionContext() && this.panel) {
+            this.sessionContext?.attach(this.panel);
+            this.panel.webview.html = this.getWebviewHtml();
+            this.lastToolbarState = undefined;
+        }
+        if (!this.panel) {
+            return;
+        }
+        const message = {
             type: 'toolbar',
-            current: this.history.currentIndex(),
-            total: this.history.count()
-        });
+            current: this.history.currentIndex(this.sessionId),
+            total: this.history.count(this.sessionId),
+        };
+        const state = JSON.stringify(message);
+        if (!force && state === this.lastToolbarState) {
+            return;
+        }
+        this.lastToolbarState = state;
+        void this.panel.webview.postMessage(message);
+        if (this.panel.active) {
+            void vscode.commands.executeCommand(
+                'setContext',
+                'r.plot.canGoBack',
+                message.current > 1,
+            );
+            void vscode.commands.executeCommand(
+                'setContext',
+                'r.plot.canGoForward',
+                message.current < message.total,
+            );
+        }
     }
 
     getPanelDimensions(): { width: number; height: number } {
         return { width: this.panelWidth, height: this.panelHeight };
+    }
+
+    private resolveSessionContext(): boolean {
+        if (this.sessionContext) {
+            return false;
+        }
+        const saved = this.history.sessionSource(this.sessionId);
+        // Restored, disconnected devices must never bind to a reused PID.
+        const source =
+            saved ??
+            (this.server.isConnected(this.sessionId)
+                ? resolveJgdSessionSource(this.history.sessionLabel(this.sessionId) ?? '')
+                : undefined);
+        if (!source) {
+            return false;
+        }
+        this.sessionContext = getViewerSessionContext(source.sessionId, source);
+        this.history.setSessionSource(this.sessionId, source);
+        return Boolean(this.sessionContext);
     }
 
     private canonicalizeFamily(family: string | undefined): string {
@@ -341,6 +535,10 @@ export class JgdViewer implements PlotViewer {
             return { type: 'metrics_response', id: request.id, ...cached };
         }
 
+        // TODO: Summing cached per-character widths avoids a webview round
+        // trip, but it ignores kerning and shaping, so it can differ from the
+        // width of the string as drawn. The jgd reference viewer measures the
+        // whole string with measureText().
         if (request.kind === 'strWidth' && request.str) {
             const baseFontKey = `12|${canonical}|${fontFace}`;
             const scale = fontSize / 12;
@@ -379,7 +577,7 @@ export class JgdViewer implements PlotViewer {
                 const result: MetricsCacheEntry = {
                     width: baseCached.width * scale,
                     ascent: baseCached.ascent * scale,
-                    descent: baseCached.descent * scale
+                    descent: baseCached.descent * scale,
                 };
                 this.metricsCache.set(cacheKey, result);
                 return { type: 'metrics_response', id: request.id, ...result };
@@ -393,7 +591,11 @@ export class JgdViewer implements PlotViewer {
         return new Promise((resolve) => {
             const id = ++this.metricsIdCounter;
             this.pendingMetrics.set(id, (response: MetricsResponse) => {
-                this.metricsCache.set(cacheKey, { width: response.width, ascent: response.ascent, descent: response.descent });
+                this.metricsCache.set(cacheKey, {
+                    width: response.width,
+                    ascent: response.ascent,
+                    descent: response.descent,
+                });
                 resolve(response);
             });
             void this.panel!.webview.postMessage({
@@ -403,20 +605,28 @@ export class JgdViewer implements PlotViewer {
                 kind: request.kind,
                 str: request.str,
                 c: request.c,
-                gc: request.gc
+                gc: request.gc,
             });
 
             setTimeout(() => {
                 if (this.pendingMetrics.has(id)) {
                     this.pendingMetrics.delete(id);
-                    resolve({ type: 'metrics_response', id: request.id, width: 0, ascent: 0, descent: 0 });
+                    resolve({
+                        type: 'metrics_response',
+                        id: request.id,
+                        width: 0,
+                        ascent: 0,
+                        descent: 0,
+                    });
                 }
             }, 500);
         });
     }
 
     private createPanel(preserveFocus = false) {
-        const viewColumnConfig = config().get<Record<string, string>>('session.viewers.viewColumn') ?? {};
+        this.resolveSessionContext();
+        const viewColumnConfig =
+            config().get<Record<string, string>>('session.viewers.viewColumn') ?? {};
         const plotColumn = viewColumnConfig['plot'] ?? 'Two';
         let viewColumn = vscode.ViewColumn.Two;
         if (plotColumn === 'Active') {
@@ -432,14 +642,24 @@ export class JgdViewer implements PlotViewer {
             {
                 enableScripts: true,
                 retainContextWhenHidden: true,
-            }
+            },
         );
 
         this.panel.iconPath = new UriIcon('graph');
-        this.panel.webview.html = this.getWebviewHtml();
-
         this.panel.webview.onDidReceiveMessage((raw: WebviewMessage) => {
+            if (!this.panel) {
+                return;
+            }
             switch (raw.type) {
+                case 'ready': {
+                    this.updateVisibility(true);
+                    const plot = this.history.currentPlot(this.sessionId);
+                    if (plot) {
+                        this.sendPlotToWebview(plot);
+                    }
+                    this.updateToolbar(true);
+                    break;
+                }
                 case 'metrics_response': {
                     const resolver = this.pendingMetrics.get(raw.id);
                     if (resolver) {
@@ -449,7 +669,7 @@ export class JgdViewer implements PlotViewer {
                             id: raw.originalId,
                             width: raw.width,
                             ascent: raw.ascent,
-                            descent: raw.descent
+                            descent: raw.descent,
                         });
                     }
                     break;
@@ -457,7 +677,11 @@ export class JgdViewer implements PlotViewer {
                 case 'metrics_warmup': {
                     if (raw.entries && Array.isArray(raw.entries)) {
                         for (const e of raw.entries) {
-                            this.metricsCache.set(e.key, { width: e.width, ascent: e.ascent, descent: e.descent });
+                            this.metricsCache.set(e.key, {
+                                width: e.width,
+                                ascent: e.ascent,
+                                descent: e.descent,
+                            });
                         }
                     }
                     break;
@@ -469,7 +693,7 @@ export class JgdViewer implements PlotViewer {
                 case 'resize': {
                     this.panelWidth = raw.width;
                     this.panelHeight = raw.height;
-                    this.server.handleResize(raw.width, raw.height);
+                    this.server.handleResize(raw.width, raw.height, this.sessionId);
                     break;
                 }
                 case 'navigate': {
@@ -494,7 +718,15 @@ export class JgdViewer implements PlotViewer {
         this.panel.onDidDispose(() => {
             this.panel = null;
             this.metricsCache.clear();
+            this.lastToolbarState = undefined;
+            this.lastPanelVisibility = undefined;
         });
+        this.panel.onDidChangeViewState(() => {
+            this.updateVisibility();
+            this.updateToolbar(true);
+        });
+        this.sessionContext?.attach(this.panel);
+        this.panel.webview.html = this.getWebviewHtml();
     }
 
     private async handleExportRequest(format: 'png' | 'svg') {
@@ -510,7 +742,9 @@ export class JgdViewer implements PlotViewer {
                 if (!m) {
                     return 'Enter as "7 x 5 @ 150" (inches @ DPI)';
                 }
-                const w = parseFloat(m[1]), h = parseFloat(m[2]), dpi = parseInt(m[3] || '150');
+                const w = parseFloat(m[1]),
+                    h = parseFloat(m[2]),
+                    dpi = parseInt(m[3] || '150');
                 if (w < 0.5 || h < 0.5 || w > 50 || h > 50) {
                     return 'Dimensions must be 0.5–50 inches';
                 }
@@ -518,7 +752,7 @@ export class JgdViewer implements PlotViewer {
                     return 'DPI must be 36–600';
                 }
                 return null;
-            }
+            },
         });
         if (!input) {
             return;
@@ -531,7 +765,15 @@ export class JgdViewer implements PlotViewer {
     }
 
     private sendPlotToWebview(plot: PlotFrame) {
-        void this.panel?.webview.postMessage({ type: 'render', plot });
+        void this.panel?.webview.postMessage({ type: 'render', plot, visible: this.panel.visible });
+    }
+
+    private updateVisibility(force = false) {
+        if (!this.panel || (!force && this.panel.visible === this.lastPanelVisibility)) {
+            return;
+        }
+        this.lastPanelVisibility = this.panel.visible;
+        void this.panel.webview.postMessage({ type: 'visibility', visible: this.panel.visible });
     }
 
     private async handleExportData(msg: WebviewExportData) {
@@ -542,7 +784,7 @@ export class JgdViewer implements PlotViewer {
         const ext = msg.format;
         const uri = await vscode.window.showSaveDialog({
             filters: { [filters[ext]?.[0] ?? ext]: [ext] },
-            defaultUri: vscode.Uri.file(`plot.${ext}`)
+            defaultUri: vscode.Uri.file(`plot.${ext}`),
         });
         if (!uri) {
             return;
@@ -556,12 +798,17 @@ export class JgdViewer implements PlotViewer {
     }
 
     private getWebviewHtml(): string {
+        const webview = this.panel!.webview;
+        const codicons = webview.asWebviewUri(
+            vscode.Uri.joinPath(this.extensionUri, 'dist', 'resources', 'codicon.css'),
+        );
         return `<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:;">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; font-src ${webview.cspSource}; script-src 'unsafe-inline'; img-src data: blob:;">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<link rel="stylesheet" href="${codicons.toString()}">
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body { background: var(--vscode-editor-background); overflow: hidden; display: flex; flex-direction: column; height: 100vh; }
@@ -578,7 +825,12 @@ body { background: var(--vscode-editor-background); overflow: hidden; display: f
 }
 #toolbar button:hover { background: var(--vscode-button-secondaryHoverBackground); }
 #toolbar button:disabled { opacity: 0.4; cursor: default; }
+#toolbar select {
+    color: var(--vscode-dropdown-foreground); background: var(--vscode-dropdown-background);
+    border: 1px solid var(--vscode-dropdown-border); padding: 2px; min-width: 0;
+}
 #plot-info { flex: 1; text-align: center; }
+${viewerSessionStyle}
 #canvas-container { flex: 1; display: flex; align-items: center; justify-content: center; overflow: hidden; }
 canvas { display: block; }
 </style>
@@ -594,6 +846,7 @@ canvas { display: block; }
         <option value="png">PNG</option>
         <option value="svg">SVG</option>
     </select>
+    ${this.sessionContext?.getHtml() ?? ''}
 </div>
 <div id="canvas-container">
     <canvas id="plot-canvas"></canvas>
@@ -610,13 +863,16 @@ ${getRendererScript()}
 function getRendererScript(): string {
     return `
 const vscode = acquireVsCodeApi();
+${getViewerSessionScript()}
 const canvas = document.getElementById('plot-canvas');
 const ctx = canvas.getContext('2d');
 const metricsCanvas = document.getElementById('metrics-canvas');
 const metricsCtx = metricsCanvas.getContext('2d');
 
 let currentPlot = null;
-
+// A retained tab can be hidden without changing document.hidden.
+// VS Code's panel state is authoritative for whether this layout is usable.
+let panelVisible = false;
 document.getElementById('btn-prev').addEventListener('click', () => {
     vscode.postMessage({ type: 'navigate', direction: 'previous' });
 });
@@ -638,20 +894,48 @@ const container = document.getElementById('canvas-container');
 let resizeTimer = null;
 let lastSentW = 0;
 let lastSentH = 0;
-const resizeObserver = new ResizeObserver(() => {
-    if (currentPlot) replay(currentPlot);
+function reportViewportSize() {
+    if (!panelVisible || document.hidden) return;
+    const w = container.clientWidth;
+    const h = container.clientHeight;
+    if (w <= 0 || h <= 0) return;
+    if (w !== lastSentW || h !== lastSentH) {
+        lastSentW = w;
+        lastSentH = h;
+        vscode.postMessage({ type: 'resize', width: w, height: h });
+    }
+}
+// Report the viewport only after its size has settled, so R is not resized to
+// a layout that is about to change.
+function scheduleViewportReport() {
     clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(() => {
-        const w = container.clientWidth;
-        const h = container.clientHeight;
-        if (w !== lastSentW || h !== lastSentH) {
-            lastSentW = w;
-            lastSentH = h;
-            vscode.postMessage({ type: 'resize', width: w, height: h });
-        }
-    }, 300);
+    resizeTimer = setTimeout(reportViewportSize, 300);
+}
+const resizeObserver = new ResizeObserver(() => {
+    if (!panelVisible || document.hidden) return;
+    if (currentPlot) replay(currentPlot);
+    scheduleViewportReport();
 });
 resizeObserver.observe(container);
+
+function refreshVisibility() {
+    if (!panelVisible || document.hidden) {
+        clearTimeout(resizeTimer);
+        ++replayGeneration;
+        return;
+    }
+    // A retained, hidden webview has a temporary layout. Its visible size
+    // may be unchanged, so ResizeObserver alone cannot restore the canvas.
+    // The visibility message can arrive before that layout is replaced, so
+    // the viewport is reported after it settles; ResizeObserver then redraws
+    // the canvas and postpones the report until the restored size.
+    requestAnimationFrame(() => {
+        if (!panelVisible || document.hidden) return;
+        if (currentPlot) replay(currentPlot);
+        scheduleViewportReport();
+    });
+}
+document.addEventListener('visibilitychange', refreshVisibility);
 
 (function warmupMetrics() {
     const fonts = [
@@ -688,7 +972,12 @@ window.addEventListener('message', (event) => {
     switch (msg.type) {
         case 'render':
             currentPlot = msg.plot;
+            panelVisible = msg.visible;
             replay(msg.plot);
+            break;
+        case 'visibility':
+            panelVisible = msg.visible;
+            refreshVisibility();
             break;
         case 'clear':
             currentPlot = null;
@@ -709,6 +998,8 @@ window.addEventListener('message', (event) => {
             break;
     }
 });
+
+vscode.postMessage({ type: 'ready' });
 
 function applyGc(ctx, gc) {
     ctx.globalCompositeOperation = 'source-over';
@@ -765,15 +1056,15 @@ function makeRenderCtx() {
 
 function effectToFilter(effect) {
     switch (effect.type) {
-        case 'blur': return 'blur(' + (effect.radius || 0) + 'px)';
-        case 'brightness': return 'brightness(' + (effect.value || 1) + ')';
-        case 'contrast': return 'contrast(' + (effect.value || 1) + ')';
-        case 'grayscale': return 'grayscale(' + (effect.value || 1) + ')';
-        case 'saturate': return 'saturate(' + (effect.value || 1) + ')';
-        case 'sepia': return 'sepia(' + (effect.value || 1) + ')';
-        case 'hue-rotate': return 'hue-rotate(' + (effect.angle || 0) + 'deg)';
-        case 'invert': return 'invert(' + (effect.value || 1) + ')';
-        default: return effect.filter || '';
+        case 'blur': return 'blur(' + (effect.radius ?? 0) + 'px)';
+        case 'brightness': return 'brightness(' + (effect.value ?? 1) + ')';
+        case 'contrast': return 'contrast(' + (effect.value ?? 1) + ')';
+        case 'grayscale': return 'grayscale(' + (effect.value ?? 1) + ')';
+        case 'saturate': return 'saturate(' + (effect.value ?? 1) + ')';
+        case 'sepia': return 'sepia(' + (effect.value ?? 1) + ')';
+        case 'hue-rotate': return 'hue-rotate(' + (effect.angle ?? 0) + 'deg)';
+        case 'invert': return 'invert(' + (effect.value ?? 1) + ')';
+        default: return effect.filter ?? '';
     }
 }
 
@@ -789,7 +1080,7 @@ function applyGlowEffect(ctx, effect) {
     ctx.save();
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, w, h);
-    ctx.filter = 'blur(' + (effect.radius || 3) + 'px) brightness(' + (effect.brightness || 1.5) + ')';
+    ctx.filter = 'blur(' + (effect.radius ?? 3) + 'px) brightness(' + (effect.brightness ?? 1.5) + ')';
     ctx.drawImage(origCanvas, 0, 0);
     ctx.filter = 'none';
     ctx.drawImage(origCanvas, 0, 0);
@@ -833,7 +1124,7 @@ async function replay(plot) {
 }
 
 async function doReplay(plot, gen) {
-    if (replayGeneration !== gen) return;
+    if (replayGeneration !== gen || !panelVisible || document.hidden) return;
 
     const dpr = window.devicePixelRatio || 1;
     const containerW = container.clientWidth;
@@ -1050,6 +1341,8 @@ async function renderOp(ctx, op, plotH, rc) {
             break;
         }
         case 'raster': {
+            // Reset state left by earlier ops, such as gc.ext opacity or filters.
+            applyGc(ctx, op.gc);
             const img = new Image();
             img.src = op.data;
             await img.decode();
@@ -1106,35 +1399,38 @@ function handleMetricsRequest(msg) {
 }
 
 function handleExport(format, exportW, exportH) {
-    if (!currentPlot) return;
+    // Export the plot selected when the request arrived; the selection can
+    // change while rasters decode (jgd passes the plot to renderToOffscreen).
+    const plot = currentPlot;
+    if (!plot) return;
     if (format === 'png') {
         const offscreen = document.createElement('canvas');
-        const plotW = currentPlot.device.width;
-        const plotH = currentPlot.device.height;
+        const plotW = plot.device.width;
+        const plotH = plot.device.height;
         const scale = Math.min(exportW / plotW, exportH / plotH);
         offscreen.width = plotW * scale;
         offscreen.height = plotH * scale;
         const offCtx = offscreen.getContext('2d');
         offCtx.scale(scale, scale);
-        if (currentPlot.device.bg) {
-            offCtx.fillStyle = currentPlot.device.bg;
+        if (plot.device.bg) {
+            offCtx.fillStyle = plot.device.bg;
             offCtx.fillRect(0, 0, plotW, plotH);
         }
         (async () => {
             const rc = makeRenderCtx();
-            for (const op of currentPlot.ops) {
+            for (const op of plot.ops) {
                 const curCtx = rc.groupStack.length > 0 ? rc.groupStack[rc.groupStack.length - 1].ctx : offCtx;
                 await renderOp(curCtx, op, plotH, rc);
             }
             let exportCanvas = offscreen;
-            if (currentPlot.frameExt && currentPlot.frameExt.postEffects) {
+            if (plot.frameExt && plot.frameExt.postEffects) {
                 const postCanvas = document.createElement('canvas');
                 postCanvas.width = offscreen.width;
                 postCanvas.height = offscreen.height;
                 const postCtx = postCanvas.getContext('2d');
                 if (postCtx) {
                     postCtx.drawImage(offscreen, 0, 0);
-                    applyPostEffects(postCtx, currentPlot.frameExt.postEffects);
+                    applyPostEffects(postCtx, plot.frameExt.postEffects);
                     exportCanvas = postCanvas;
                 }
             }
@@ -1149,7 +1445,7 @@ function handleExport(format, exportW, exportH) {
             }, 'image/png');
         })();
     } else if (format === 'svg') {
-        const svg = plotToSvg(currentPlot, exportW, exportH);
+        const svg = plotToSvg(plot, exportW, exportH);
         const base64 = btoa(unescape(encodeURIComponent(svg)));
         vscode.postMessage({ type: 'export_data', format: 'svg', data: base64 });
     }

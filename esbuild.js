@@ -29,6 +29,7 @@ function copyResources() {
             console.warn(`Warning: Resource not found: ${srcPath}`);
         }
     }
+    fs.copyFileSync(path.join(__dirname, 'node_modules/webr/LICENSE.md'), path.join(destDir, 'webr-LICENSE.md'));
     console.log('Resources copied.');
 }
 
@@ -55,6 +56,10 @@ function copyWebviewAssets() {
 }
 
 async function main() {
+    // Remove the former standalone iframe bridge left by incremental builds.
+    for (const file of ['widget.js', 'widget.js.map']) {
+        fs.rmSync(path.join(__dirname, 'dist', 'webviews', 'webview', file), { force: true });
+    }
     require('./scripts/prepare-sess').prepareBundledSess();
     copyResources();
     copyWebviewAssets();
@@ -68,9 +73,26 @@ async function main() {
         sourcemap: !production,
         sourcesContent: false,
         platform: 'node',
+        alias: { webr: path.resolve(__dirname, 'node_modules/webr/dist/webr.cjs') },
+        target: 'node22',
         outfile: 'dist/extension.js',
         external: ['vscode', 'utf-8-validate', 'bufferutil'],
         logLevel: 'info',
+    });
+
+    const browserExtensionCtx = await esbuild.context({
+        entryPoints: ['./src/web/extension.ts'],
+        outfile: 'dist/web-extension.js',
+        format: 'cjs',
+        platform: 'browser',
+        bundle: true,
+        // webR's Node entry imports worker_threads. The upstream browser
+        // distribution uses a Web Worker with the same JavaScript API.
+        alias: { webr: path.join(__dirname, 'node_modules/webr/dist/webr.js') },
+        external: ['vscode'],
+        minify: production,
+        sourcemap: !production,
+        sourcesContent: false,
     });
 
     // A session agent remains alive after the extension host exits.
@@ -79,7 +101,8 @@ async function main() {
         bundle: true,
         format: 'cjs',
         platform: 'node',
-        target: 'node18',
+        alias: { webr: path.resolve(__dirname, 'node_modules/webr/dist/webr.cjs') },
+        target: 'node22',
         outfile: 'dist/interactive-agent.js',
         sourcemap: !production,
         logLevel: 'info',
@@ -111,23 +134,19 @@ async function main() {
         logLevel: 'info',
     });
 
+    const contexts = [extensionCtx, browserExtensionCtx, agentCtx, interactiveRendererCtx, webviewCtx];
     if (watch) {
-        await Promise.all([
-            extensionCtx.watch(),
-            agentCtx.watch(),
-            interactiveRendererCtx.watch(),
-            webviewCtx.watch()
-        ]);
+        await Promise.all(contexts.map(context => context.watch()));
         console.log('Watching for changes...');
     } else {
-        await extensionCtx.rebuild();
-        await agentCtx.rebuild();
-        await interactiveRendererCtx.rebuild();
-        await webviewCtx.rebuild();
-        await extensionCtx.dispose();
-        await agentCtx.dispose();
-        await interactiveRendererCtx.dispose();
-        await webviewCtx.dispose();
+        try {
+            const results = await Promise.all(contexts.map(context => context.rebuild()));
+            if (results.some(result => result.warnings.length > 0)) {
+                throw new Error('Build failed because esbuild reported warnings.');
+            }
+        } finally {
+            await Promise.all(contexts.map(context => context.dispose()));
+        }
     }
 }
 

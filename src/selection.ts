@@ -1,9 +1,8 @@
 'use strict';
 
-import { Position, Range, window } from 'vscode';
+import { commands, Position, Range, TextEditor, window, workspace } from 'vscode';
 
 import { LineCache } from './lineCache';
-import { config } from './util';
 
 export function getWordOrSelection(): string | undefined {
     const textEditor = window.activeTextEditor;
@@ -13,9 +12,14 @@ export function getWordOrSelection(): string | undefined {
     const selection = textEditor.selection;
     const currentDocument = textEditor.document;
     let text: string;
-    if ((selection.start.line === selection.end.line) &&
-        (selection.start.character === selection.end.character)) {
+    if (
+        selection.start.line === selection.end.line &&
+        selection.start.character === selection.end.character
+    ) {
         const wordRange = currentDocument.getWordRangeAtPosition(selection.start);
+        if (!wordRange) {
+            return undefined;
+        }
         text = currentDocument.getText(wordRange);
     } else {
         text = currentDocument.getText(textEditor.selection);
@@ -57,14 +61,14 @@ export function getSelection(): RSelection | undefined {
         selectedText: '',
         startLine: start.line,
         endLine: end.line,
-        range: new Range(start, end)
+        range: new Range(start, end),
     };
 
     if (selection.range.isEmpty) {
-        const {startLine, endLine} = extendSelection(
+        const { startLine, endLine } = extendSelection(
             start.line,
             (x) => currentDocument.lineAt(x).text,
-            currentDocument.lineCount
+            currentDocument.lineCount,
         );
         const charactersOnLine = textEditor.document.lineAt(endLine).text.length;
         const newStart = new Position(startLine, 0);
@@ -75,13 +79,30 @@ export function getSelection(): RSelection | undefined {
 
     let selectedText = currentDocument.getText(selection.range).trim();
 
-    if (config().get<boolean>('removeLeadingComments')) {
+    if (workspace.getConfiguration('r').get<boolean>('removeLeadingComments')) {
         selectedText = removeLeadingComments(selectedText);
     }
 
     selection.selectedText = selectedText;
 
     return selection;
+}
+
+/** Advance only the original editor after the submission has been accepted. */
+export async function moveAfterSelection(editor: TextEditor, selection: RSelection): Promise<void> {
+    if (window.activeTextEditor !== editor || selection.linesDownToMoveCursor <= 0) {
+        return;
+    }
+    const lineCount = editor.document.lineCount;
+    if (selection.linesDownToMoveCursor + editor.selection.end.line === lineCount) {
+        const last = editor.document.lineAt(lineCount - 1).range.end;
+        await editor.edit((edit) => edit.insert(last, '\n'));
+    }
+    await commands.executeCommand('cursorMove', {
+        to: 'down',
+        value: selection.linesDownToMoveCursor,
+    });
+    await commands.executeCommand('cursorMove', { to: 'wrappedLineFirstNonWhitespaceCharacter' });
 }
 
 /**
@@ -97,20 +118,22 @@ class PositionNeg {
 }
 
 function doBracketsMatch(a: string, b: string): boolean {
-    const matches = new Map(Object.entries({ '(': ')', '[': ']', '{': '}', ')': '(', ']': '[', '}': '{' }));
+    const matches = new Map(
+        Object.entries({ '(': ')', '[': ']', '{': '}', ')': '(', ']': '[', '}': '{' }),
+    );
     return matches.get(a) === b;
 }
 
 function isBracket(c: string, lookingForward: boolean) {
     if (lookingForward) {
-        return ((c === '(') || (c === '[') || (c === '{'));
+        return c === '(' || c === '[' || c === '{';
     }
 
-    return ((c === ')') || (c === ']') || (c === '}'));
+    return c === ')' || c === ']' || c === '}';
 }
 
 function isQuote(c: string) {
-    return c === '"' || c === '\'' || c === '`';
+    return c === '"' || c === "'" || c === '`';
 }
 
 /**
@@ -128,8 +151,8 @@ function getNextChar(
     lookingForward: boolean,
     getLine: (x: number) => string,
     getEndsInOperator: (y: number) => boolean,
-    lineCount: number
-){
+    lineCount: number,
+) {
     const s = getLine(p.line);
     let nextPos: PositionNeg;
     let isEndOfCodeLine = false;
@@ -137,7 +160,7 @@ function getNextChar(
     if (lookingForward) {
         if (p.character !== s.length) {
             nextPos = new PositionNeg(p.line, p.character + 1);
-        } else if (p.line < (lineCount - 1)) {
+        } else if (p.line < lineCount - 1) {
             nextPos = new PositionNeg(p.line + 1, -1);
         } else {
             // At end of document. Return same character.
@@ -146,7 +169,7 @@ function getNextChar(
         }
         const nextLine: string = getLine(nextPos.line);
         if (nextPos.character === nextLine.length) {
-            if ((nextPos.line === (lineCount - 1)) || !getEndsInOperator(nextPos.line)) {
+            if (nextPos.line === lineCount - 1 || !getEndsInOperator(nextPos.line)) {
                 isEndOfCodeLine = true;
             }
         }
@@ -161,14 +184,14 @@ function getNextChar(
             nextPos = new PositionNeg(p.line, p.character);
         }
         if (nextPos.character === -1) {
-            if ((nextPos.line <= 0) || !getEndsInOperator(nextPos.line - 1)) {
+            if (nextPos.line <= 0 || !getEndsInOperator(nextPos.line - 1)) {
                 isEndOfCodeLine = true;
             }
         }
     }
     const nextChar = getLine(nextPos.line)[nextPos.character];
 
-    return ({ nextChar, nextPos, isEndOfCodeLine, isEndOfFile });
+    return { nextChar, nextPos, isEndOfCodeLine, isEndOfFile };
 }
 
 /**
@@ -206,7 +229,11 @@ function getNextChar(
  * @param getLine A function that returns the string at the given line of the document.
  * @param lineCount The number of lines in the document.
  */
-export function extendSelection(line: number, getLine: (line: number) => string, lineCount: number): {
+export function extendSelection(
+    line: number,
+    getLine: (line: number) => string,
+    lineCount: number,
+): {
     startLine: number;
     endLine: number;
 } {
@@ -220,7 +247,6 @@ export function extendSelection(line: number, getLine: (line: number) => string,
     const flagsFinish = { 0: false, 1: false }; // 1 represents looking forward, 0 represents looking back.
     let flagAbort = false;
     const unmatched = { 0: [] as string[], 1: [] as string[] };
-    let curChar = '';
     let quoteChar = '';
     while (!flagAbort && !(flagsFinish[0] && flagsFinish[1])) {
         const { nextChar, nextPos, isEndOfCodeLine, isEndOfFile } = getNextChar(
@@ -228,7 +254,7 @@ export function extendSelection(line: number, getLine: (line: number) => string,
             lookingForward,
             getLineFromCache,
             getEndsInOperatorFromCache,
-            lineCount
+            lineCount,
         );
         poss[lookingForward ? 1 : 0] = nextPos;
         if (quoteChar === '') {
@@ -242,26 +268,24 @@ export function extendSelection(line: number, getLine: (line: number) => string,
                         lookingForward = !lookingForward;
                         unmatched[lookingForward ? 1 : 0].push(nextChar);
                         flagsFinish[lookingForward ? 1 : 0] = false;
-                    } else if (!doBracketsMatch(nextChar, unmatched[lookingForward ? 1 : 0].pop() ?? '')) {
+                    } else if (
+                        !doBracketsMatch(nextChar, unmatched[lookingForward ? 1 : 0].pop() ?? '')
+                    ) {
                         flagAbort = true;
                     }
                 }
             }
         } else {
             if (nextChar === quoteChar) {
-                if (lookingForward) {
-                    if (curChar !== '\\') {
-                        quoteChar = '';
-                    }
-                } else {
-                    const next = getNextChar(poss[lookingForward ? 1 : 0],
-                        lookingForward,
-                        getLineFromCache,
-                        getEndsInOperatorFromCache,
-                        lineCount);
-                    if (next.nextChar !== '\\') {
-                        quoteChar = '';
-                    }
+                const text = getLineFromCache(nextPos.line);
+                let backslashes = 0;
+                for (let i = nextPos.character - 1; i >= 0 && text[i] === '\\'; i--) {
+                    backslashes++;
+                }
+                // Paired backslashes escape each other; only an odd run escapes
+                // the quote, regardless of the direction used to scan the call.
+                if (backslashes % 2 === 0) {
+                    quoteChar = '';
                 }
             }
         }
@@ -276,16 +300,13 @@ export function extendSelection(line: number, getLine: (line: number) => string,
                 flagAbort = true;
             }
         }
-
-        curChar = nextChar;
     }
     if (flagAbort) {
-        return ({ startLine: line, endLine: line });
+        return { startLine: line, endLine: line };
     }
 
-    return ({ startLine: poss[0].line, endLine: poss[1].line });
+    return { startLine: poss[0].line, endLine: poss[1].line };
 }
-
 
 /**
  * This function removes leading R comments from a block of code text

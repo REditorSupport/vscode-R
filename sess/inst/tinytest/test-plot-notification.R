@@ -8,15 +8,18 @@ local({
   old_plot_path <- sess_env$latest_plot_path
   plot_path <- tempfile(fileext = ".png")
   original_device <- grDevices::dev.cur()
-  on.exit({
-    sess:::runtime_stop()
-    sess_env$con <- old_con
-    sess_env$transport_generation <- old_generation
-    sess_env$latest_plot_path <- old_plot_path
-    try(close(cons[[1L]]), silent = TRUE)
-    try(close(cons[[2L]]), silent = TRUE)
-    unlink(plot_path)
-  }, add = TRUE)
+  on.exit(
+    {
+      sess:::runtime_stop()
+      sess_env$con <- old_con
+      sess_env$transport_generation <- old_generation
+      sess_env$latest_plot_path <- old_plot_path
+      try(close(cons[[1L]]), silent = TRUE)
+      try(close(cons[[2L]]), silent = TRUE)
+      unlink(plot_path)
+    },
+    add = TRUE
+  )
   sess_env$con <- cons[[2L]]
   sess_env$transport_generation <- if (is.null(old_generation)) 1L else old_generation + 1L
   sess_env$latest_plot_path <- plot_path
@@ -69,5 +72,8 @@ local({
   expect_warning(scheduled[[3L]](), "Failed to send IPC message")
   expect_null(sess_env$con)
   expect_false(isTRUE(sess:::.runtime_state()$active))
+  expect_equal(grDevices::dev.cur(), getOption("sess.null_dev"))
+  expect_inherits(sess_env$latest_plot_record, "recordedplot")
+  sess:::runtime_stop()
   expect_equal(grDevices::dev.cur(), original_device)
 })

@@ -1,7 +1,15 @@
 import * as assert from 'assert';
 import * as vm from 'vm';
-import type { ColDef, ColumnState, GridOptions, GridState } from 'ag-grid-community';
+import type {
+    ColDef,
+    ColumnState,
+    GridOptions,
+    GridState,
+    IFilterOptionDef,
+    ITextFilterParams,
+} from 'ag-grid-community';
 import { getDataViewerScript } from '../../dataViewer';
+import { gridColumnDefs, parseDescriptor } from '../../jdvAdapter';
 
 interface SavedViewer {
     schema: string;
@@ -19,7 +27,12 @@ interface ViewerScript {
     setViewerSizingMode(mode: 'fit' | 'content'): void;
 }
 
-function viewerScript(saved?: SavedViewer, gridState: GridState = {}, light = false): {
+function viewerScript(
+    saved?: SavedViewer,
+    gridState: GridState = {},
+    light = false,
+    pagination = true,
+): {
     script: ViewerScript;
     stored: () => SavedViewer | undefined;
     appliedColumns: () => ColumnState[];
@@ -28,33 +41,50 @@ function viewerScript(saved?: SavedViewer, gridState: GridState = {}, light = fa
     let stored: SavedViewer | undefined;
     let appliedColumns: ColumnState[] = [];
     let contentSizingCalls = 0;
-    const script = vm.runInNewContext(`${getDataViewerScript()}
-        ({ prepareViewerColumns, prepareViewerRows, getViewerGridOptions, saveViewerState, getAgTheme, setViewerSizingMode })`, {
-        vscode: {
-            getState: () => saved,
-            setState: (value: SavedViewer) => { stored = value; },
-        },
-        gridApi: {
-            getState: () => gridState,
-            getColumns: () => ['0', '1', '2'].map(colId => ({ getColId: () => colId })),
-            applyColumnState: ({ state }: { state: ColumnState[] }) => { appliedColumns = state; },
-            autoSizeAllColumns: () => { contentSizingCalls++; },
-        },
-        document: {
-            body: { classList: { contains: (name: string) => light && name === 'vscode-high-contrast-light' } },
-            createElement: () => ({ className: '', textContent: '' }),
-            querySelector: () => ({ setAttribute: () => undefined }),
-        },
-        window: {
-            agGrid: {
-                themeBalham: { withPart: (scheme: unknown) => scheme },
-                colorSchemeLight: 'light', colorSchemeDark: 'dark',
+    const script = vm.runInNewContext(
+        `${getDataViewerScript()}
+        ({ prepareViewerColumns, prepareViewerRows, getViewerGridOptions, saveViewerState, getAgTheme, setViewerSizingMode })`,
+        {
+            vscode: {
+                getState: () => saved,
+                setState: (value: SavedViewer) => {
+                    stored = value;
+                },
+            },
+            gridApi: {
+                getState: () => gridState,
+                getGridOption: (key: string) => (key === 'pagination' ? pagination : undefined),
+                getColumns: () => ['0', '1', '2'].map((colId) => ({ getColId: () => colId })),
+                applyColumnState: ({ state }: { state: ColumnState[] }) => {
+                    appliedColumns = state;
+                },
+                autoSizeAllColumns: () => {
+                    contentSizingCalls++;
+                },
+            },
+            document: {
+                body: {
+                    classList: {
+                        contains: (name: string) => light && name === 'vscode-high-contrast-light',
+                    },
+                },
+                createElement: () => ({ className: '', textContent: '' }),
+                querySelector: () => ({ setAttribute: () => undefined }),
+            },
+            window: {
+                agGrid: {
+                    themeBalham: { withPart: (scheme: unknown) => scheme },
+                    colorSchemeLight: 'light',
+                    colorSchemeDark: 'dark',
+                },
             },
         },
-    }) as ViewerScript;
+    ) as ViewerScript;
     return {
-        script, stored: () => stored,
-        appliedColumns: () => appliedColumns, contentSizingCalls: () => contentSizingCalls,
+        script,
+        stored: () => stored,
+        appliedColumns: () => appliedColumns,
+        contentSizingCalls: () => contentSizingCalls,
     };
 }
 
@@ -79,20 +109,30 @@ suite('Data viewer', () => {
         viewer.script.prepareViewerColumns(columns());
         viewer.script.getViewerGridOptions(500);
         viewer.script.setViewerSizingMode('content');
-        assert.ok(viewer.appliedColumns().every(column => column.flex === null));
+        assert.ok(viewer.appliedColumns().every((column) => column.flex === null));
         assert.strictEqual(viewer.contentSizingCalls(), 1);
         assert.strictEqual(viewer.stored()?.sizingMode, 'content');
 
         viewer.script.setViewerSizingMode('fit');
         assert.strictEqual(viewer.appliedColumns()[0].flex, null);
-        assert.ok(viewer.appliedColumns().slice(1).every(column => column.flex === 1));
+        assert.ok(
+            viewer
+                .appliedColumns()
+                .slice(1)
+                .every((column) => column.flex === 1),
+        );
         assert.strictEqual(viewer.contentSizingCalls(), 1);
         assert.strictEqual(viewer.stored()?.sizingMode, 'fit');
     });
 
     test('old saved content widths do not disable the new default fit mode', () => {
         const first = viewerScript(undefined, {
-            columnSizing: { columnSizingModel: [{ colId: '1', width: 70 }, { colId: '2', width: 80 }] },
+            columnSizing: {
+                columnSizingModel: [
+                    { colId: '1', width: 70 },
+                    { colId: '2', width: 80 },
+                ],
+            },
             columnVisibility: { hiddenColIds: ['2'] },
         });
         first.script.prepareViewerColumns(columns());
@@ -107,14 +147,21 @@ suite('Data viewer', () => {
         assert.strictEqual(options.defaultColDef?.initialFlex, 1);
         assert.strictEqual(options.initialState?.columnSizing, undefined);
         assert.strictEqual(options.initialState?.partialColumnState, true);
-        assert.strictEqual(options.initialState?.columnVisibility, saved.gridState.columnVisibility);
+        assert.strictEqual(
+            options.initialState?.columnVisibility,
+            saved.gridState.columnVisibility,
+        );
         assert.ok(saved.gridState.columnSizing, 'restoring must not mutate the saved view');
     });
 
     test('restores the chosen sizing mode and its column widths or flex values', () => {
         for (const mode of ['fit', 'content'] as const) {
             const first = viewerScript(undefined, {
-                columnSizing: { columnSizingModel: [{ colId: '1', flex: mode === 'fit' ? 1 : undefined, width: 120 }] },
+                columnSizing: {
+                    columnSizingModel: [
+                        { colId: '1', flex: mode === 'fit' ? 1 : undefined, width: 120 },
+                    ],
+                },
             });
             first.script.prepareViewerColumns(columns());
             first.script.setViewerSizingMode(mode);
@@ -131,7 +178,9 @@ suite('Data viewer', () => {
         const state: GridState = {
             columnVisibility: { hiddenColIds: ['2'] },
             sort: { sortModel: [{ colId: '2', sort: 'desc' }] },
-            filter: { filterModel: { '1': { filterType: 'text', type: 'contains', filter: 'apple' } } },
+            filter: {
+                filterModel: { '1': { filterType: 'text', type: 'contains', filter: 'apple' } },
+            },
         };
         const first = viewerScript(undefined, state);
         first.script.prepareViewerColumns(columns());
@@ -149,8 +198,12 @@ suite('Data viewer', () => {
         assert.strictEqual(options.defaultColDef?.floatingFilter, true);
 
         const changes: ColDef[][] = [
-            columns().map(column => column.field === '1' ? { ...column, headerName: 'Another variable' } : column),
-            columns().map(column => column.field === '2' ? { ...column, type: 'textColumn' } : column),
+            columns().map((column) =>
+                column.field === '1' ? { ...column, headerName: 'Another variable' } : column,
+            ),
+            columns().map((column) =>
+                column.field === '2' ? { ...column, type: 'textColumn' } : column,
+            ),
             columns().reverse(),
             columns().slice(0, 2),
         ];
@@ -158,7 +211,10 @@ suite('Data viewer', () => {
             const refreshed: ViewerScript = viewerScript(saved).script;
             refreshed.prepareViewerColumns(changed);
             assert.strictEqual(refreshed.getViewerGridOptions(500).initialState, undefined);
-            assert.strictEqual(refreshed.getViewerGridOptions(500).defaultColDef?.floatingFilter, false);
+            assert.strictEqual(
+                refreshed.getViewerGridOptions(500).defaultColDef?.floatingFilter,
+                false,
+            );
         }
     });
 
@@ -177,6 +233,23 @@ suite('Data viewer', () => {
         assert.strictEqual(state?.rowSelection, undefined);
     });
 
+    test('a reused continuous view takes a page size configured later', () => {
+        // AG Grid keeps an internal page size even while pagination is disabled.
+        const continuous = viewerScript(undefined, { pagination: { pageSize: 500 } }, false, false);
+        continuous.script.prepareViewerColumns(columns());
+        continuous.script.saveViewerState();
+        const saved = continuous.stored();
+        assert.ok(saved);
+
+        const paged = viewerScript(saved).script;
+        paged.prepareViewerColumns(columns());
+        const options = paged.getViewerGridOptions(75);
+        assert.strictEqual(options.pagination, true);
+        assert.strictEqual(options.paginationPageSize, 75);
+        // The restored state would take precedence over paginationPageSize.
+        assert.strictEqual(options.initialState?.pagination, undefined);
+    });
+
     test('uses native date, datetime, boolean and bigint types in both viewer modes', () => {
         const defs: ColDef[] = [
             ...columns(),
@@ -192,6 +265,8 @@ suite('Data viewer', () => {
         assert.strictEqual(defs[3].cellDataType, 'dateString');
         assert.strictEqual(defs[4].cellDataType, 'dateTimeString');
         assert.strictEqual(defs[4].filter, 'agDateColumnFilter');
+        assert.strictEqual((defs[3].filterParams as { includeTime: boolean }).includeTime, false);
+        assert.strictEqual((defs[4].filterParams as { includeTime: boolean }).includeTime, true);
         assert.strictEqual(defs[5].cellDataType, 'boolean');
         assert.strictEqual(defs[6].cellDataType, 'bigint');
         assert.strictEqual(defs[6].filter, 'agBigIntColumnFilter');
@@ -201,19 +276,120 @@ suite('Data viewer', () => {
         assert.strictEqual(defs[0].lockVisible, true);
     });
 
+    test('keeps sequential Arrow numeric display strings precise and right aligned', () => {
+        const descriptor = parseDescriptor({
+            view: 'arrow-1',
+            generation: 1,
+            kind: 'grid',
+            access: 'sequential',
+            encoding: 'arrow-ipc',
+            capabilities: { next: true },
+            nrow: null,
+            ncol: 1,
+            max_page_rows: 100,
+            columns: [
+                {
+                    position: 0,
+                    name: 'precise',
+                    type: 'g',
+                    unsupported: null,
+                    sortable: false,
+                    filterable: false,
+                },
+            ],
+        });
+        const arrowColumns = gridColumnDefs(descriptor) as unknown as ColDef[];
+        const viewer = viewerScript().script;
+        viewer.prepareViewerColumns(arrowColumns);
+        assert.strictEqual(arrowColumns[1].type, 'numericColumn');
+        assert.strictEqual(arrowColumns[1].cellDataType, false);
+
+        const displayValues = [
+            '3.141592653589793238462643383279',
+            '123456789012345678901234567890',
+        ];
+        const rows = viewer.prepareViewerRows(
+            displayValues.map((value) => ({ '1': value })),
+            [],
+        );
+        assert.deepStrictEqual(
+            rows.map((row) => row['1']),
+            displayValues,
+        );
+
+        const legacyNumeric: ColDef[] = [{ field: '2', type: 'numericColumn' }];
+        viewer.prepareViewerColumns(legacyNumeric);
+        assert.strictEqual(legacyNumeric[0].cellDataType, 'number');
+    });
+
     test('keeps integer64 precision and missing values when loading rows', () => {
         const script = viewerScript().script;
-        const rows = script.prepareViewerRows([
-            { '1': '9007199254740993', '2': '001' },
-            { '1': '-9223372036854775807', '2': '' },
-            { '1': null },
-        ], ['1']);
+        const rows = script.prepareViewerRows(
+            [
+                { '1': '9007199254740993', '2': '001' },
+                { '1': '-9223372036854775807', '2': '' },
+                { '1': null },
+            ],
+            ['1'],
+        );
         assert.strictEqual(rows[0]['1'], 9007199254740993n);
         assert.strictEqual(rows[1]['1'], -9223372036854775807n);
         assert.strictEqual(rows[2]['1'], null);
         assert.strictEqual(rows[0]['2'], '001');
         assert.strictEqual(rows[1]['2'], '');
     });
+
+    test('logical filters offer Reset and Apply with the original labels and a built-in Blank option', () => {
+        const script = viewerScript().script;
+        const defs: ColDef[] = [{ field: '1', type: 'booleanColumn' }];
+        script.prepareViewerColumns(defs);
+        const params = defs[0].filterParams as ITextFilterParams;
+        assert.deepStrictEqual(Array.from(params.buttons ?? []), ['reset', 'apply']);
+        assert.deepStrictEqual(
+            Array.from(params.filterOptions ?? [], (option) =>
+                typeof option === 'string' ? option : option.displayKey,
+            ),
+            ['empty', 'true', 'false', 'blank'],
+        );
+        assert.deepStrictEqual(
+            Array.from(params.filterOptions ?? [], (option) =>
+                typeof option === 'string' ? option : option.displayName,
+            ),
+            ['empty', 'True', 'False', 'blank'],
+        );
+        // Preserve AG Grid's "Choose one" and "Blank" labels.
+        assert.strictEqual(script.getViewerGridOptions(500).localeText?.empty, undefined);
+        assert.strictEqual(script.getViewerGridOptions(500).localeText?.blank, undefined);
+    });
+
+    for (const [key, expected] of [
+        ['true', true],
+        ['false', false],
+    ] as const) {
+        test(`logical ${key} filter matches only its value, excluding NA`, () => {
+            const script = viewerScript().script;
+            const defs: ColDef[] = [{ field: '1', type: 'booleanColumn' }];
+            script.prepareViewerColumns(defs);
+            const params = defs[0].filterParams as ITextFilterParams;
+            const option = params.filterOptions?.find(
+                (candidate): candidate is IFilterOptionDef =>
+                    typeof candidate !== 'string' && candidate.displayKey === key,
+            );
+            assert.ok(option?.predicate);
+            assert.strictEqual(option.numberOfInputs, 0);
+            const predicate = option.predicate;
+            const rows = script.prepareViewerRows(
+                [true, false, null, undefined].map((value) => ({ '1': value })),
+                [],
+            );
+            assert.deepStrictEqual(
+                rows
+                    .filter((row) => Reflect.apply(predicate, undefined, [[], row['1']]))
+                    .map((row) => row['1']),
+                [expected],
+            );
+        });
+    }
 
     test('page-size choices are positive, sorted and unique, including restored sizes', () => {
         for (const pageSize of [0, 20, 50, 75, 500]) {
@@ -223,10 +399,169 @@ suite('Data viewer', () => {
             const script = viewerScript(first.stored()).script;
             script.prepareViewerColumns(columns());
             const options = script.getViewerGridOptions(pageSize);
-            const expected = [...new Set([20, 50, 100, pageSize || 500, 200])].sort((a, b) => a - b);
-            assert.deepStrictEqual(Array.from(options.paginationPageSizeSelector as number[]), expected);
+            const expected = [...new Set([20, 50, 100, pageSize || 500, 200])].sort(
+                (a, b) => a - b,
+            );
+            assert.deepStrictEqual(
+                Array.from(options.paginationPageSizeSelector as number[]),
+                expected,
+            );
             assert.strictEqual(options.pagination, pageSize > 0);
         }
+    });
+
+    test('jdv columns offer only jdv operators and keep display text', () => {
+        const viewer = viewerScript();
+        const jdvColumns = [
+            {
+                field: '1',
+                headerName: 'n',
+                type: 'numericColumn',
+                filter: 'agNumberColumnFilter',
+                jdv: { filterOptions: ['equals', 'inRange'], naOptions: true, units: 'hours' },
+            },
+            {
+                field: '2',
+                headerName: 'i',
+                type: 'bigintColumn',
+                filter: 'agBigIntColumnFilter',
+                jdv: { filterOptions: ['equals'], naOptions: false },
+            },
+            {
+                field: '3',
+                headerName: 'd',
+                type: 'dateColumn',
+                filter: 'agDateColumnFilter',
+                jdv: { filterOptions: [], naOptions: true },
+            },
+            {
+                field: '4',
+                headerName: 'dt',
+                type: 'datetimeColumn',
+                filter: 'agDateColumnFilter',
+                jdv: { filterOptions: ['equals', 'inRange'], naOptions: true },
+            },
+            {
+                field: '5',
+                headerName: 's',
+                filter: 'agTextColumnFilter',
+                jdv: { filterOptions: ['contains', 'jdvIsEmpty', 'jdvNotEmpty'], naOptions: true },
+            },
+            {
+                field: '6',
+                headerName: 'flag',
+                type: 'booleanColumn',
+                cellDataType: 'boolean',
+                filter: 'agTextColumnFilter',
+                jdv: { filterOptions: ['true', 'false'], naOptions: true },
+            },
+        ] as (ColDef & { jdv?: unknown })[];
+        const bigintFields = viewer.script.prepareViewerColumns(jdvColumns);
+        assert.strictEqual(bigintFields.length, 0);
+        // Arrays created inside the vm context have a different prototype.
+        const options = (column: ColDef) =>
+            Array.from(
+                (column.filterParams as { filterOptions: (string | { displayKey: string })[] })
+                    .filterOptions,
+                (option) => (typeof option === 'string' ? option : option.displayKey),
+            );
+        assert.deepStrictEqual(options(jdvColumns[0]), [
+            'equals',
+            'inRange',
+            'jdvIsNa',
+            'jdvNotNa',
+        ]);
+        assert.deepStrictEqual(options(jdvColumns[1]), ['equals']);
+        // A first option without inputs would look selected without filtering.
+        assert.deepStrictEqual(options(jdvColumns[2]), ['empty', 'jdvIsNa', 'jdvNotNa']);
+        assert.deepStrictEqual(options(jdvColumns[4]), [
+            'contains',
+            'jdvIsEmpty',
+            'jdvNotEmpty',
+            'jdvIsNa',
+            'jdvNotNa',
+        ]);
+        // Logical columns use R's TRUE, FALSE and NA rather than AG Grid's "blank".
+        assert.deepStrictEqual(options(jdvColumns[5]), [
+            'empty',
+            'true',
+            'false',
+            'jdvIsNa',
+            'jdvNotNa',
+        ]);
+        assert.strictEqual(jdvColumns[5].cellDataType, 'boolean');
+        // The vm context's arrays are copied before comparison, as in options().
+        const booleanOptions = (
+            jdvColumns[5].filterParams as {
+                filterOptions: {
+                    displayKey: string;
+                    displayName: string;
+                    numberOfInputs: number;
+                }[];
+            }
+        ).filterOptions.slice(1, 3);
+        assert.deepStrictEqual(
+            Array.from(booleanOptions, (option) => [
+                option.displayKey,
+                option.displayName,
+                option.numberOfInputs,
+            ]),
+            [
+                ['true', 'TRUE', 0],
+                ['false', 'FALSE', 0],
+            ],
+        );
+        assert.strictEqual(
+            (jdvColumns[0].filterParams as { inRangeInclusive: boolean }).inRangeInclusive,
+            true,
+        );
+        assert.strictEqual(
+            (jdvColumns[0].filterParams as { filterPlaceholder: string }).filterPlaceholder,
+            'Value (hours)',
+        );
+        assert.strictEqual(
+            (jdvColumns[2].filterParams as { browserDatePicker: boolean }).browserDatePicker,
+            true,
+        );
+        assert.strictEqual(
+            (jdvColumns[2].filterParams as { includeTime: boolean }).includeTime,
+            false,
+        );
+        assert.strictEqual(
+            (jdvColumns[3].filterParams as { includeTime: boolean }).includeTime,
+            true,
+        );
+        for (const column of jdvColumns.slice(0, 5)) {
+            assert.strictEqual(column.cellDataType, undefined);
+        }
+        for (const column of jdvColumns) {
+            assert.strictEqual(column.jdv, undefined);
+        }
+    });
+
+    test('drillable jdv cells get an opening control only when they have a source row', () => {
+        const viewer = viewerScript();
+        const columns = [
+            { field: '1', headerName: 'x', jdvDrill: 3 },
+            { field: '2', headerName: 'y' },
+        ] as (ColDef & { jdvDrill?: number })[];
+        viewer.script.prepareViewerColumns(columns);
+        assert.strictEqual(columns[0].jdvDrill, undefined);
+        assert.strictEqual((columns[0].context as { drillColumn: number }).drillColumn, 3);
+        const select = (column: ColDef, data: unknown, value: unknown) =>
+            (
+                column.cellRendererSelector as (
+                    params: unknown,
+                ) => { component: unknown } | undefined
+            )({ data, value });
+        const drill = select(columns[0], { __sourceRow: 7 }, '1 item');
+        assert.strictEqual(typeof drill?.component, 'function');
+        assert.strictEqual(
+            select(columns[0], { __sourceRow: 7 }, null)?.component !== drill?.component,
+            true,
+        );
+        assert.strictEqual(select(columns[0], {}, '1 item'), undefined);
+        assert.strictEqual(select(columns[1], { __sourceRow: 7 }, 'v'), undefined);
     });
 
     test('high contrast light uses the light grid theme', () => {

@@ -17,8 +17,10 @@ local({
     tempfile(fileext = ".sock")
   }
   discovery <- tempfile(fileext = ".json")
-  writeLines(jsonlite::toJSON(list(version = 1L, endpoint = endpoint),
-                              auto_unbox = TRUE), discovery)
+  writeLines(
+    jsonlite::toJSON(list(version = 1L, endpoint = endpoint), auto_unbox = TRUE),
+    discovery
+  )
   original_discovery <- Sys.getenv("SESS_DISCOVERY_FILE", unset = NA_character_)
   Sys.setenv(SESS_DISCOVERY_FILE = discovery)
   original_view <- utils::View
@@ -26,13 +28,21 @@ local({
   original_callbacks <- getTaskCallbackNames()
   original_plot_hook <- getHook("plot.new")
   server <- NULL
-  on.exit({
-    sess:::.transport_disconnect(silent = TRUE)
-    if (!is.null(server)) try(close(server), silent = TRUE)
-    unlink(c(discovery, if (.Platform$OS.type != "windows") endpoint))
-    if (is.na(original_discovery)) Sys.unsetenv("SESS_DISCOVERY_FILE") else
-      Sys.setenv(SESS_DISCOVERY_FILE = original_discovery)
-  }, add = TRUE)
+  on.exit(
+    {
+      sess:::.transport_disconnect(silent = TRUE)
+      if (!is.null(server)) {
+        try(close(server), silent = TRUE)
+      }
+      unlink(c(discovery, if (.Platform$OS.type != "windows") endpoint))
+      if (is.na(original_discovery)) {
+        Sys.unsetenv("SESS_DISCOVERY_FILE")
+      } else {
+        Sys.setenv(SESS_DISCOVERY_FILE = original_discovery)
+      }
+    },
+    add = TRUE
+  )
 
   listen <- function() {
     server <<- processx::conn_create_unix_socket(endpoint, encoding = "")
@@ -40,11 +50,17 @@ local({
   # Accept while the client is open, including on Windows named pipes. Drive
   # subsequent retries explicitly instead of starting background poll timers.
   env$poll_connection <- function(...) {
+    NULL
+  }
+  env$.await_attach <- function(con, id, ...) {
     processx::poll(list(server), 1000L)
     processx::conn_accept_unix_socket(server)
     processx::poll(list(server), 1000L)
     line <- processx::conn_read_chars(server)
-    expect_equal(jsonlite::fromJSON(trimws(line))$method, "attach")
+    request <- jsonlite::fromJSON(trimws(line))
+    expect_identical(request$method, "attach")
+    expect_identical(request$id, id)
+    list(status = "accepted", lines = character(), tail = "")
   }
   close_peer <- function() {
     close(server)
@@ -65,8 +81,7 @@ local({
   }
   opts <- list(use_rstudioapi = FALSE, plot_backend = "standard")
   listen()
-  expect_error(do.call(env$connect, c(list(endpoint = endpoint), opts)),
-               "injected runtime failure")
+  expect_error(do.call(env$connect, c(list(endpoint = endpoint), opts)), "injected runtime failure")
   close_peer() # Transport connected and sent attach before runtime failed.
   expect_clean()
 
@@ -94,4 +109,127 @@ local({
   expect_true(isTRUE(sess:::.runtime_state()$active))
   expect_equal(length(callbacks), 0L)
   expect_equal(sum(getTaskCallbackNames() == "sess.workspace"), 1L)
+
+  close_peer()
+  listen()
+  expect_true(isTRUE(do.call(env$connect, c(list(endpoint = endpoint), opts))))
+  close_peer()
 })
+
+for (reject in c(FALSE, TRUE)) {
+  local({
+    # Managed startup retries the same endpoint after a missing acknowledgement.
+    # Managed startup stops automatic retries after an explicit rejection.
+    env <- new.env(parent = asNamespace("sess"))
+    for (name in c("connect", ".schedule_reconnect")) {
+      fun <- get(name, asNamespace("sess"))
+      environment(fun) <- env
+      assign(name, fun, env)
+    }
+    endpoint <- if (.Platform$OS.type == "windows") {
+      paste0("\\\\?\\pipe\\", basename(tempfile("sess-retry-")))
+    } else {
+      tempfile(fileext = ".sock")
+    }
+    discovery <- tempfile(fileext = ".json")
+    writeLines(
+      jsonlite::toJSON(list(version = 1L, endpoint = endpoint), auto_unbox = TRUE),
+      discovery
+    )
+    saved_env <- Sys.getenv(c("SESS_DISCOVERY_FILE", "SESS_ENDPOINT"), unset = NA_character_)
+    Sys.setenv(SESS_DISCOVERY_FILE = discovery)
+    Sys.unsetenv("SESS_ENDPOINT")
+    states <- logical()
+    saved_options <- options(
+      vscodeR.terminalStartup = list(
+        pid = Sys.getpid(),
+        file = paste0(discovery, ".startup"),
+        endpoint = endpoint,
+        run = function(endpoint, setup) {
+          result <- setup()
+          states <<- c(states, isTRUE(result))
+          result
+        }
+      )
+    )
+
+    server <- function() {
+      processx::conn_create_unix_socket(endpoint, encoding = "")
+    }
+    peer <- server()
+    close_peer <- function() {
+      if (!is.null(peer)) {
+        close(peer)
+        peer <<- NULL
+        if (.Platform$OS.type != "windows") unlink(endpoint)
+      }
+    }
+    on.exit({
+      sess:::.transport_disconnect(silent = TRUE)
+      close_peer()
+      unlink(discovery)
+      options(saved_options)
+      for (key in names(saved_env)) {
+        if (is.na(saved_env[[key]])) {
+          Sys.unsetenv(key)
+        } else {
+          do.call(Sys.setenv, as.list(saved_env[key]))
+        }
+      }
+    })
+
+    callbacks <- list()
+    schedule_retry <- function(callback, delay) {
+      callbacks[[length(callbacks) + 1L]] <<- callback
+    }
+    env$.schedule_reconnect <- local({
+      reconnect <- env$.schedule_reconnect
+      function(
+        settings,
+        generation = sess:::.sess_env$transport_generation,
+        schedule = schedule_retry,
+        delay = 1
+      ) {
+        reconnect(settings, generation, schedule, delay)
+      }
+    })
+
+    attempts <- 0L
+    env$poll_connection <- function(...) {
+      NULL
+    }
+    env$.await_attach <- function(...) {
+      attempts <<- attempts + 1L
+      processx::poll(list(peer), 1000L)
+      processx::conn_accept_unix_socket(peer)
+      if (attempts == 1L) {
+        return(list(status = "failed", message = "Timed out waiting for acknowledgement."))
+      }
+      if (reject) {
+        return(list(status = "rejected", message = "Bad metadata"))
+      }
+      list(status = "accepted", lines = character(), tail = "")
+    }
+    attempt <- function() {
+      env$connect(use_rstudioapi = FALSE, plot_backend = "standard")
+    }
+    expect_false(getOption("vscodeR.terminalStartup")$run(endpoint, attempt))
+    expect_identical(states, FALSE)
+    expect_null(sess:::.sess_env$reconnect)
+    expect_length(callbacks, 1L)
+    close_peer()
+    peer <- server()
+    retry <- callbacks[[1L]]
+    callbacks <- list()
+    retry()
+    expect_identical(attempts, 2L)
+    expect_length(callbacks, 0L)
+    expect_identical(states, c(FALSE, !reject))
+    if (reject) {
+      expect_null(sess:::.sess_env$con)
+      expect_null(sess:::.sess_env$reconnect)
+    } else {
+      expect_identical(sess:::.sess_env$reconnect$endpoint, endpoint)
+    }
+  })
+}

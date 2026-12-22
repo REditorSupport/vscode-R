@@ -1,12 +1,28 @@
-
 import * as vscode from 'vscode';
 import { asViewColumn, config, UriIcon } from '../util';
-import { sessionRequest, globalPipePath } from '../session';
+import * as session from '../session';
 import { PlotViewer } from './types';
+import {
+    getViewerSessionScript,
+    viewerSessionStyle,
+    ViewerSessionContext,
+    ViewerSessionSource,
+} from '../viewerSession';
+import { extensionContext } from '../extension';
 
 interface PlotResponse {
     data: string;
     format: string;
+}
+
+interface PendingPlotRequest {
+    panel: vscode.WebviewPanel;
+    panelGeneration: number;
+    targetSession: session.Session;
+    width: number;
+    height: number;
+    format: string;
+    devArgs: Record<string, unknown> | undefined;
 }
 
 export class StandardPlotViewer implements PlotViewer {
@@ -14,11 +30,45 @@ export class StandardPlotViewer implements PlotViewer {
     private panel: vscode.WebviewPanel | undefined;
     private viewWidth: number = 800;
     private viewHeight: number = 600;
-    private plotData: string | undefined;
-    private plotFormat: string | undefined;
+    private panelGeneration = 0;
+    private pendingPlotRequest: PendingPlotRequest | undefined;
+    private plotRequest: Promise<void> | undefined;
 
-    public async update(): Promise<void> {
-        const viewColumn = asViewColumn(config().get<string>('session.viewers.viewColumn.plot'), vscode.ViewColumn.Two);
+    private source!: ViewerSessionSource;
+    private sessionContext: ViewerSessionContext | undefined;
+
+    get sessionSource(): ViewerSessionSource {
+        return this.source;
+    }
+
+    constructor(owner: session.Session) {
+        this.bindSession(owner);
+    }
+
+    bindSession(owner: session.Session): void {
+        this.source = {
+            sessionId: owner.sessionId,
+            host: owner.host,
+            pid: owner.pid,
+            rVer: owner.rVer,
+            processExited: owner.processExited,
+        };
+    }
+
+    get isActive(): boolean {
+        return this.panel?.active ?? false;
+    }
+
+    public async update(restoring = false): Promise<void> {
+        if (restoring) {
+            // Refresh retained panels without creating or revealing a viewer.
+            await this.requestPlot();
+            return;
+        }
+        const viewColumn = asViewColumn(
+            config().get<string>('session.viewers.viewColumn.plot'),
+            vscode.ViewColumn.Two,
+        );
         if (!this.panel) {
             this.createPanel(viewColumn);
         } else {
@@ -28,6 +78,16 @@ export class StandardPlotViewer implements PlotViewer {
     }
 
     public show(preserveFocus?: boolean): void {
+        if (!this.panel && !this.source.processExited && !this.sessionContext?.hasExited) {
+            this.createPanel(
+                asViewColumn(
+                    config().get<string>('session.viewers.viewColumn.plot'),
+                    vscode.ViewColumn.Two,
+                ),
+            );
+        } else if (this.panel) {
+            void this.requestPlot();
+        }
         if (this.panel) {
             this.panel.reveal(undefined, preserveFocus);
         }
@@ -37,75 +97,199 @@ export class StandardPlotViewer implements PlotViewer {
         // Contextual plot commands are not supported by the standard viewer.
     }
 
-    public dispose(): void {
-        this.panel?.dispose();
+    public dispose(keepPanel = false): void {
+        const panel = this.panel;
+        if (panel) {
+            this.panel = undefined;
+            this.panelGeneration++;
+            this.pendingPlotRequest = undefined;
+            if (!keepPanel) {
+                panel.dispose();
+            }
+        }
     }
 
     private createPanel(viewColumn: vscode.ViewColumn) {
-        this.panel = vscode.window.createWebviewPanel(
+        const panel = vscode.window.createWebviewPanel(
             'r.standardPlot',
             'R Plot',
             {
                 viewColumn,
-                preserveFocus: true
+                preserveFocus: true,
             },
             {
                 enableScripts: true,
-                retainContextWhenHidden: true
-            }
+                retainContextWhenHidden: true,
+            },
+        );
+        this.panel = panel;
+        const generation = ++this.panelGeneration;
+        let initialRequest = false;
+
+        panel.iconPath = new UriIcon('graph');
+
+        panel.webview.onDidReceiveMessage(
+            async (msg: { type: string; width?: number; height?: number }) => {
+                if (
+                    this.panel === panel &&
+                    this.panelGeneration === generation &&
+                    (msg.type === 'resize' || (msg.type === 'ready' && !initialRequest))
+                ) {
+                    initialRequest = true;
+                    if (msg.type === 'resize') {
+                        this.viewWidth = msg.width || this.viewWidth;
+                        this.viewHeight = msg.height || this.viewHeight;
+                    }
+                    await this.requestPlot();
+                }
+            },
         );
 
-        this.panel.iconPath = new UriIcon('graph');
-        this.panel.webview.html = this.getHtml();
-
-        this.panel.webview.onDidReceiveMessage(async (msg: { type: string, width?: number, height?: number }) => {
-            if (msg.type === 'resize') {
-                this.viewWidth = msg.width || this.viewWidth;
-                this.viewHeight = msg.height || this.viewHeight;
-                await this.requestPlot();
+        panel.onDidDispose(() => {
+            if (this.panel === panel && this.panelGeneration === generation) {
+                this.panel = undefined;
+                this.panelGeneration++;
             }
         });
-
-        this.panel.onDidDispose(() => {
-            this.panel = undefined;
-        });
+        // Install the receiver before starting the document so its first ready
+        // message cannot be missed, even without a visible layout/resize event.
+        this.sessionContext = session.getViewerSessionContext(this.source.sessionId, this.source);
+        this.sessionContext?.attach(panel);
+        panel.webview.html = this.getHtml();
     }
 
-    private async requestPlot() {
-        if (!globalPipePath || !this.panel) {
-            return;
+    private requestPlot(): Promise<void> {
+        const panel = this.panel;
+        const targetSession = session.resolvePlotSession(this.source);
+        if (!panel || !targetSession) {
+            return Promise.resolve();
         }
 
-        const format = config().get<string>('plot.format', 'svglite');
-        const devArgs = config().get<Record<string, unknown>>('plot.devArgs');
-        const response = await sessionRequest({
-            method: 'plot_latest',
-            params: {
-                width: this.viewWidth,
-                height: this.viewHeight,
-                format: format,
-                devArgs: devArgs
-            }
-        }) as PlotResponse | undefined;
+        const conf = config();
+        this.pendingPlotRequest = {
+            panel,
+            panelGeneration: this.panelGeneration,
+            targetSession,
+            width: this.viewWidth,
+            height: this.viewHeight,
+            format: conf.get<string>('plot.format', 'svglite'),
+            devArgs: conf.get<Record<string, unknown>>('plot.devArgs'),
+        };
+        return this.startPlotDrain();
+    }
 
-        if (response?.data) {
-            this.plotData = response.data;
-            this.plotFormat = response.format || format;
-            void this.panel.webview.postMessage({
-                type: 'update',
-                data: this.plotData,
-                format: this.plotFormat
-            });
+    private startPlotDrain(): Promise<void> {
+        if (this.plotRequest) {
+            return this.plotRequest;
+        }
+
+        // Publish the flight before starting the drain because a requester can
+        // synchronously trigger another viewer event while starting its RPC.
+        let resolveFlight!: () => void;
+        const flight = new Promise<void>((resolve) => {
+            resolveFlight = resolve;
+        });
+        this.plotRequest = flight;
+
+        const drain = () => {
+            void this.drainPlotRequests().then(
+                () => {
+                    if (this.plotRequest !== flight) {
+                        resolveFlight();
+                        return;
+                    }
+                    if (this.pendingPlotRequest) {
+                        // Keep the queued descriptor as captured; never recapture
+                        // the active session while handing off the same flight.
+                        drain();
+                        return;
+                    }
+                    this.plotRequest = undefined;
+                    resolveFlight();
+                },
+                (error) => {
+                    console.error('Failed to update the standard plot viewer:', error);
+                    if (this.plotRequest === flight) {
+                        this.plotRequest = undefined;
+                    }
+                    resolveFlight();
+                },
+            );
+        };
+
+        drain();
+        return flight;
+    }
+
+    private async drainPlotRequests(): Promise<void> {
+        while (this.pendingPlotRequest) {
+            const request = this.pendingPlotRequest;
+            this.pendingPlotRequest = undefined;
+            if (!this.isCurrentRequest(request)) {
+                continue;
+            }
+
+            let response: PlotResponse | undefined;
+            try {
+                response = (await session.sessionRequest(
+                    {
+                        method: 'plot_latest',
+                        params: {
+                            width: request.width,
+                            height: request.height,
+                            format: request.format,
+                            devArgs: request.devArgs,
+                        },
+                    },
+                    request.targetSession,
+                )) as PlotResponse | undefined;
+            } catch {
+                // sessionRequest normally converts transport failures to undefined;
+                // keep the viewer resilient if a requester rejects directly.
+            }
+
+            if (!response?.data) {
+                // A timed out request may still be running in R. Do not turn a
+                // failed request into an automatic retry for the same session.
+                this.discardPendingForSession(request.targetSession);
+                continue;
+            }
+
+            if (this.isCurrentRequest(request)) {
+                void request.panel.webview.postMessage({
+                    type: 'update',
+                    data: response.data,
+                    format: response.format || request.format,
+                });
+            }
+        }
+    }
+
+    private isCurrentRequest(request: PendingPlotRequest): boolean {
+        return (
+            this.panel === request.panel &&
+            this.panelGeneration === request.panelGeneration &&
+            session.resolvePlotSession(this.source) === request.targetSession
+        );
+    }
+
+    private discardPendingForSession(targetSession: session.Session): void {
+        if (this.pendingPlotRequest?.targetSession === targetSession) {
+            this.pendingPlotRequest = undefined;
         }
     }
 
     private getHtml() {
+        const codicons = this.panel!.webview.asWebviewUri(
+            vscode.Uri.joinPath(extensionContext.extensionUri, 'dist', 'resources', 'codicon.css'),
+        );
         return `
 <!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <link rel="stylesheet" href="${codicons.toString()}">
     <style>
         body, html {
             margin: 0;
@@ -115,9 +299,12 @@ export class StandardPlotViewer implements PlotViewer {
             overflow: hidden;
             background-color: transparent;
             display: flex;
-            justify-content: center;
-            align-items: center;
+            flex-direction: column;
         }
+        #session-info { display: flex; justify-content: flex-end; padding: 6px 8px; }
+        #session-info:empty { display: none; }
+        #plot-container { flex: 1; min-height: 0; width: 100%; display: flex; justify-content: center; align-items: center; }
+        ${viewerSessionStyle}
         img {
             max-width: 100%;
             max-height: 100%;
@@ -130,9 +317,11 @@ export class StandardPlotViewer implements PlotViewer {
     </style>
 </head>
 <body>
+    <div id="session-info">${this.sessionContext?.getHtml() ?? ''}</div>
     <div id="plot-container"></div>
     <script>
         const vscode = acquireVsCodeApi();
+        ${getViewerSessionScript()}
         const container = document.getElementById('plot-container');
         
         let resizeTimeout;
@@ -151,7 +340,7 @@ export class StandardPlotViewer implements PlotViewer {
                 }
             }
         });
-        observer.observe(document.body);
+        observer.observe(container);
 
         window.addEventListener('message', event => {
             const message = event.data;
@@ -168,6 +357,9 @@ export class StandardPlotViewer implements PlotViewer {
                 }
             }
         });
+        // Hidden webviews can suspend ResizeObserver callbacks. Request the
+        // initial plot once scripts are listening, then refine its size on resize.
+        vscode.postMessage({ type: 'ready' });
     </script>
 </body>
 </html>

@@ -18,30 +18,45 @@ socket on macOS/Linux, named pipe on Windows) using
 
 ## Installation
 
-> [!NOTE]
->
-> ### Bundled install for VS Code
->
-> Users of the VS Code R extension (>=v3.0.0) do not need to install `sess`
-> manually. The extension bundles its own copy of `sess` and will install it
-> for you (along with any missing CRAN dependencies) if the installed package
-> does not match the bundled source snapshot, including when switching between
-> stable and pre-release builds. Managed R terminals ask first; attaching an
-> existing session installs without prompting. When accepted, installation
-> finishes before the managed terminal starts. If sess is already loaded,
-> restart R after updating to use the new copy.
+### Bundled install for VS Code
 
-The installer first tries the bundled source. If that fails (for example, because
-no C compiler is installed), it checks R-universe for a compatible pre-built
-package and verifies that it loads. On Linux, compiled binaries must match the
-Ubuntu codename, architecture and R version; other distributions can use pure-R
-releases when their dependencies are already available without compilation.
-It does not change your global repository settings.
+Users of the
+[vscode-R extension](https://marketplace.visualstudio.com/items?itemName=REditorSupport.r)
+(>=v3.0.0) do not need to install `sess`
+manually. The extension bundles its own copy and asks before installing it
+when no installed copy has the exact bundled source revision. Accepted
+installs and missing dependencies go into a vscode-R-managed library; existing
+user, project, and package-manager libraries are left unchanged. The extension
+explicitly loads the matching copy for its session watcher. Preparation and
+installation use the terminal's R, platform, version, and normal libraries;
+when needed, that R asks the extension for consent. Manual attach follows the
+same rule for the attached R. If a different `sess` is already loaded, restart
+R before attaching.
 
-Persistent Interactive sessions additionally require the native bridge and its
-compatibility marker. The public sess 3.0.1 build checked on 2026-10-02 predates
-Interactive support: it can serve ordinary terminals, but a new R-universe build
-containing the bridge is needed for compiler-free Interactive installation.
+The bundled `sess` is a pure R package and needs no compiler to install from
+source. Its dependencies, including `processx`, `later`, and `jsonlite`, contain
+native code; during initial preparation, the extension installs missing Imports
+from the configured CRAN repository before installing its bundled copy. The
+extension does not substitute a separately published `sess` package if the
+bundled installation fails.
+
+> [!CAUTION]
+>
+> **Known limitation: isolated libraries.**
+> A vscode-R-managed `sess` copy is reused across projects. Dependencies found in
+> ordinary R libraries during initial preparation are not copied into that managed
+> library. If an isolated project's `.libPaths()` cannot see them, `sess` may fail
+> to load; R still starts, but its session watcher is unavailable.
+>
+> In the affected project, install the missing dependencies with
+> [renv::install()](https://pkgs.rstudio.com/renv/reference/install.html). Then
+> restart R or retry manual attach. You do not need to install `sess` in the project.
+>
+> renv's default `implicit` snapshot type includes packages detected in project
+> files, so editor-only dependencies may be omitted; see
+> [snapshot types](https://pkgs.rstudio.com/renv/reference/snapshot.html#snapshot-types).
+
+### Manual install
 
 `sess` is not yet on CRAN. But you can install the development version from R-universe:
 
@@ -54,6 +69,17 @@ install.packages(
 
 ## Usage
 
+> [!NOTE]
+> [R Interactive](https://reditorsupport.github.io/vscode-R/features/r-interactive)
+> prepares its isolated runtime as part of starting an Interactive session; that
+> runtime follows its own lifecycle and does not change ordinary R libraries.
+> R Interactive requires [arf](https://github.com/eitsupi/arf) on the R host.
+> Managed headless `arf` sessions stream console output and retain rich tables, HTML, and
+> plots. Attached `arf` sessions return notebook console output on completion; arbitrary
+> terminal console output has no subscription in the current arf IPC. Notebook console
+> input and debugger prompts are unavailable. Ordinary R terminals remain available
+> without `arf`.
+
 When you start an R terminal from VS Code, the extension's R profile calls
 `sess::connect()` for you. To connect a session yourself:
 
@@ -61,16 +87,18 @@ When you start an R terminal from VS Code, the extension's R profile calls
 sess::connect(
   endpoint = NULL,       # socket/pipe endpoint; see below
   use_rstudioapi = TRUE, # emulate rstudioapi functions
-  plot_backend = "auto"  # or "standard", "httpgd", "jgd", "native"
+  plot_backend = "auto", # or "standard", "httpgd", "jgd", "native"
+  track_variables = NULL # follow the variable passed to View() (R >= 4.6 with jdv); NULL means TRUE
 )
 ```
 
-If `plot_backend` is omitted, `sess::connect()` uses `auto`. The VS Code extension
-passes its configured backend explicitly. Calls that supply the deprecated
-`use_httpgd` or `use_jgd` arguments still use those values when `plot_backend`
-is omitted. These deprecated arguments default to `NULL`, meaning unspecified.
-When either is non-NULL, the unspecified flag uses its legacy default
-(`use_httpgd = TRUE`, `use_jgd = FALSE`). If both are NULL, the backend is `auto`.
+If `plot_backend` is omitted or set to `NULL`, `sess::connect()` uses `auto`.
+The VS Code extension passes its configured backend explicitly.
+
+For code migrating from earlier `sess` APIs, replace `use_httpgd` and
+`use_jgd` with `plot_backend` (for example, `sess::connect(plot_backend = "httpgd")`).
+`register_hooks()` has been removed; `connect()` initializes the runtime
+integration when it connects.
 
 If `endpoint` is omitted, `connect()` resolves it in this order:
 
@@ -116,7 +144,7 @@ finding managed terminal discovery files; `sess` does not use it as identity.
 
 ## What `sess` changes in your R session
 
-Once connected, `sess` registers hooks (via `register_hooks()`) that redirect
+Once connected, `sess` registers runtime integrations that redirect
 R's interactive features to the client:
 
 | R feature | Behavior |
@@ -132,8 +160,6 @@ These changes are undone when the connection closes. `sess` removes its task
 callbacks, closes its graphics devices, and restores any options, bindings, S3
 methods and plot hooks it replaced (unless other code has since changed them).
 A plot held only by a jgd device may not survive a disconnect or window reload.
-Calling `register_hooks()` again replaces the previous installation rather than
-stacking hooks.
 
 ### Graphics devices
 
@@ -152,10 +178,8 @@ For displaying R plots, `sess` chooses a graphics device in this order when
 In VS Code, this is controlled by the `r.plot.backend` setting.
 `plot_backend = "native"` leaves the existing R graphics device option, plot
 hooks, plot task callbacks, and devices untouched. The `standard` backend continues
-to use the static plot viewer. When `plot_backend` is omitted, the existing
-`use_httpgd`/`use_jgd` arguments keep their previous meanings, but are
-deprecated and warn when supplied with non-NULL values, including `FALSE`.
-Use `plot_backend` for new code.
+to use the static plot viewer. When `plot_backend` is omitted or `NULL`, `auto`
+is used.
 
 ### Options and environment variables
 
@@ -164,6 +188,8 @@ Use `plot_backend` for new code.
 | `SESS_ENDPOINT` | env var | Socket/pipe path used by `connect()`. |
 | `SESS_RSTUDIOAPI` | env var | `TRUE`/`FALSE`; passed as `use_rstudioapi` by the extension's R profile. |
 | `SESS_PLOT_BACKEND` | env var | `auto`, `standard`, `httpgd`, `jgd` or `native`; passed as `plot_backend` by the extension's R profile. |
+| `SESS_TRACK_VARIABLES` | env var | `TRUE`/`FALSE`; passed as `track_variables` by the extension's R profile (setting `r.session.viewers.trackVariables`). |
+| `sess.dataviewer.track` | R option | `TRUE`/`FALSE`; whether `View(<variable>)` follows later changes of the variable (R >= 4.6 with jdv). When set, it takes precedence over `track_variables`. |
 | `JGD_SOCKET` | env var | Socket used by the jgd device; set by the extension. |
 | `sess.quiet` | R option | Set to `TRUE` to suppress the successful connection message. Connection failures remain visible. |
 
@@ -186,14 +212,15 @@ This section is for developers writing or debugging a client.
 
 ### Handshake
 
-On connecting, `sess` sends an `attach` notification:
+On connecting, `sess` sends an `attach` request:
 
 ```json
 {
   "jsonrpc": "2.0",
+  "id": "attach_1",
   "method": "attach",
   "params": {
-    "protocol_version": 2,
+    "protocol_version": 3,
     "sess_version": "3.0.0",
     "session_id": "sess-session-...",
     "host": "compute42",
@@ -213,15 +240,32 @@ On connecting, `sess` sends an `attach` notification:
 `protocol_version` versions the message contract independently of the R package
 version. The extension rejects unsupported versions. `session_id` identifies an
 R process across reconnects; PID and host are metadata, not connection identity.
+The receiver acknowledges the request before publishing the connection. A native
+session gets a jdv listener address for the lifetime of that connection:
+
+```json
+{"jsonrpc":"2.0","id":"attach_1","result":{"jdv":{"address":"/tmp/vscr-jdv-abc.sock"}}}
+```
+
+If the listener fails to start, the session can still attach and use the sess
+data viewer:
+
+```json
+{"jsonrpc":"2.0","id":"attach_1","result":{"jdv":{"unavailable":{"code":"listener_failed","message":"Timed out starting the jdv listener."}}}}
+```
+
+The Interactive bridge acknowledges with `{"jdv":null}` as its result. Clients
+ignore additional fields in the result and its jdv object.
+
+Invalid attach metadata or an unsupported protocol version produces a JSON-RPC
+error with the same request ID before the receiver closes the socket. The client
+waits up to five seconds for an acknowledgement before starting its runtime.
+
 The attached socket's lifetime controls cleanup. A replacement socket with the
 same identity supersedes the old one; a late close cannot remove its replacement.
 A fork child receives its own identity. Terminal PID association is local-only.
 
-Protocol version 2 includes the viewer-state generation contract: dynamic table
-and list `dataview` notifications provide `state_generation`, and
-`dataview_dispose` requires it. Both the extension and `sess` must support version
-2. The extension/webview `documentGeneration` field is internal to the client
-and is not part of the `sess` IPC contract.
+Protocol version 3 attach metadata includes whether jdv is available in the session.
 
 ### Notifications from R to client
 
@@ -229,9 +273,7 @@ Sent with `notify_client()`.
 
 | Method | Params | Sent when |
 |---|---|---|
-| `attach` | see above | Connection is established. |
 | `workspace_updated` | none | A top-level command completes. |
-| `dataview` | `title`, `source`, `type`; `view_id` and `state_generation` for tables/lists, plus `navigation` for lists; `file` for other objects | `View()` is called. |
 | `plot_updated` | none | The standard device records a new or changed plot. |
 | `httpgd` | `url` | An httpgd device is opened. |
 | `help` | `requestPath` | A help page or help search is printed. |
@@ -262,16 +304,6 @@ arrives. All are used by `rstudioapi` emulation:
 | `hover` | `expr` | `str`: the `str()` output of the evaluated expression |
 | `completion` | `expr`, `trigger` (`$` or `@`) | Array of `{name, type, str}`, where `str` is the element's class |
 | `plot_latest` | `width`, `height`, `format` (`svglite` or `png`), `devArgs` | `format`, `data` (base64) |
-| `dataview_init` | `view_id` | `columns`, `totalRows` |
-| `dataview_page` | `view_id`, `startRow`, `endRow`, `sortModel`, `filterModel` | `rows`, `totalRows`, `totalUnfiltered`, `lastRow` |
-| `dataview_dispose` | `view_id`, `state_generation` | `true` |
-
-`state_generation` is an integer issued by `sess` when viewer data is registered.
-It changes when data for an existing `view_id` is replaced. When closing a viewer,
-the client sends the `state_generation` from its latest `dataview` notification.
-Disposal deletes data only if the generation matches the current registration;
-a missing or mismatched generation leaves the data intact and still returns
-`true`. This prevents a delayed close request from deleting replacement data.
 
 Example exchange:
 

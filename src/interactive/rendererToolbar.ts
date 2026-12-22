@@ -8,6 +8,7 @@ const paths = {
     reset: 'M3 6a5 5 0 1 1 0 5M3 2v4h4',
     filter: 'M2 3h12L9 8v5l-2 1V8Z',
     table: 'M2 2h12v12H2ZM2 6h12M6 2v12',
+    list: 'M2 3h1M6 3h8M2 8h1M6 8h8M2 13h1M6 13h8',
     text: 'M2 3h12M2 6h9M2 9h12M2 12h9',
     open: 'M9 2h5v5M14 2 7 9M6 3H2v11h11v-4',
     save: 'M8 2v8M4 6l4 4 4-4M2 10v4h12v-4',
@@ -17,20 +18,41 @@ type Icon = keyof typeof paths;
 
 function icon(name: Icon): SVGSVGElement {
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    svg.setAttribute('viewBox', '0 0 16 16'); svg.setAttribute('width', '16'); svg.setAttribute('height', '16');
-    svg.setAttribute('aria-hidden', 'true'); svg.setAttribute('focusable', 'false');
+    svg.setAttribute('viewBox', '0 0 16 16');
+    svg.setAttribute('width', '16');
+    svg.setAttribute('height', '16');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('focusable', 'false');
     const path = document.createElementNS(svg.namespaceURI, 'path');
-    path.setAttribute('d', paths[name]); path.setAttribute('fill', 'none'); path.setAttribute('stroke', 'currentColor');
-    path.setAttribute('stroke-width', '1.3'); path.setAttribute('stroke-linecap', 'round'); path.setAttribute('stroke-linejoin', 'round');
-    svg.append(path); return svg;
+    path.setAttribute('d', paths[name]);
+    path.setAttribute('fill', 'none');
+    path.setAttribute('stroke', 'currentColor');
+    path.setAttribute('stroke-width', '1.3');
+    path.setAttribute('stroke-linecap', 'round');
+    path.setAttribute('stroke-linejoin', 'round');
+    svg.append(path);
+    return svg;
 }
 
-export function toolbarButton(label: string, glyph: Icon, action: () => void, text = label): HTMLButtonElement {
-    const button = document.createElement('button'); button.type = 'button';
-    button.className = 'r-interactive-button'; button.title = label; button.setAttribute('aria-label', label);
+export function toolbarButton(
+    label: string,
+    glyph: Icon,
+    action: () => void,
+    text = label,
+): HTMLButtonElement {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'r-interactive-button';
+    button.title = label;
+    button.setAttribute('aria-label', label);
     button.append(icon(glyph));
-    if (text) { const caption = document.createElement('span'); caption.textContent = text; button.append(caption); }
-    button.onclick = action; return button;
+    if (text) {
+        const caption = document.createElement('span');
+        caption.textContent = text;
+        button.append(caption);
+    }
+    button.onclick = action;
+    return button;
 }
 
 export const toolbarStyle = `

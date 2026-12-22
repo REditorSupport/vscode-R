@@ -112,6 +112,130 @@
             "include" : "text.tex.latex"
         }
     ],
+    "injections" : {
+        "L:source.r.embedded - comment - string" : {
+            "patterns" : [
+                {
+                    "include" : "#comment"
+                },
+                {
+                    "include" : "#escape"
+                },
+                {
+                    "include" : "#dontrun"
+                }
+            ]
+        },
+        "L:source.r.embedded string.quoted - string.quoted.double.raw - string.quoted.single.raw" : {
+            "patterns" : [
+                {
+                    "include" : "#escaped-quote"
+                }
+            ]
+        },
+        "L:meta.dontrun.rd - comment - string" : {
+            "patterns" : [
+                {
+                    "include" : "#escaped-brace"
+                }
+            ]
+        }
+    },
+    "repository" : {
+        "comment" : {
+            "match" : "(?<!\\\\)((?:\\\\\\\\)*)((%).*)$",
+            "captures" : {
+                "1" : {
+                    "name" : "constant.character.escape.rd"
+                },
+                "2" : {
+                    "name" : "comment.line.percentage.rd"
+                },
+                "3" : {
+                    "name" : "punctuation.definition.comment.rd"
+                }
+            }
+        },
+        "dontrun" : {
+            "begin" : "(?<!\\\\)(?:\\\\\\\\)*\\\\dontrun(\\{)",
+            "beginCaptures" : {
+                "1" : {
+                    "name" : "punctuation.section.block.begin.bracket.curly.r"
+                }
+            },
+            "end" : "\\}",
+            "endCaptures" : {
+                "0" : {
+                    "name" : "punctuation.section.block.end.bracket.curly.r"
+                }
+            },
+            "name" : "meta.dontrun.rd",
+            "patterns" : [
+                {
+                    "include" : "#dontrun-body"
+                }
+            ]
+        },
+        "dontrun-body" : {
+            "patterns" : [
+                {
+                    "match" : "^#endif(?![A-Za-z]).*",
+                    "captures" : {
+                        "0" : {
+                            "patterns" : [
+                                {
+                                    "include" : "source.r"
+                                }
+                            ]
+                        }
+                    }
+                },
+                {
+                    "begin" : "\\{",
+                    "beginCaptures" : {
+                        "0" : {
+                            "name" : "punctuation.section.block.begin.bracket.curly.r"
+                        }
+                    },
+                    "end" : "\\}",
+                    "endCaptures" : {
+                        "0" : {
+                            "name" : "punctuation.section.block.end.bracket.curly.r"
+                        }
+                    },
+                    "patterns" : [
+                        {
+                            "include" : "#dontrun-body"
+                        }
+                    ]
+                },
+                {
+                    "match" : "((?:\\\\(?:.|$)|[^{}%\\\\\\n]|%.*$)+)",
+                    "captures" : {
+                        "1" : {
+                            "patterns" : [
+                                {
+                                    "include" : "source.r"
+                                }
+                            ]
+                        }
+                    }
+                }
+            ]
+        },
+        "escape" : {
+            "match" : "(?<!\\\\)(?:\\\\\\\\)*\\\\%",
+            "name" : "constant.character.escape.rd"
+        },
+        "escaped-brace" : {
+            "match" : "(?<!\\\\)(?:\\\\\\\\)*\\\\[{}]",
+            "name" : "constant.character.escape.rd"
+        },
+        "escaped-quote" : {
+            "match" : "(?<!\\\\)(?:\\\\\\\\\\\\\\\\)*\\\\\\\\[\"']",
+            "name" : "constant.character.escape.rd"
+        }
+    },
     "scopeName" : "text.tex.latex.rd",
     "uuid" : "80A00288-FE7E-4E66-B5BF-4948A2828203"
 }

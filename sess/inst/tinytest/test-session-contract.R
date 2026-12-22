@@ -1,11 +1,14 @@
 # Bootstrap and dispatch entry points are private; explicit user APIs stay public.
 ns <- asNamespace("sess")
-internal <- c("interactive_start", "interactive_execute", "run_worker")
-expect_true(all(vapply(internal, function(n) {
-  exists(n, ns, mode = "function", inherits = FALSE)
-}, FALSE)))
+internal <- c("interactive_start", "interactive_execute")
+expect_true(all(vapply(
+  internal,
+  function(n) exists(n, ns, mode = "function", inherits = FALSE),
+  FALSE
+)))
 expect_false(any(internal %in% getNamespaceExports(ns)))
 expect_true(all(c("display", "interactive_stop") %in% getNamespaceExports(ns)))
+expect_false("sess" %in% names(getLoadedDLLs()))
 
 # The attach identity and protocol metadata are process-scoped, not connection-scoped.
 local({
@@ -13,7 +16,7 @@ local({
   first <- sess:::.session_attach_metadata()
   second <- sess:::.session_attach_metadata()
 
-  expect_equal(first$protocol_version, 2L)
+  expect_equal(first$protocol_version, 3L)
   expect_true(is.character(first$session_id) && nzchar(first$session_id))
   expect_equal(first$session_id, second$session_id)
   expect_false(identical(first$session_id, as.character(first$pid)))
@@ -48,10 +51,7 @@ local({
     sess:::.resolve_endpoint("explicit", env_endpoint = "env", env_discovery_file = ""),
     "explicit"
   )
-  expect_equal(
-    sess:::.resolve_endpoint(NULL, env_endpoint = "env", env_discovery_file = ""),
-    "env"
-  )
+  expect_equal(sess:::.resolve_endpoint(NULL, env_endpoint = "env", env_discovery_file = ""), "env")
 })
 
 # Canonical discovery uses SESS_DISCOVERY_FILE and versioned `endpoint`.
@@ -62,14 +62,14 @@ local({
   writeLines('{"version":1,"endpoint":"canonical-endpoint","terminalPid":321}', path)
   expect_equal(
     sess:::.resolve_endpoint(
-      NULL, env_endpoint = "environment-endpoint", env_discovery_file = path
+      NULL,
+      env_endpoint = "environment-endpoint",
+      env_discovery_file = path
     ),
     "environment-endpoint"
   )
   expect_equal(
-    sess:::.resolve_endpoint(
-      NULL, env_endpoint = "", env_discovery_file = path
-    ),
+    sess:::.resolve_endpoint(NULL, env_endpoint = "", env_discovery_file = path),
     "canonical-endpoint"
   )
 
@@ -77,7 +77,9 @@ local({
   expect_warning(
     expect_equal(
       sess:::.resolve_endpoint(
-        NULL, env_endpoint = "", env_discovery_file = paste0(path, ".missing")
+        NULL,
+        env_endpoint = "",
+        env_discovery_file = paste0(path, ".missing")
       ),
       ""
     ),
@@ -86,10 +88,7 @@ local({
 
   writeLines('{"version":2,"endpoint":"future-endpoint"}', path)
   expect_warning(
-    expect_equal(
-      sess:::.resolve_endpoint(NULL, env_endpoint = "", env_discovery_file = path),
-      ""
-    ),
+    expect_equal(sess:::.resolve_endpoint(NULL, env_endpoint = "", env_discovery_file = path), ""),
     "Unsupported session discovery version"
   )
 
@@ -113,10 +112,7 @@ local({
 
   writeLines('{"version":1,"pipe":"obsolete-field"}', path)
   expect_warning(
-    expect_equal(
-      sess:::.resolve_endpoint(NULL, env_endpoint = "", env_discovery_file = path),
-      ""
-    ),
+    expect_equal(sess:::.resolve_endpoint(NULL, env_endpoint = "", env_discovery_file = path), ""),
     "has no endpoint"
   )
 })
@@ -125,17 +121,22 @@ local({
 local({
   path <- tempfile(fileext = ".json")
   on.exit(unlink(path), add = TRUE)
-  writeLines(paste0(
-    '{"version":1,"endpoint":"sess-endpoint",',
-    '"futureRenderer":{"endpoint":"future-socket","version":99},',
-    '"env":{"JGD_SOCKET":"must-not-be-applied"}}'
-  ), path)
+  writeLines(
+    paste0(
+      '{"version":1,"endpoint":"sess-endpoint",',
+      '"futureRenderer":{"endpoint":"future-socket","version":99},',
+      '"env":{"JGD_SOCKET":"must-not-be-applied"}}'
+    ),
+    path
+  )
   expect_equal(sess:::.read_discovery_endpoint(path), "sess-endpoint")
   original_jgd <- Sys.getenv("JGD_SOCKET", unset = NA_character_)
-  on.exit({
-    if (is.na(original_jgd)) Sys.unsetenv("JGD_SOCKET") else
-      Sys.setenv(JGD_SOCKET = original_jgd)
-  }, add = TRUE)
+  on.exit(
+    {
+      if (is.na(original_jgd)) Sys.unsetenv("JGD_SOCKET") else Sys.setenv(JGD_SOCKET = original_jgd)
+    },
+    add = TRUE
+  )
   Sys.setenv(JGD_SOCKET = "external-socket")
   sess:::.configure_discovery_jgd(sess:::.read_discovery(path), TRUE)
   expect_equal(Sys.getenv("JGD_SOCKET"), "external-socket")
@@ -156,4 +157,33 @@ local({
     writeLines(paste0('{"version":1,"endpoint":"sess-endpoint","jgdSocket":', value, "}"), path)
     expect_warning(expect_null(sess:::.read_discovery(path, warn = TRUE)), "Invalid jgdSocket")
   }
+})
+
+# Dispatched Interactive code uses only a route at least as new as the one the
+# agent expected; code outside a dispatch uses the route R has applied.
+local({
+  runtime <- sess:::.sess_env
+  previous_route <- runtime$attach_jdv
+  previous_revision <- runtime$interactive_jdv_revision
+  on.exit(
+    {
+      runtime$attach_jdv <- previous_route
+      runtime$interactive_jdv_revision <- previous_revision
+    },
+    add = TRUE
+  )
+  runtime$interactive_jdv_revision <- NULL
+  runtime$attach_jdv <- list(address = "/tmp/terminal-jdv.sock")
+  expect_identical(sess:::.jdv_route_address(), "/tmp/terminal-jdv.sock")
+
+  runtime$attach_jdv <- list(address = "/tmp/previous-jdv.sock", revision = 2)
+  expect_identical(sess:::.jdv_route_address(), "/tmp/previous-jdv.sock")
+  runtime$interactive_jdv_revision <- 3
+  expect_null(sess:::.jdv_route_address())
+  runtime$attach_jdv <- list(address = "/tmp/current-jdv.sock", revision = 3)
+  expect_identical(sess:::.jdv_route_address(), "/tmp/current-jdv.sock")
+  runtime$attach_jdv <- list(address = "/tmp/next-jdv.sock", revision = 4)
+  expect_identical(sess:::.jdv_route_address(), "/tmp/next-jdv.sock")
+  runtime$attach_jdv <- list(address = NULL, revision = 4)
+  expect_null(sess:::.jdv_route_address())
 })

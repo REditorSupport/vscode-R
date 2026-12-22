@@ -1,18 +1,12 @@
-# Explicit backends preserve the old boolean API and keep native distinct from
-# the standard static viewer.
+# Explicit backends preserve native behavior and keep it distinct from the
+# standard static viewer.
 local({
   resolve <- sess:::.resolve_plot_backend
-  legacy <- sess:::.legacy_plot_backend
   select <- sess:::.select_plot_backend
   choices <- c("auto", "jgd", "httpgd", "standard", "native")
   expect_equal(eval(formals(sess::connect)$plot_backend), choices)
-  expect_equal(eval(formals(sess::register_hooks)$plot_backend), choices)
   expect_equal(resolve(choices), "auto")
   expect_equal(resolve(NULL), "auto")
-  expect_equal(legacy(FALSE, FALSE), "standard")
-  expect_equal(legacy(TRUE, FALSE), "httpgd")
-  expect_equal(legacy(FALSE, TRUE), "jgd")
-  expect_equal(legacy(TRUE, TRUE), "auto")
   for (backend in c("auto", "jgd", "httpgd", "standard", "native")) {
     expect_equal(resolve(backend), backend)
   }
@@ -23,23 +17,64 @@ local({
   expect_equal(select("jgd", TRUE, TRUE), "jgd")
   expect_equal(select("httpgd", FALSE, TRUE), "standard")
   expect_equal(select("native", TRUE, TRUE), "native")
+  expect_error(sess:::runtime_start(allow_jgd = NA), "single non-NA logical")
+})
+
+# A denied optional renderer is short-circuited before package discovery and
+# falls back with an actionable warning for an explicit jgd request.
+local({
+  sess:::runtime_stop()
+  state <- get(".sess_env", asNamespace("sess"))
+  original_device <- getOption("device")
+  original_plot_path <- state$latest_plot_path
+  fallback_plot_path <- tempfile("sess-jgd-fallback-")
+  state$latest_plot_path <- fallback_plot_path
+  on.exit(
+    {
+      sess:::runtime_stop()
+      options(device = original_device)
+      unlink(fallback_plot_path)
+      state$latest_plot_path <- original_plot_path
+    },
+    add = TRUE
+  )
+  env <- new.env(parent = asNamespace("sess"))
+  env$.sess_env <- state
+  env$runtime_start <- sess:::runtime_start
+  environment(env$runtime_start) <- env
+  env$requireNamespace <- function(package, ...) {
+    if (identical(package, "jgd")) {
+      stop("jgd lookup should be short-circuited")
+    }
+    base::requireNamespace(package, ...)
+  }
+  expect_warning(
+    env$runtime_start(use_rstudioapi = FALSE, plot_backend = "jgd", allow_jgd = FALSE),
+    "jgd setup was not available"
+  )
+  expect_true(isTRUE(sess:::.runtime_state()$active))
 })
 
 local({
   sess:::runtime_stop()
-  sentinel_device <- function(...) stop("R's device option was used")
+  sentinel_device <- function(...) {
+    stop("R's device option was used")
+  }
   original_device <- getOption("device")
   original_null_dev <- getOption("sess.null_dev")
   original_plot_hook <- getHook("plot.new")
   original_grid_hook <- getHook("grid.newpage")
   original_devices <- grDevices::dev.list()
   options(device = sentinel_device)
-  on.exit({
-    sess:::runtime_stop()
-    options(device = original_device)
-  }, add = TRUE)
+  on.exit(
+    {
+      sess:::runtime_stop()
+      options(device = original_device)
+    },
+    add = TRUE
+  )
 
-  sess::register_hooks(use_rstudioapi = FALSE, plot_backend = "native")
+  sess:::runtime_start(use_rstudioapi = FALSE, plot_backend = "native")
   state <- sess:::.runtime_state()
   expect_true(isTRUE(state$active))
   expect_true(identical(getOption("device"), sentinel_device))
@@ -57,97 +92,23 @@ local({
   expect_equal(grDevices::dev.list(), original_devices)
 })
 
-# Legacy arguments still work, but public callers are directed to plot_backend.
+# Removed arguments are rejected before connect changes transport or runtime state.
 local({
-  old_device <- getOption("device")
-  sentinel_device <- function(...) stop("R's device option was used")
-  options(device = sentinel_device)
-  on.exit({
-    sess:::runtime_stop()
-    options(device = old_device)
-  }, add = TRUE)
-
-  warnings <- character()
-  withCallingHandlers(
-    sess::register_hooks(use_rstudioapi = FALSE, use_httpgd = TRUE,
-                         use_jgd = TRUE, plot_backend = "native"),
-    warning = function(w) {
-      warnings <<- c(warnings, conditionMessage(w))
-      invokeRestart("muffleWarning")
-    }
-  )
-  expect_length(warnings, 1L)
-  expect_true(grepl("use_httpgd and use_jgd", warnings[[1L]], fixed = TRUE))
-  expect_true(grepl("plot_backend", warnings[[1L]], fixed = TRUE))
-  expect_true(identical(getOption("device"), sentinel_device))
-})
-
-local({
-  # Exercise both public entry points without starting graphics or connecting
-  # to a server. NULL can also be forwarded by wrappers as an unspecified flag.
-  cases <- list(
-    list(args = list(), backend = "auto", deprecated = character()),
-    list(args = list(use_httpgd = NULL, use_jgd = NULL), backend = "auto",
-         deprecated = character()),
-    list(args = list(use_httpgd = TRUE), backend = "httpgd", deprecated = "use_httpgd"),
-    list(args = list(use_httpgd = FALSE), backend = "standard", deprecated = "use_httpgd"),
-    list(args = list(use_jgd = TRUE), backend = "auto", deprecated = "use_jgd"),
-    list(args = list(use_jgd = FALSE), backend = "httpgd", deprecated = "use_jgd"),
-    list(args = list(use_httpgd = NULL, use_jgd = TRUE), backend = "auto",
-         deprecated = "use_jgd"),
-    list(args = list(use_httpgd = FALSE, use_jgd = NULL), backend = "standard",
-         deprecated = "use_httpgd"),
-    list(args = list(use_httpgd = FALSE, use_jgd = TRUE), backend = "jgd",
-         deprecated = c("use_httpgd", "use_jgd")),
-    list(args = list(use_httpgd = FALSE, use_jgd = FALSE), backend = "standard",
-         deprecated = c("use_httpgd", "use_jgd")),
-    list(args = list(use_httpgd = NA, use_jgd = NA), backend = "httpgd",
-         deprecated = c("use_httpgd", "use_jgd")),
-    list(args = list(use_httpgd = FALSE, plot_backend = "native"), backend = "native",
-         deprecated = "use_httpgd"),
-    list(args = list(use_httpgd = FALSE, plot_backend = NULL), backend = "auto",
-         deprecated = "use_httpgd")
-  )
-  for (entry_point in c("connect", "register_hooks")) {
-    env <- new.env(parent = asNamespace("sess"))
-    entry <- getExportedValue("sess", entry_point)
-    environment(entry) <- env
-    selected <- NULL
-    env$.legacy_plot_backend <- function(...) {
-      selected <<- sess:::.legacy_plot_backend(...)
-      selected
-    }
-    env$.resolve_plot_backend <- function(...) {
-      selected <<- sess:::.resolve_plot_backend(...)
-      selected
-    }
-    env$runtime_start <- function(use_rstudioapi, plot_backend) {
-      selected <<- plot_backend
-    }
-    env$.resolve_endpoint <- function(...) ""
-    for (case in cases) {
-      selected <- NULL
-      warnings <- character()
-      withCallingHandlers(
-        do.call(entry, c(list(use_rstudioapi = FALSE), case$args)),
-        warning = function(w) {
-          msg <- conditionMessage(w)
-          if (entry_point != "connect" ||
-                msg != "[sess] Connection info not available. Cannot connect to VS Code.") {
-            warnings <<- c(warnings, msg)
-          }
-          invokeRestart("muffleWarning")
-        }
-      )
-      expect_equal(selected, case$backend)
-      expect_length(warnings, as.integer(length(case$deprecated) > 0L))
-      if (length(case$deprecated)) {
-        expect_true(grepl(paste(case$deprecated, collapse = " and "),
-                          warnings[[1L]], fixed = TRUE))
-        expect_true(grepl("deprecated; use plot_backend", warnings[[1L]], fixed = TRUE))
-      }
-    }
+  env <- new.env(parent = asNamespace("sess"))
+  entry <- sess::connect
+  environment(entry) <- env
+  disconnected <- FALSE
+  env$.transport_disconnect <- function(...) {
+    disconnected <<- TRUE
+    stop("connect reached transport cleanup")
   }
+  for (arg in c("use_httpgd", "use_jgd")) {
+    failure <- tryCatch(do.call(entry, setNames(list(TRUE), arg)), error = identity)
+    expect_true(inherits(failure, "error"))
+    expect_true(grepl("unused argument", conditionMessage(failure), fixed = TRUE))
+    expect_false(disconnected)
+  }
+  expect_false("register_hooks" %in% getNamespaceExports("sess"))
 })
 
 # The public connection path stores native for discovery reconnects and still
@@ -158,39 +119,57 @@ local({
   } else {
     tempfile(fileext = ".sock")
   }
-  server <- tryCatch(processx::conn_create_unix_socket(endpoint, encoding = ""),
-                     error = function(e) NULL)
-  if (is.null(server)) return(invisible(NULL))
+  server <- tryCatch(
+    processx::conn_create_unix_socket(endpoint, encoding = ""),
+    error = function(e) NULL
+  )
+  if (is.null(server)) {
+    return(invisible(NULL))
+  }
   discovery <- tempfile(fileext = ".json")
-  writeLines(jsonlite::toJSON(list(version = 1L, endpoint = endpoint),
-                              auto_unbox = TRUE), discovery)
+  writeLines(
+    jsonlite::toJSON(list(version = 1L, endpoint = endpoint), auto_unbox = TRUE),
+    discovery
+  )
   old_discovery <- Sys.getenv("SESS_DISCOVERY_FILE", unset = NA_character_)
   Sys.setenv(SESS_DISCOVERY_FILE = discovery)
-  sentinel_device <- function(...) stop("R's device option was used")
+  sentinel_device <- function(...) {
+    stop("R's device option was used")
+  }
   original_device <- getOption("device")
   original_devices <- grDevices::dev.list()
   options(device = sentinel_device)
-  on.exit({
-    sess:::.transport_disconnect(silent = TRUE)
-    try(close(server), silent = TRUE)
-    unlink(c(discovery, if (.Platform$OS.type != "windows") endpoint))
-    if (is.na(old_discovery)) Sys.unsetenv("SESS_DISCOVERY_FILE") else
-      Sys.setenv(SESS_DISCOVERY_FILE = old_discovery)
-    options(device = original_device)
-  }, add = TRUE)
+  on.exit(
+    {
+      sess:::.transport_disconnect(silent = TRUE)
+      try(close(server), silent = TRUE)
+      unlink(c(discovery, if (.Platform$OS.type != "windows") endpoint))
+      if (is.na(old_discovery)) {
+        Sys.unsetenv("SESS_DISCOVERY_FILE")
+      } else {
+        Sys.setenv(SESS_DISCOVERY_FILE = old_discovery)
+      }
+      options(device = original_device)
+    },
+    add = TRUE
+  )
 
   env <- new.env(parent = asNamespace("sess"))
   env$connect <- sess::connect
   environment(env$connect) <- env
   env$poll_connection <- function(...) {
+    NULL
+  }
+  env$.await_attach <- function(con, id, ...) {
     processx::poll(list(server), 1000L)
     processx::conn_accept_unix_socket(server)
     processx::poll(list(server), 1000L)
-    expect_equal(jsonlite::fromJSON(processx::conn_read_chars(server))$method,
-                 "attach")
+    request <- jsonlite::fromJSON(processx::conn_read_chars(server))
+    expect_identical(request$method, "attach")
+    expect_identical(request$id, id)
+    list(status = "accepted", lines = character(), tail = "")
   }
-  env$connect(endpoint = endpoint, use_rstudioapi = FALSE,
-              plot_backend = "native")
+  env$connect(endpoint = endpoint, use_rstudioapi = FALSE, plot_backend = "native")
   expect_true(isTRUE(sess:::.runtime_state()$active))
   expect_true(identical(getOption("device"), sentinel_device))
   expect_equal(grDevices::dev.list(), original_devices)

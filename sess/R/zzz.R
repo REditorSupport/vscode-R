@@ -1,6 +1,3 @@
-#' @useDynLib sess, .registration = TRUE
-NULL
-
 .sess_env <- new.env(parent = emptyenv())
 # Unique for this R process and retained if the IPC connection is re-established.
 .sess_env$session_pid <- Sys.getpid()
@@ -10,8 +7,7 @@ NULL
 # process reaches the attach handshake with its parent's cached state.
 .session_id <- function() {
   pid <- Sys.getpid()
-  if (is.null(.sess_env$session_id) ||
-        !identical(.sess_env$session_pid, pid)) {
+  if (is.null(.sess_env$session_id) || !identical(.sess_env$session_pid, pid)) {
     .sess_env$session_pid <- pid
     .sess_env$session_id <- basename(tempfile("sess-session-"))
   }
@@ -19,5 +15,5 @@ NULL
 }
 
 .onUnload <- function(libpath) {
-  .Call("sess_bridge_stop", PACKAGE = "sess")
+  .transport_disconnect(silent = TRUE)
 }

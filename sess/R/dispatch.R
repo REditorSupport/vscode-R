@@ -1,10 +1,27 @@
+#' Serialize a message with the settings used for every IPC frame (internal)
+#'
+#' Sharing one encoder keeps the frames on the socket and the results of arf handler calls identical
+#' for the same R value.
+#' @keywords internal
+ipc_json <- function(data) {
+  jsonlite::toJSON(data, auto_unbox = TRUE, null = "null", force = TRUE, digits = NA)
+}
+
 #' Write a JSON object to the IPC pipe as a NDJSON line (internal)
 #' @keywords internal
-ipc_write <- function(data) {
+ipc_write <- function(data, disconnect_on_error = TRUE) {
+  # Forked workers must never interleave frames on the parent Interactive socket.
+  if (
+    isTRUE(.sess_env$interactive_connected) && !identical(.sess_env$interactive_pid, Sys.getpid())
+  ) {
+    return(invisible(FALSE))
+  }
   con <- .sess_env$con
-  if (is.null(con)) return(invisible(FALSE))
+  if (is.null(con)) {
+    return(invisible(FALSE))
+  }
 
-  json <- jsonlite::toJSON(data, auto_unbox = TRUE, null = "null", force = TRUE, digits = NA)
+  json <- ipc_json(data)
   line <- c(charToRaw(enc2utf8(json)), as.raw(0x0a))
   tryCatch(
     {
@@ -19,8 +36,12 @@ ipc_write <- function(data) {
       invisible(TRUE)
     },
     error = function(e) {
-      warning("[sess] Failed to send IPC message: ", e$message)
-      .transport_disconnect(silent = TRUE, reconnect = TRUE)
+      if (disconnect_on_error) {
+        .transport_lost()
+        warning("[sess] Failed to send IPC message: ", e$message)
+      } else {
+        message("[sess] Failed to send session attachment request: ", e$message)
+      }
       invisible(FALSE)
     }
   )
@@ -38,11 +59,13 @@ rpc_send <- function(method, params = list(), request = FALSE) {
     return(invisible(FALSE))
   }
 
-  msg <- list(
-    jsonrpc = "2.0",
-    method = method,
-    params = params
-  )
+  msg <- list(jsonrpc = "2.0", method = method, params = params)
+
+  if (request && isTRUE(.sess_env$answering_request)) {
+    # The reply could only be read after the current request returns, so
+    # waiting for it would block R. Callers fall back as for a failed request.
+    stop("A request to VS Code cannot wait for its reply while R answers a VS Code request.")
+  }
 
   req_id <- NULL
   if (request) {
@@ -51,7 +74,9 @@ rpc_send <- function(method, params = list(), request = FALSE) {
   }
 
   sent <- ipc_write(msg)
-  if (!isTRUE(sent)) return(invisible(FALSE))
+  if (!isTRUE(sent)) {
+    return(invisible(FALSE))
+  }
 
   if (!request) {
     invisible(TRUE)
@@ -63,7 +88,9 @@ rpc_send <- function(method, params = list(), request = FALSE) {
       Sys.sleep(0.01)
     }
 
-    if (is.null(.sess_env$con)) return(invisible(FALSE))
+    if (is.null(.sess_env$con)) {
+      return(invisible(FALSE))
+    }
 
     response <- .sess_env$pending_responses[[req_id]]
     .sess_env$pending_responses[[req_id]] <- NULL
@@ -82,7 +109,7 @@ rpc_send <- function(method, params = list(), request = FALSE) {
 #' @param params A list containing the arguments for the command
 #' @export
 notify_client <- function(method, params = list()) {
-  if (isTRUE(.sess_env$interactive_connected) && method != "attach") {
+  if (isTRUE(.sess_env$interactive_connected)) {
     return(.interactive_event("notification", list(method = method, params = params)))
   }
   rpc_send(method, params, request = FALSE)

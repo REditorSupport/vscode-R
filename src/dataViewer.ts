@@ -1,5 +1,7 @@
 'use strict';
 
+import { viewerSessionStyle } from './viewerSession';
+
 export function getDataViewerStyle(): string {
     return `
     body {
@@ -8,10 +10,14 @@ export function getDataViewerStyle(): string {
     }
     #gridContainer { position: relative; flex: 1; min-height: 0; }
     #viewerToolbar {
-        display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
+        display: flex; align-items: flex-start; gap: 6px;
         padding: 6px 8px; border-bottom: 1px solid var(--vscode-panel-border);
         background: var(--vscode-editor-background); color: var(--vscode-foreground);
         font: var(--vscode-font-size, 13px) var(--vscode-font-family, sans-serif);
+    }
+    #viewerControls {
+        display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
+        flex: 1; min-width: 0;
     }
     #viewerToolbar button {
         padding: 4px 8px; border: 1px solid transparent; border-radius: 3px;
@@ -24,21 +30,45 @@ export function getDataViewerStyle(): string {
     #viewerToolbar button:focus-visible, #columnPanel :focus-visible {
         outline: 1px solid var(--vscode-focusBorder); outline-offset: 2px;
     }
-    #viewerRowCount { margin-left: auto; font-size: 12px; color: var(--vscode-descriptionForeground); }
+    #viewerInfo {
+        display: flex; align-items: center; gap: 12px; padding-top: 5px;
+        flex-shrink: 0; white-space: nowrap;
+        font-size: 12px; color: var(--vscode-descriptionForeground);
+    }
+    ${viewerSessionStyle}
+    .dataview-drill { display: flex; align-items: center; gap: 4px; }
+    .dataview-drill-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+    .dataview-drill-open {
+        flex-shrink: 0; padding: 0 4px; border: 1px solid transparent; border-radius: 3px;
+        background: transparent; color: var(--vscode-textLink-foreground); font: inherit; cursor: pointer;
+        line-height: 1.2;
+    }
+    .dataview-drill-open:hover { background: var(--vscode-toolbar-hoverBackground); }
     .dataview-na { color: var(--vscode-descriptionForeground); font-style: italic; opacity: 0.75; }
     `;
 }
 
-export function getDataViewerToolbarHtml(): string {
+export function getDataViewerToolbarHtml(
+    sessionHtml = '',
+    refreshable = false,
+    followable = false,
+): string {
     return `
     <div id="viewerToolbar" role="group" aria-label="Data viewer controls">
+        <div id="viewerControls">
         <button id="columnPanelToggle" type="button" aria-controls="columnPanel" aria-expanded="false">Columns</button>
         <button id="viewerFilters" type="button" aria-pressed="false" title="Show filters below the headers. Press Enter to apply text and number filters.">Filters</button>
         <button id="viewerClearFilters" type="button" disabled>Clear filters</button>
         <button id="viewerAutoSize" type="button" aria-pressed="false" title="Size columns to their loaded contents">Size to content</button>
         <button id="viewerFit" type="button" aria-pressed="true" title="Keep columns fitted to the available width">Fit width</button>
         <button id="viewerReset" type="button" title="Reset column layout, sorting, filters and page size">Reset view</button>
-        <span id="viewerRowCount" role="status" aria-live="polite"></span>
+        ${refreshable ? '<button id="viewerRefresh" type="button" title="Rebuild this view from the current value of the R object">Refresh</button>' : ''}
+        ${followable ? '<button id="viewerFollow" type="button" aria-pressed="false">Follow</button>' : ''}
+        </div>
+        <div id="viewerInfo">
+            <span id="viewerRowCount" role="status" aria-live="polite"></span>
+            ${sessionHtml}
+        </div>
     </div>
     `;
 }
@@ -52,11 +82,37 @@ export function getDataViewerScript(): string {
     let viewerInitialState;
     let viewerDefaultPageSize;
     let viewerSizingMode = 'fit';
+    // Arrow views call a missing value null, as Arrow does.
+    let viewerMissingText = 'NA';
     const emptyCellRenderer = () => '';
     const naCellRenderer = () => {
         const element = document.createElement('span');
         element.className = 'dataview-na';
-        element.textContent = 'NA';
+        element.textContent = viewerMissingText;
+        return element;
+    };
+    // A drillable jdv cell shows its text and a button that opens the cell as a child view.
+    // The cell is addressed by its original source row, so it works after sorting and filtering.
+    const drillCellRenderer = params => {
+        const element = document.createElement('span');
+        element.className = 'dataview-drill';
+        const text = document.createElement('span');
+        text.className = 'dataview-drill-text';
+        text.textContent = params.value;
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'dataview-drill-open';
+        button.title = 'Open this cell in a new view';
+        button.setAttribute('aria-label', 'Open this cell in a new view');
+        button.textContent = '\u2197';
+        button.addEventListener('click', event => {
+            event.stopPropagation();
+            vscode.postMessage({
+                message: 'dataview/openCell', documentGeneration,
+                sourceRow: params.data.__sourceRow, column: params.colDef.context.drillColumn
+            });
+        });
+        element.append(text, button);
         return element;
     };
 
@@ -86,26 +142,60 @@ export function getDataViewerScript(): string {
         }
         const bigintFields = [];
         for (const column of columns) {
+            const drillColumn = column.jdvDrill;
+            delete column.jdvDrill;
+            if (Number.isInteger(drillColumn)) {
+                column.context = { drillColumn };
+            }
             column.cellRendererSelector = params => {
                 if (params.data == null) {
                     return { component: emptyCellRenderer };
                 }
-                return params.value == null ? { component: naCellRenderer } : undefined;
+                if (params.value == null) {
+                    return { component: naCellRenderer };
+                }
+                return Number.isInteger(drillColumn) && params.data.__sourceRow !== undefined
+                    ? { component: drillCellRenderer } : undefined;
             };
             if (column.type === 'dateColumn' || column.type === 'datetimeColumn') {
                 column.cellDataType = column.type === 'dateColumn' ? 'dateString' : 'dateTimeString';
                 column.filter = 'agDateColumnFilter';
-                column.filterParams = { browserDatePicker: true };
+                column.filterParams = {
+                    browserDatePicker: true,
+                    includeTime: column.type === 'datetimeColumn'
+                };
                 column.initialWidth = 200;
             } else if (column.type === 'bigintColumn') {
                 column.cellDataType = 'bigint';
                 column.filter = 'agBigIntColumnFilter';
                 bigintFields.push(column.field);
             } else if (column.type === 'numericColumn') {
-                column.cellDataType = 'number';
+                // Sequential Arrow values are already formatted display strings.
+                // Keep them as strings to preserve integer/decimal precision while
+                // retaining numericColumn's right alignment.
+                if (column.cellDataType !== false) {
+                    column.cellDataType = 'number';
+                }
             } else if (column.type === 'booleanColumn') {
                 column.cellDataType = 'boolean';
-                column.filterParams = { buttons: ['reset'] };
+                column.filterParams = {
+                    buttons: ['reset', 'apply'],
+                    // Keep AG Grid's boolean choices and include R's NA (null).
+                    filterOptions: [
+                        'empty',
+                        {
+                            displayKey: 'true', displayName: 'True',
+                            predicate: (_filterValues, cellValue) => cellValue === true,
+                            numberOfInputs: 0
+                        },
+                        {
+                            displayKey: 'false', displayName: 'False',
+                            predicate: (_filterValues, cellValue) => cellValue === false,
+                            numberOfInputs: 0
+                        },
+                        'blank'
+                    ]
+                };
             }
             if (column.field === '0') {
                 column.pinned = 'left';
@@ -115,6 +205,40 @@ export function getDataViewerScript(): string {
                 column.floatingFilter = false;
                 column.suppressSizeToFit = true;
                 column.initialFlex = 0;
+            }
+            if (column.jdv) {
+                // jdv cells hold R-formatted display text, and R evaluates filters.
+                // Offer only the operators jdv implements for this column.
+                const customOption = (displayKey, displayName) => ({ displayKey, displayName, predicate: () => true, numberOfInputs: 0 });
+                const customOptionNames = { jdvIsEmpty: 'Is empty', jdvNotEmpty: 'Is not empty', true: 'TRUE', false: 'FALSE' };
+                const textOptions = column.jdv.filterOptions.map(option =>
+                    Object.hasOwn(customOptionNames, option) ? customOption(option, customOptionNames[option]) : option);
+                const naOptions = column.jdv.naOptions ? [
+                    { displayKey: 'jdvIsNa', displayName: 'Is NA', predicate: () => true, numberOfInputs: 0 },
+                    { displayKey: 'jdvNotNa', displayName: 'Is not NA', predicate: () => true, numberOfInputs: 0 }
+                ] : [];
+                const options = [...textOptions, ...naOptions];
+                // AG Grid shows the first option selected but leaves the filter model
+                // empty until the choice changes, so applying a first option without
+                // inputs would not filter. Start with "Choose one" instead.
+                if (options.length > 0 && options[0].numberOfInputs === 0) {
+                    options.unshift('empty');
+                }
+                // Logical cells hold true/false rather than display text.
+                if (column.type !== 'booleanColumn') {
+                    delete column.cellDataType;
+                }
+                if (column.type === 'bigintColumn') {
+                    bigintFields.pop();
+                }
+                column.filterParams = {
+                    ...column.filterParams,
+                    buttons: ['reset', 'apply'],
+                    filterOptions: options,
+                    inRangeInclusive: true,
+                    ...(column.jdv.units ? { filterPlaceholder: 'Value (' + column.jdv.units + ')' } : {})
+                };
+                delete column.jdv;
             }
             if (column.type !== 'numericColumn') {
                 delete column.type;
@@ -141,6 +265,8 @@ export function getDataViewerScript(): string {
         const state = gridApi.getState();
         // A refreshed object can have fewer rows. Preserve page size, but start
         // at the first page instead of restoring an invalid page/scroll offset.
+        // Continuous scrolling still has AG Grid's internal page size; saving it
+        // would override a positive page size configured later for this view.
         const gridState = {
             version: state.version,
             // We persist only selected column-state sections for initialState.
@@ -151,7 +277,9 @@ export function getDataViewerScript(): string {
             columnVisibility: state.columnVisibility,
             sort: state.sort,
             filter: state.filter,
-            pagination: { pageSize: state.pagination?.pageSize }
+            pagination: gridApi.getGridOption('pagination')
+                ? { pageSize: state.pagination?.pageSize }
+                : undefined
         };
         vscode.setState?.({
             schema: viewerSchema, gridState, floatingFilters: viewerFloatingFilters,
@@ -195,6 +323,15 @@ export function getDataViewerScript(): string {
         const format = value => new Intl.NumberFormat().format(value);
         document.querySelector('#viewerRowCount').textContent = filtered === total
             ? format(total) + ' rows' : format(filtered) + ' of ' + format(total) + ' rows';
+    }
+
+    function formatSequentialRowCount(loaded, knownTotal, complete) {
+        const format = value => new Intl.NumberFormat().format(value);
+        if (complete) {
+            return format(loaded) + ' rows';
+        }
+        return format(loaded) + ' / ' + (Number.isFinite(knownTotal)
+            ? format(knownTotal) : '???') + ' rows';
     }
 
     function updateViewerSizingButtons() {

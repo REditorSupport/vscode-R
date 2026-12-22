@@ -26,8 +26,11 @@ local({
   .sess_env$pending_responses <- list()
 
   error_line <- as.character(jsonlite::toJSON(
-    list(jsonrpc = "2.0", id = "req_002",
-         error = list(code = -32601L, message = "Method not found")),
+    list(
+      jsonrpc = "2.0",
+      id = "req_002",
+      error = list(code = -32601L, message = "Method not found")
+    ),
     auto_unbox = TRUE
   ))
 
@@ -37,52 +40,6 @@ local({
   expect_false(is.null(resp))
   expect_inherits(resp, "json_rpc_error")
   expect_equal(resp$code, -32601L)
-})
-
-# Handler and serialization failures return RPC errors without breaking later requests.
-local({
-  .sess_env <- sess:::.sess_env
-  orig_con <- .sess_env$con
-  orig_dataviews <- .sess_env$dataviews
-  pipe <- processx::conn_create_pipepair()
-  on.exit({
-    .sess_env$con <- orig_con
-    .sess_env$dataviews <- orig_dataviews
-    lapply(pipe, close)
-  }, add = TRUE)
-  .sess_env$con <- pipe[[2L]]
-  request <- function(method, view_id) {
-    sess:::dispatch_message(as.character(jsonlite::toJSON(
-      list(jsonrpc = "2.0", id = "failure", method = method,
-           params = list(view_id = view_id)),
-      auto_unbox = TRUE
-    )))
-  }
-  response <- function() {
-    jsonlite::fromJSON(processx::conn_read_chars(pipe[[1L]]))
-  }
-
-  expect_warning(request("dataview_page", "missing"), "Unknown dataview id")
-  failed <- response()
-  expect_equal(failed$id, "failure")
-  expect_equal(failed$error$code, -32603L)
-  expect_true(grepl("Unknown dataview id", failed$error$message, fixed = TRUE))
-  expect_null(failed$result)
-
-  view_id <- sess:::dataview_register(data.frame(value = 1:2))$view_id
-  # Force a serialization failure after the handler returns.
-  .sess_env$dataviews[[view_id]]$columns[[2L]]$headerTooltip <- 1 + 2i
-  expect_warning(request("dataview_init", view_id), "digits")
-  failed <- response()
-  expect_equal(failed$id, "failure")
-  expect_equal(failed$error$code, -32603L)
-  expect_true(grepl("digits", failed$error$message, fixed = TRUE))
-  expect_null(failed$result)
-
-  request("dataview_page", view_id)
-  page <- response()
-  expect_null(page$error)
-  expect_equal(page$result$rows[["1"]], 1:2)
 })
 
 # ipc_write returns FALSE when no connection is open
@@ -112,126 +69,81 @@ local({
   )
 })
 
-# dataview init/page/dispose lifecycle works
+# Opening a nested Workspace item checks the viewer route first, never evaluates
+# an active binding, and rejects a cached path whose names no longer match.
 local({
+  ns <- asNamespace("sess")
   .sess_env <- sess:::.sess_env
-  orig_dataviews <- .sess_env$dataviews
-  orig_con <- .sess_env$con
-  pipe <- processx::conn_create_pipepair()
-  on.exit({
-    .sess_env$dataviews <- orig_dataviews
-    .sess_env$con <- orig_con
-    lapply(pipe, close)
-  }, add = TRUE)
-  .sess_env$con <- pipe[[2L]]
-
-  .sess_env$dataviews <- list()
-
-  df <- data.frame(
-    a = c(1.54e-03, 1.54e-04, 1.54e-05, 1.54e-06, 6.65e-13, 1.54e-100,
-          -1.54e-05, 0, 1.23456789, 42),
-    b = letters[1:10]
+  shown <- list()
+  show <- get(".jdv_show", envir = ns)
+  unlockBinding(".jdv_show", ns)
+  assign(
+    ".jdv_show",
+    function(x, title_key, binding = NULL, address = NULL) {
+      # The destination comes from the session's route, never from the request.
+      shown[[length(shown) + 1L]] <<- list(x, title_key, address)
+      TRUE
+    },
+    envir = ns
   )
-  registration <- sess:::dataview_register(df)
-
-  expect_true(is.character(registration$view_id))
-  expect_equal(registration$total_rows, nrow(df))
-  expect_length(registration$columns, 3)
-
-  init_res <- sess:::handle_dataview_init(list(view_id = registration$view_id))
-  expect_equal(init_res$totalRows, nrow(df))
-  expect_length(init_res$columns, 3)
-
-  page_res <- sess:::handle_dataview_page(list(
-    view_id = registration$view_id,
-    startRow = 0L,
-    endRow = nrow(df) - 1L,
-    sortModel = list(),
-    filterModel = list()
-  ))
-
-  expected <- head(df$a, -1L)
-  expect_equal(nrow(page_res$rows), nrow(df) - 1L)
-  expect_equal(page_res$rows[["1"]], expected)
-
-  sess:::rpc_reply("page", page_res)
-  response <- jsonlite::fromJSON(processx::conn_read_chars(pipe[[1L]]))
-  expect_true(all(abs(response$result$rows[["1"]] - expected) <= abs(expected) * 1e-14))
-
-  disposed <- sess:::handle_dataview_dispose(list(
-    view_id = registration$view_id,
-    state_generation = registration$state_generation
-  ))
-  expect_true(isTRUE(disposed))
-  expect_error(
-    sess:::handle_dataview_init(list(view_id = registration$view_id)),
-    "Unknown dataview id"
+  old_route <- .sess_env$attach_jdv
+  .sess_env$attach_jdv <- list(revision = 2, address = "current")
+  name <- basename(tempfile("workspace_view_"))
+  on.exit(
+    {
+      assign(".jdv_show", show, envir = ns)
+      lockBinding(".jdv_show", ns)
+      .sess_env$attach_jdv <- old_route
+      rm(list = name, envir = .GlobalEnv)
+    },
+    add = TRUE
   )
-})
-
-# dataview paging applies global filter and sort
-local({
-  .sess_env <- sess:::.sess_env
-  orig_dataviews <- .sess_env$dataviews
-  on.exit(.sess_env$dataviews <- orig_dataviews, add = TRUE)
-
-  .sess_env$dataviews <- list()
-
-  df <- data.frame(a = c(1.54e-05, 3.54e-05, 2.54e-05), b = c("apple", "banana", "berry"))
-  registration <- sess:::dataview_register(df)
-
-  filtered <- sess:::handle_dataview_page(list(
-    view_id = registration$view_id,
-    startRow = 0L,
-    endRow = 10L,
-    sortModel = list(),
-    filterModel = list(
-      "2" = list(filterType = "text", type = "contains", filter = "b")
-    )
-  ))
-
-  expect_equal(filtered$totalRows, 2)
-  expect_equal(nrow(filtered$rows), 2)
-  expect_equal(filtered$rows[["2"]], c("banana", "berry"))
-
-  sorted <- sess:::handle_dataview_page(list(
-    view_id = registration$view_id,
-    startRow = 0L,
-    endRow = 10L,
-    sortModel = list(
-      list(colId = "1", sort = "desc")
-    ),
-    filterModel = list()
-  ))
-
-  expect_equal(sorted$totalRows, 3)
-  expect_equal(sorted$rows[["1"]], sort(df$a, decreasing = TRUE))
-
-  for (value in df$a[1:2]) {
-    filtered <- sess:::handle_dataview_page(list(
-      view_id = registration$view_id,
-      filterModel = list(
-        "1" = list(filterType = "number", type = "equals", filter = value)
-      )
-    ))
-    expect_equal(filtered$rows[["1"]], value, tolerance = 1e-14)
+  calls <- 0L
+  object <- new.env(parent = emptyenv())
+  makeActiveBinding(
+    "counter",
+    function() {
+      calls <<- calls + 1L
+      "value"
+    },
+    object
+  )
+  object$values <- list(first = "A", second = "B")
+  assign(name, object, envir = .GlobalEnv)
+  view <- function(path, ...) {
+    tryCatch(sess:::handle_workspace_view(name, path, ...), error = conditionMessage)
   }
+  counter <- list(list(kind = "name", value = "counter"))
+  first <- list(
+    list(kind = "name", value = "values"),
+    list(kind = "index", value = 1L, name = "first")
+  )
+
+  expect_match(view(counter, 1, "old"), "route changed")
+  expect_match(view(first, NULL, "current"), "route changed")
+  expect_match(view(counter, 2, "current"), "Active bindings")
+  expect_identical(calls, 0L)
+
+  expect_true(view(first, 2, "current"))
+  expect_identical(shown[[1L]], list("A", paste0(name, "$values$first"), NULL))
+  object$values <- object$values[2:1]
+  expect_match(view(first), "Refresh the Workspace view")
+  expect_identical(length(shown), 1L)
 })
 
 # Runtime startup and shutdown are reversible and idempotent.
 local({
   .sess_env <- sess:::.sess_env
   old_plot_path <- .sess_env$latest_plot_path
-  old_dataviews <- .sess_env$dataviews
-  old_dataview_registry <- .sess_env$dataview_registry
   .sess_env$latest_plot_path <- tempfile(fileext = ".png")
-  on.exit({
-    sess:::runtime_stop()
-    unlink(.sess_env$latest_plot_path)
-    .sess_env$latest_plot_path <- old_plot_path
-    .sess_env$dataviews <- old_dataviews
-    .sess_env$dataview_registry <- old_dataview_registry
-  }, add = TRUE)
+  on.exit(
+    {
+      sess:::runtime_stop()
+      unlink(.sess_env$latest_plot_path)
+      .sess_env$latest_plot_path <- old_plot_path
+    },
+    add = TRUE
+  )
 
   utils_ns <- asNamespace("utils")
   old_view <- get("View", utils_ns, inherits = FALSE)
@@ -239,23 +151,11 @@ local({
   names(old_options) <- c("browser", "viewer", "page_viewer", "help_type", "device")
   old_plot_hook <- getHook("plot.new")
   old_grid_hook <- getHook("grid.newpage")
-  old_help_method <- utils::getS3method("print", "help_files_with_topic",
-                                        envir = baseenv())
+  old_help_method <- utils::getS3method("print", "help_files_with_topic", envir = baseenv())
   old_s3_registry <- getNamespaceInfo(utils_ns, "S3methods")
 
-  stale_registry <- new.env(parent = emptyenv())
-  assign("stale view", "stale_view_id", envir = stale_registry)
-  .sess_env$dataviews <- list(stale_view_id = list())
-  .sess_env$dataview_registry <- stale_registry
-  sess:::runtime_stop()
-  expect_equal(.sess_env$dataviews, list())
-  expect_length(ls(.sess_env$dataview_registry, all.names = TRUE), 0L)
-
   sess:::runtime_start(use_rstudioapi = FALSE, plot_backend = "standard")
-  expect_equal(.sess_env$dataviews, list())
-  expect_length(ls(.sess_env$dataview_registry, all.names = TRUE), 0L)
   expect_true(isTRUE(sess:::.runtime_state()$active))
-  expect_false(identical(get("View", utils_ns, inherits = FALSE), old_view))
   expect_true(is.function(getOption("viewer")))
   expect_false(identical(
     utils::getS3method("print", "help_files_with_topic", envir = baseenv()),
@@ -266,38 +166,19 @@ local({
   expect_false(identical(getHook("plot.new"), old_plot_hook))
   expect_false(identical(getHook("grid.newpage"), old_grid_hook))
 
-  dataview_data <- data.frame(value = 1:2)
-  assign("table:lifecycle dataview", "runtime_view_before_restart",
-         envir = .sess_env$dataview_registry)
-  utils::View(dataview_data, title = "lifecycle dataview")
-  first_view_id <- get("table:lifecycle dataview", envir = .sess_env$dataview_registry)
-  expect_identical(first_view_id, "runtime_view_before_restart")
-  expect_true(first_view_id %in% names(.sess_env$dataviews))
-
   grDevices::pdf(NULL)
   sess:::.runtime_track_device()
   runtime_device <- grDevices::dev.cur()
 
   callbacks_after_first_start <- getTaskCallbackNames()
   sess:::runtime_start(use_rstudioapi = FALSE, plot_backend = "standard")
-  expect_equal(.sess_env$dataviews, list())
-  expect_length(ls(.sess_env$dataview_registry, all.names = TRUE), 0L)
   expect_equal(length(grep("^sess.workspace$", getTaskCallbackNames())), 1L)
-  expect_equal(length(grep("^sess.plot$", getTaskCallbackNames())),
-               length(grep("^sess.plot$", callbacks_after_first_start)))
-
-  utils::View(dataview_data, title = "lifecycle dataview")
-  second_view_id <- get("table:lifecycle dataview", envir = .sess_env$dataview_registry)
-  expect_false(identical(first_view_id, second_view_id))
-  expect_true(second_view_id %in% names(.sess_env$dataviews))
+  expect_equal(
+    length(grep("^sess.plot$", getTaskCallbackNames())),
+    length(grep("^sess.plot$", callbacks_after_first_start))
+  )
 
   sess:::runtime_stop()
-  expect_equal(.sess_env$dataviews, list())
-  expect_length(ls(.sess_env$dataview_registry, all.names = TRUE), 0L)
-  expect_error(
-    sess:::handle_dataview_init(list(view_id = second_view_id)),
-    "Unknown dataview id"
-  )
   expect_false(isTRUE(sess:::.runtime_state()$active))
   expect_identical(get("View", utils_ns, inherits = FALSE), old_view)
   expect_identical(getOption("browser"), old_options$browser)
@@ -317,6 +198,28 @@ local({
   expect_equal(length(grep("^sess.plot$", getTaskCallbackNames())), 0L)
 })
 
+# A session without compatible jdv keeps the ordinary R View binding.
+local({
+  ns <- asNamespace("sess")
+  min_version <- ns$.jdv_min_version
+  set_minimum <- function(version) {
+    unlockBinding(".jdv_min_version", ns)
+    assign(".jdv_min_version", version, envir = ns)
+    lockBinding(".jdv_min_version", ns)
+  }
+  on.exit(
+    {
+      sess:::runtime_stop()
+      set_minimum(min_version)
+    },
+    add = TRUE
+  )
+  set_minimum("999.0.0")
+  standard <- utils::View
+  sess:::runtime_start(use_rstudioapi = FALSE, plot_backend = "standard")
+  expect_identical(utils::View, standard)
+})
+
 # Cleanup preserves options and bindings changed by user code after startup.
 local({
   .sess_env <- sess:::.sess_env
@@ -326,23 +229,38 @@ local({
   original_view <- get("View", utils_ns, inherits = FALSE)
   binding_was_locked <- bindingIsLocked("View", utils_ns)
   original_viewer <- getOption("viewer")
-  user_view <- function(...) "user view"
-  user_viewer <- function(...) "user viewer"
-  on.exit({
-    sess:::runtime_stop()
-    if (binding_was_locked) unlockBinding("View", utils_ns)
-    assign("View", original_view, envir = utils_ns)
-    if (binding_was_locked) lockBinding("View", utils_ns)
-    options(viewer = original_viewer)
-    unlink(.sess_env$latest_plot_path)
-    .sess_env$latest_plot_path <- old_plot_path
-  }, add = TRUE)
+  user_view <- function(...) {
+    "user view"
+  }
+  user_viewer <- function(...) {
+    "user viewer"
+  }
+  on.exit(
+    {
+      sess:::runtime_stop()
+      if (binding_was_locked) {
+        unlockBinding("View", utils_ns)
+      }
+      assign("View", original_view, envir = utils_ns)
+      if (binding_was_locked) {
+        lockBinding("View", utils_ns)
+      }
+      options(viewer = original_viewer)
+      unlink(.sess_env$latest_plot_path)
+      .sess_env$latest_plot_path <- old_plot_path
+    },
+    add = TRUE
+  )
 
   sess:::runtime_start(use_rstudioapi = FALSE, plot_backend = "standard")
   options(viewer = user_viewer)
-  if (binding_was_locked) unlockBinding("View", utils_ns)
+  if (binding_was_locked) {
+    unlockBinding("View", utils_ns)
+  }
   assign("View", user_view, envir = utils_ns)
-  if (binding_was_locked) lockBinding("View", utils_ns)
+  if (binding_was_locked) {
+    lockBinding("View", utils_ns)
+  }
   sess:::runtime_stop()
 
   expect_identical(getOption("viewer"), user_viewer)
@@ -351,7 +269,9 @@ local({
 
 # rstudioapi overrides and its package-load hook are restored at runtime stop.
 local({
-  if (!requireNamespace("rstudioapi", quietly = TRUE)) return(invisible(NULL))
+  if (!requireNamespace("rstudioapi", quietly = TRUE)) {
+    return(invisible(NULL))
+  }
   rstudioapi_ns <- asNamespace("rstudioapi")
   if (!exists("isAvailable", envir = rstudioapi_ns, inherits = FALSE)) {
     return(invisible(NULL))
@@ -363,33 +283,44 @@ local({
   original_is_available <- get("isAvailable", rstudioapi_ns, inherits = FALSE)
   rstudioapi_hook_name <- packageEvent("rstudioapi", "onLoad")
   original_load_hook <- getHook(rstudioapi_hook_name)
-  on.exit({
-    sess:::runtime_stop()
-    unlink(.sess_env$latest_plot_path)
-    .sess_env$latest_plot_path <- old_plot_path
-  }, add = TRUE)
+  on.exit(
+    {
+      sess:::runtime_stop()
+      unlink(.sess_env$latest_plot_path)
+      .sess_env$latest_plot_path <- old_plot_path
+    },
+    add = TRUE
+  )
 
   sess:::runtime_start(use_rstudioapi = TRUE, plot_backend = "standard")
-  expect_false(identical(get("isAvailable", rstudioapi_ns, inherits = FALSE),
-                         original_is_available))
+  expect_false(identical(
+    get("isAvailable", rstudioapi_ns, inherits = FALSE),
+    original_is_available
+  ))
   expect_false(identical(getHook(rstudioapi_hook_name), original_load_hook))
 
   sess:::runtime_stop()
-  expect_identical(get("isAvailable", rstudioapi_ns, inherits = FALSE),
-                   original_is_available)
+  expect_identical(get("isAvailable", rstudioapi_ns, inherits = FALSE), original_is_available)
   expect_identical(getHook(rstudioapi_hook_name), original_load_hook)
 })
 
 # An empty ready-read is EOF only after processx confirms no more data can
 # arrive. Errors from the EOF check are treated conservatively as still open.
 local({
-  if (!requireNamespace("processx", quietly = TRUE)) return(invisible(NULL))
+  if (!requireNamespace("processx", quietly = TRUE)) {
+    return(invisible(NULL))
+  }
   cons <- tryCatch(processx::conn_create_pipepair(), error = function(e) NULL)
-  if (is.null(cons)) return(invisible(NULL))
-  on.exit({
-    try(close(cons[[1L]]), silent = TRUE)
-    try(close(cons[[2L]]), silent = TRUE)
-  }, add = TRUE)
+  if (is.null(cons)) {
+    return(invisible(NULL))
+  }
+  on.exit(
+    {
+      try(close(cons[[1L]]), silent = TRUE)
+      try(close(cons[[2L]]), silent = TRUE)
+    },
+    add = TRUE
+  )
 
   expect_false(sess:::.transport_empty_read_is_eof(cons[[2L]]))
   expect_false(sess:::.transport_empty_read_is_eof(NULL))
@@ -406,20 +337,27 @@ local({
 # EOF observed by the polling loop stops the runtime and releases the transport
 # on every platform without depending on a Unix-domain socket.
 local({
-  if (!requireNamespace("processx", quietly = TRUE)) return(invisible(NULL))
+  if (!requireNamespace("processx", quietly = TRUE)) {
+    return(invisible(NULL))
+  }
   cons <- tryCatch(processx::conn_create_pipepair(), error = function(e) NULL)
-  if (is.null(cons)) return(invisible(NULL))
+  if (is.null(cons)) {
+    return(invisible(NULL))
+  }
 
   .sess_env <- sess:::.sess_env
   old_plot_path <- .sess_env$latest_plot_path
   .sess_env$latest_plot_path <- tempfile(fileext = ".png")
-  on.exit({
-    sess:::.transport_disconnect(silent = TRUE)
-    try(close(cons[[1L]]), silent = TRUE)
-    try(close(cons[[2L]]), silent = TRUE)
-    unlink(.sess_env$latest_plot_path)
-    .sess_env$latest_plot_path <- old_plot_path
-  }, add = TRUE)
+  on.exit(
+    {
+      sess:::.transport_disconnect(silent = TRUE)
+      try(close(cons[[1L]]), silent = TRUE)
+      try(close(cons[[2L]]), silent = TRUE)
+      unlink(.sess_env$latest_plot_path)
+      .sess_env$latest_plot_path <- old_plot_path
+    },
+    add = TRUE
+  )
 
   .sess_env$con <- cons[[2L]]
   .sess_env$transport_generation <- if (is.null(.sess_env$transport_generation)) {
@@ -435,7 +373,9 @@ local({
   # A processx poll may return NULL once immediately after peer closure before
   # reporting readable EOF. Let the recurring poll callback observe that EOF.
   for (i in seq_len(50L)) {
-    if (is.null(.sess_env$con)) break
+    if (is.null(.sess_env$con)) {
+      break
+    }
     Sys.sleep(0.02)
     later::run_now()
   }
@@ -447,22 +387,29 @@ local({
 # Workspace task callbacks defer the notification, then check runtime and
 # transport state before sending it.
 local({
-  if (!requireNamespace("processx", quietly = TRUE)) return(invisible(NULL))
+  if (!requireNamespace("processx", quietly = TRUE)) {
+    return(invisible(NULL))
+  }
   cons <- tryCatch(processx::conn_create_pipepair(), error = function(e) NULL)
-  if (is.null(cons)) return(invisible(NULL))
+  if (is.null(cons)) {
+    return(invisible(NULL))
+  }
 
   .sess_env <- sess:::.sess_env
   state <- sess:::.runtime_state()
   old_con <- .sess_env$con
   old_generation <- .sess_env$transport_generation
   old_active <- state$active
-  on.exit({
-    .sess_env$con <- old_con
-    .sess_env$transport_generation <- old_generation
-    state$active <- old_active
-    try(close(cons[[1L]]), silent = TRUE)
-    try(close(cons[[2L]]), silent = TRUE)
-  }, add = TRUE)
+  on.exit(
+    {
+      .sess_env$con <- old_con
+      .sess_env$transport_generation <- old_generation
+      state$active <- old_active
+      try(close(cons[[1L]]), silent = TRUE)
+      try(close(cons[[2L]]), silent = TRUE)
+    },
+    add = TRUE
+  )
 
   .sess_env$con <- cons[[2L]]
   .sess_env$transport_generation <- if (is.null(old_generation)) 1L else old_generation + 1L
@@ -499,18 +446,22 @@ local({
 # NDJSON framing round-trips through a Unix-domain socket. Windows uses named
 # pipes and is covered by the extension's IPC tests instead.
 local({
-  if (!requireNamespace("processx", quietly = TRUE) ||
-        .Platform$OS.type == "windows") {
+  if (!requireNamespace("processx", quietly = TRUE) || .Platform$OS.type == "windows") {
     # This check specifically exercises Unix-domain socket framing.
     return(invisible(NULL))
   }
 
   pipe_path <- tempfile(fileext = ".sock")
   cons <- new.env()
-  on.exit({
-    for (nm in ls(cons)) try(close(cons[[nm]]), silent = TRUE)
-    unlink(pipe_path)
-  }, add = TRUE)
+  on.exit(
+    {
+      for (nm in ls(cons)) {
+        try(close(cons[[nm]]), silent = TRUE)
+      }
+      unlink(pipe_path)
+    },
+    add = TRUE
+  )
 
   res <- {
     cons$server <- processx::conn_create_unix_socket(pipe_path, encoding = "")
@@ -530,14 +481,167 @@ local({
     ready <- processx::poll(list(cons$conn), 1000L)
     received <- processx::conn_read_chars(cons$conn)
     parsed <- jsonlite::fromJSON(trimws(received), simplifyVector = FALSE)
-    list(ready = ready[[1]], received = received,
-         method = parsed$method, value = parsed$params$value)
+    list(
+      ready = ready[[1]],
+      received = received,
+      method = parsed$method,
+      value = parsed$params$value
+    )
   }
 
   expect_equal(res$ready, "ready")
   expect_true(nzchar(res$received))
   expect_equal(res$method, "ping")
   expect_equal(res$value, 42L)
+})
+
+# Run the wire peer independently of the client's synchronous attach wait.
+attach_peer <- function(mode = "accept") {
+  path <- if (.Platform$OS.type == "windows") {
+    paste0("\\\\?\\pipe\\", basename(tempfile("sess-attach-")))
+  } else {
+    tempfile(fileext = ".sock")
+  }
+  ready <- tempfile()
+  request <- tempfile()
+  serve <- function(path, ready, request, mode) {
+    server <- processx::conn_create_unix_socket(path, encoding = "")
+    on.exit(close(server))
+    file.create(ready)
+    processx::poll(list(server), 5000L)
+    processx::conn_accept_unix_socket(server)
+    buffer <- ""
+    while (!grepl("\n", buffer, fixed = TRUE)) {
+      if (!identical(processx::poll(list(server), 5000L)[[1L]], "ready")) {
+        stop("Attach request did not arrive")
+      }
+      buffer <- paste0(buffer, processx::conn_read_chars(server))
+    }
+    writeLines(sub("\n.*$", "", buffer), request)
+    attach <- jsonlite::fromJSON(readLines(request))
+    write_frame <- function(frame) {
+      bytes <- charToRaw(frame)
+      while (length(bytes)) {
+        bytes <- processx::conn_write(server, bytes)
+      }
+    }
+    if (mode == "eof") {
+      return()
+    }
+    payload <- if (mode == "reject") {
+      list(error = list(code = -32602L, message = "Bad metadata"))
+    } else {
+      list(result = list(jdv = NULL))
+    }
+    ack <- paste0(
+      jsonlite::toJSON(
+        c(list(jsonrpc = "2.0", id = attach$id), payload),
+        auto_unbox = TRUE,
+        null = "null"
+      ),
+      "\n"
+    )
+    if (mode == "split") {
+      first <- '{"jsonrpc":"2.0","id":11,"method":"workspace","params":{}}'
+      second <- '{"jsonrpc":"2.0","id":12,"method":"workspace","params":{}}'
+      write_frame(substr(ack, 1L, 10L))
+      Sys.sleep(0.05)
+      write_frame(paste0(substr(ack, 11L, nchar(ack)), first, "\n", substr(second, 1L, 12L)))
+      Sys.sleep(0.2)
+      write_frame(paste0(substr(second, 13L, nchar(second)), "\n"))
+    } else if (mode != "silent") {
+      write_frame(ack)
+    }
+    Sys.sleep(30)
+  }
+  script <- tempfile(fileext = ".R")
+  writeLines(
+    c("serve <-", deparse(serve), "do.call(serve, as.list(commandArgs(trailingOnly = TRUE)))"),
+    script
+  )
+  peer <- processx::process$new(
+    file.path(R.home("bin"), "Rscript"),
+    c("--vanilla", script, path, ready, request, mode),
+    stderr = "|",
+    cleanup_tree = TRUE
+  )
+  deadline <- Sys.time() + 5
+  while (!file.exists(ready) && peer$is_alive() && Sys.time() < deadline) {
+    Sys.sleep(0.01)
+  }
+  if (!file.exists(ready)) {
+    peer$kill()
+    unlink(script)
+    stop("Attach peer did not start: ", paste(peer$read_all_error(), collapse = "\n"))
+  }
+  list(
+    path = path,
+    request = request,
+    close = function() {
+      peer$kill()
+      unlink(c(script, ready, request, if (.Platform$OS.type != "windows") path))
+    }
+  )
+}
+
+local({
+  # attach accepts a split acknowledgement and preserves following frames
+  peer <- attach_peer("split")
+  on.exit({
+    sess:::.transport_disconnect(silent = TRUE)
+    peer$close()
+  })
+  env <- new.env(parent = asNamespace("sess"))
+  for (name in c("connect", "poll_connection")) {
+    fun <- get(name, asNamespace("sess"))
+    environment(fun) <- env
+    assign(name, fun, env)
+  }
+  ids <- integer()
+  env$dispatch_message <- function(line) {
+    expect_true(isTRUE(sess:::.runtime_state()$active))
+    ids <<- c(ids, jsonlite::fromJSON(line)$id)
+  }
+  expect_true(env$connect(peer$path, use_rstudioapi = FALSE, plot_backend = "standard"))
+  deadline <- Sys.time() + 2
+  while (length(ids) < 2L && Sys.time() < deadline) {
+    later::run_now(0.1)
+  }
+  expect_identical(ids, c(11L, 12L))
+})
+
+local({
+  # attach closes a connection on rejection, EOF, or deadline
+  env <- new.env(parent = asNamespace("sess"))
+  for (name in c("connect", ".await_attach")) {
+    fun <- get(name, asNamespace("sess"))
+    environment(fun) <- env
+    assign(name, fun, env)
+  }
+  env$.attach_timeout <- 0.2
+  for (mode in c("reject", "eof", "silent")) {
+    peer <- attach_peer(mode)
+    tryCatch(
+      {
+        output <- capture.output(
+          connected <- env$connect(peer$path, use_rstudioapi = FALSE, plot_backend = "standard")
+        )
+        expected <- switch(
+          mode,
+          reject = "rejected the session attachment: Bad metadata",
+          eof = "closed before VS Code acknowledged",
+          silent = "Timed out waiting for VS Code to acknowledge"
+        )
+        expect_true(any(grepl(expected, output, fixed = TRUE)))
+        expect_false(connected)
+        expect_null(sess:::.sess_env$con)
+        expect_identical(sess:::.sess_env$read_buffer, "")
+        expect_identical(sess:::.sess_env$pending_responses, list())
+        expect_false(isTRUE(sess:::.runtime_state()$active))
+      },
+      finally = peer$close()
+    )
+  }
 })
 
 # A peer disappearing while a request is waiting stops the runtime, and a new
@@ -548,70 +652,58 @@ local({
     return(invisible(NULL))
   }
 
-  listener <- function() {
-    path <- tempfile(fileext = ".sock")
-    server <- tryCatch(processx::conn_create_unix_socket(path, encoding = ""),
-                       error = function(e) NULL)
-    if (is.null(server)) return(NULL)
-    list(path = path, server = server)
-  }
-  accept_peer <- function(server) {
-    ready <- tryCatch(processx::poll(list(server), 1000L), error = function(e) NULL)
-    if (is.null(ready) || !ready[[1]] %in% c("connect", "ready")) return(NULL)
-    tryCatch({
-      processx::conn_accept_unix_socket(server)
-      server
-    }, error = function(e) NULL)
-  }
-
-  first <- listener()
-  if (is.null(first)) return(invisible(NULL))
+  first <- attach_peer()
   discovery <- tempfile(fileext = ".json")
   old_discovery <- Sys.getenv("SESS_DISCOVERY_FILE", unset = NA_character_)
   Sys.setenv(SESS_DISCOVERY_FILE = discovery)
   publish <- function(endpoint) {
-    writeLines(jsonlite::toJSON(list(version = 1L, endpoint = endpoint),
-                                auto_unbox = TRUE), discovery)
+    writeLines(
+      jsonlite::toJSON(list(version = 1L, endpoint = endpoint), auto_unbox = TRUE),
+      discovery
+    )
   }
   publish(first$path)
-  on.exit({
-    if (is.na(old_discovery)) Sys.unsetenv("SESS_DISCOVERY_FILE") else
-      Sys.setenv(SESS_DISCOVERY_FILE = old_discovery)
-    unlink(discovery)
-  }, add = TRUE)
+  on.exit(
+    {
+      if (is.na(old_discovery)) {
+        Sys.unsetenv("SESS_DISCOVERY_FILE")
+      } else {
+        Sys.setenv(SESS_DISCOVERY_FILE = old_discovery)
+      }
+      unlink(discovery)
+    },
+    add = TRUE
+  )
   identity <- sess:::.session_id()
   utils_ns <- asNamespace("utils")
   original_view <- get("View", utils_ns, inherits = FALSE)
   option_names <- c("browser", "viewer", "page_viewer", "help_type", "device")
   original_options <- lapply(option_names, getOption)
   names(original_options) <- option_names
-  original_help_method <- utils::getS3method(
-    "print", "help_files_with_topic", envir = baseenv()
-  )
+  original_help_method <- utils::getS3method("print", "help_files_with_topic", envir = baseenv())
   original_plot_hook <- getHook("plot.new")
   original_grid_hook <- getHook("grid.newpage")
   second <- NULL
-  first_peer <- NULL
-  second_peer <- NULL
-  on.exit({
-    sess:::.transport_disconnect()
-    for (con in list(first_peer, second_peer, first$server,
-                     if (!is.null(second)) second$server else NULL)) {
-      if (!is.null(con)) try(close(con), silent = TRUE)
-    }
-    unlink(c(first$path, if (!is.null(second)) second$path else character()))
-  }, add = TRUE)
+  on.exit(
+    {
+      sess:::.transport_disconnect()
+      first$close()
+      if (!is.null(second)) second$close()
+    },
+    add = TRUE
+  )
 
-  connected <- tryCatch({
-    sess::connect(endpoint = first$path, use_rstudioapi = FALSE,
-                  plot_backend = "standard")
-    first_peer <- accept_peer(first$server)
-    !is.null(first_peer) && !is.null(.sess_env$con)
-  }, error = function(e) FALSE)
-  expect_true(isTRUE(connected))
-  if (!isTRUE(connected)) return(invisible(NULL))
+  connected <- sess::connect(
+    endpoint = first$path,
+    use_rstudioapi = FALSE,
+    plot_backend = "standard"
+  )
+  expect_true(connected)
+  if (!isTRUE(connected)) {
+    return(invisible(NULL))
+  }
 
-  close(first_peer)
+  first$close()
   result <- suppressWarnings(sess::request_client("test/disconnect_wait"))
   expect_false(isTRUE(result))
   expect_null(.sess_env$con)
@@ -631,18 +723,22 @@ local({
   expect_equal(length(grep("^sess.workspace$", getTaskCallbackNames())), 0L)
   expect_equal(length(grep("^sess.plot$", getTaskCallbackNames())), 0L)
 
-  second <- listener()
-  expect_false(is.null(second))
-  if (is.null(second)) return(invisible(NULL))
+  second <- attach_peer()
   publish(second$path)
   deadline <- Sys.time() + 5
-  while (is.null(.sess_env$con) && Sys.time() < deadline) later::run_now(0.1)
+  while (is.null(.sess_env$con) && Sys.time() < deadline) {
+    later::run_now(0.1)
+  }
   expect_false(is.null(.sess_env$con))
-  second_peer <- accept_peer(second$server)
-  expect_false(is.null(second_peer))
   expect_equal(sess:::.session_id(), identity)
-  expect_equal(.sess_env$reconnect$options,
-               list(use_rstudioapi = FALSE, plot_backend = "standard"))
+  expect_false(.sess_env$reconnect$options$use_rstudioapi)
+  expect_equal(.sess_env$reconnect$options$plot_backend, "standard")
+  expect_null(.sess_env$attachment_id)
+  expect_true(.sess_env$auto_activate)
+  attach_message <- jsonlite::fromJSON(readLines(second$request), simplifyVector = FALSE)
+  expect_equal(attach_message$method, "attach")
+  expect_false("attachment_id" %in% names(attach_message$params))
+  expect_false("auto_activate" %in% names(attach_message$params))
   expect_true(isTRUE(sess:::.runtime_state()$active))
   expect_equal(length(grep("^sess.workspace$", getTaskCallbackNames())), 1L)
   sess:::.transport_disconnect()
@@ -657,32 +753,37 @@ local({
     return(invisible(NULL))
   }
 
-  path <- tempfile(fileext = ".sock")
-  server <- tryCatch(processx::conn_create_unix_socket(path, encoding = ""),
-                     error = function(e) NULL)
-  if (is.null(server)) return(invisible(NULL))
-  peer <- NULL
+  peer <- attach_peer()
   on.exit({
     sess:::.transport_disconnect()
-    if (!is.null(peer)) try(close(peer), silent = TRUE)
-    try(close(server), silent = TRUE)
-    unlink(path)
-  }, add = TRUE)
-
-  connected <- tryCatch({
-    sess::connect(endpoint = path, use_rstudioapi = FALSE, plot_backend = "standard")
-    ready <- processx::poll(list(server), 1000L)
-    if (ready[[1]] %in% c("connect", "ready")) {
-      processx::conn_accept_unix_socket(server)
-      peer <- server
-    }
-    !is.null(peer) && !is.null(.sess_env$con)
-  }, error = function(e) FALSE)
-  if (!isTRUE(connected)) return(invisible(NULL))
+    peer$close()
+  })
+  expect_true(sess::connect(
+    endpoint = peer$path,
+    use_rstudioapi = FALSE,
+    plot_backend = "standard"
+  ))
 
   close(.sess_env$con)
   sent <- suppressWarnings(sess:::ipc_write(list(method = "test/write_failure")))
   expect_false(isTRUE(sent))
   expect_null(.sess_env$con)
   expect_false(isTRUE(sess:::.runtime_state()$active))
+})
+
+# A terminal profile connects before R attaches utils, so splitting a partial
+# attach acknowledgement must rely on base R only.
+local({
+  code <- paste(
+    'stopifnot(!"package:utils" %in% search());',
+    'frames <- sess:::.split_ipc_frames("", c("first\\n", "sec"));',
+    'stopifnot(identical(frames$lines, "first"), identical(frames$tail, "sec"));',
+    'cat("split-ok")'
+  )
+  result <- processx::run(
+    file.path(R.home("bin"), "Rscript"),
+    c("--vanilla", "--default-packages=NULL", "-e", code),
+    env = c("current", R_LIBS = paste(.libPaths(), collapse = .Platform$path.sep))
+  )
+  expect_true(grepl("split-ok", result$stdout, fixed = TRUE), info = result$stderr)
 })
