@@ -5,6 +5,7 @@
 ### Compatibility and upgrade notes
 
 - The VS Code data and list viewers now require jdv 0.1.2 or later.
+- The webR language service now downloads its languageserver package from `reditorsupport.github.io` on first use, reducing the extension download by about 4.7 MB. (#2082)
 
 ### New features
 

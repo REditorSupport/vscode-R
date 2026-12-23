@@ -29,15 +29,18 @@ Interactive notebook on webR. If native R is unavailable, the webR notebook
 can still provide language features. Set `r.lsp.enabled` to `false` to disable
 the language service for both source editors and Interactive documents.
 
-The VSIX includes the Wasm languageserver package. The first webR language
-session downloads its pinned runtime, supporting packages and development R
-modules. Subsequent starts reuse cached assets. The worker analyzes
-open editor buffers locally, including unsaved changes. Cross-file navigation
-and rename cover open documents served by the same language client. Package
-completion and signatures reflect the language worker's library. Installing
-a package in an Interactive webR session changes that session's execution
-library only. Native R can additionally index closed files and use the
-project's R library.
+The first webR language session needs internet access to download the runtime,
+the WebAssembly build of languageserver from `reditorsupport.github.io`, and
+supporting packages from `repo.r-wasm.org`. The extension verifies package
+checksums and reuses cached copies while they remain available. Sessions using
+native R skip these downloads.
+
+The webR worker analyzes open editor buffers locally, including unsaved
+changes. Cross-file navigation and rename cover open documents served by the
+same language client. Package completion and signatures reflect the language
+worker's library. Installing a package in an Interactive webR session changes
+that session's execution library only. Native R can additionally index closed
+files and use the project's R library.
 
 When renaming a project-level symbol with webR, review the edits in VS Code.
 The preview covers open files in the same workspace folder. Closed files can

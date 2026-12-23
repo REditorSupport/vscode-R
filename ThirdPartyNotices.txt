@@ -35,7 +35,7 @@ https://creativecommons.org/licenses/by-sa/4.0/
 R languageserver
 ----------------
 
-The webR extension includes a WebAssembly build of REditorSupport/languageserver.
+The webR language service downloads a WebAssembly build of REditorSupport/languageserver.
 The upstream Git revision and SHA-256 are recorded in src/webr/packages.json.
 The package archive includes its tree-sitter licenses in languageserver/COPYRIGHTS/.
 Source: https://github.com/REditorSupport/languageserver

@@ -82,8 +82,8 @@
   {
     "name": "languageserver",
     "sourceRevision": "d511cc8007bdf0b1094027479d45443bca874873",
-    "sha256": "ddb7cfe9c2abdf9b008b8ce173b086a2e251245e7ab28419a5a3a5acd6337920",
-    "bundledPath": "src/webr/resources/languageserver.tgz"
+    "url": "https://reditorsupport.github.io/languageserver/webr/d5a20aa13c96d14281de0ec5aa58f7f10b9c405cb0d7cc3a2c163b25d72be36a.tgz",
+    "sha256": "d5a20aa13c96d14281de0ec5aa58f7f10b9c405cb0d7cc3a2c163b25d72be36a"
   },
   {
     "name": "lifecycle",
