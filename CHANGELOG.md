@@ -15,6 +15,7 @@
 
 - A variable that cannot be read, such as a `delayedAssign()` whose expression fails, no longer prevents the Workspace viewer from listing the other variables. It is shown as `(unavailable)`. (#2076)
 - sess now installs its missing dependencies from all configured R repositories, not only `CRAN`. On Linux, this lets R use binary packages from Posit Public Package Manager when rig has configured it. (#2079)
+- When R Interactive installs the packages that sess needs, it now uses repositories set in `Rprofile.site` or your own `.Rprofile`.
 
 ## 3.6.0 - 2026-12-13
 

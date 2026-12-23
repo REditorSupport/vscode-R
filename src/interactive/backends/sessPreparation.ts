@@ -1,11 +1,49 @@
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
+import { createInterface } from 'readline';
 import { createHash } from 'crypto';
 import { spawn, execFile } from 'child_process';
 import { promisify } from 'util';
 import { prepareStorage } from '../storage';
 
 const run = promisify(execFile);
+
+const STARTUP_OPTIONS_TIMEOUT_MS = 30000;
+
+/**
+ * Save the repository options that R sets at startup to `file`, for the --vanilla installer.
+ * R runs in `directory`, which has no .Rprofile or .Renviron. It therefore reads the site and
+ * user startup files but no project code: the runtime is shared between projects, and the working
+ * directory of an adopted session need not be trusted.
+ */
+async function saveStartupOptions(
+    rPath: string,
+    directory: string,
+    file: string,
+): Promise<boolean> {
+    const code =
+        "base::saveRDS(base::options('repos','HTTPUserAgent'),base::Sys.getenv('VSCODE_R_SESS_OPTIONS'))";
+    // Ignore the output: startup files can print anything, and an open pipe
+    // could outlive the timeout.
+    const completed = await new Promise<boolean>((resolve) => {
+        const child = spawn(rPath, ['--slave', '--no-save', '--no-restore', '-e', code], {
+            cwd: directory,
+            env: { ...process.env, VSCODE_R_SESS_OPTIONS: file },
+            stdio: 'ignore',
+            timeout: STARTUP_OPTIONS_TIMEOUT_MS,
+            killSignal: 'SIGKILL',
+        });
+        child.on('error', () => resolve(false));
+        child.on('exit', (exitCode) => resolve(exitCode === 0));
+    });
+    return completed && fs.existsSync(file);
+}
+
+/** Repository URLs can contain credentials, which R prints when it downloads a package. */
+function hideUrlCredentials(text: string): string {
+    return text.replace(/(:\/\/)[^\s/@]+@/g, '$1***@');
+}
 
 export async function installSessRuntime(
     extensionPath: string,
@@ -91,35 +129,56 @@ export async function installSessRuntime(
         ]) {
             fs.copyFileSync(path.join(extensionPath, 'R', file), path.join(resources, file));
         }
-        // Known limitation: --vanilla skips .Rprofile and Rprofile.site, so the installer cannot see
-        // repositories configured only there. See website/docs/features/r-interactive.md.
-        await new Promise<void>((resolve, reject) => {
-            const child = spawn(
-                rPath,
-                ['--vanilla', '--slave', `--file=${path.join(resources, 'install_sess.R')}`],
-                {
-                    stdio: ['ignore', 'pipe', 'pipe'],
-                    env: {
-                        ...process.env,
-                        VSCODE_R_SESS_PKG_PATH: packagePath,
-                        VSCODE_R_SESS_LIBRARY: library,
-                        VSCODE_R_SESS_INTERACTIVE: '1',
+        // --vanilla keeps startup files from changing the libraries and other settings of the
+        // installer. Only the repository options are passed to it.
+        const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'vscode-r-sess-'));
+        try {
+            const optionsFile = path.join(temporary, 'options.rds');
+            const saved = await saveStartupOptions(rPath, temporary, optionsFile);
+            if (!saved) {
+                log(
+                    'Could not read the repositories set in the R startup files. Using the default repositories of R.\n',
+                );
+            }
+            await new Promise<void>((resolve, reject) => {
+                const child = spawn(
+                    rPath,
+                    ['--vanilla', '--slave', `--file=${path.join(resources, 'install_sess.R')}`],
+                    {
+                        stdio: ['ignore', 'pipe', 'pipe'],
+                        env: {
+                            ...process.env,
+                            VSCODE_R_SESS_PKG_PATH: packagePath,
+                            VSCODE_R_SESS_LIBRARY: library,
+                            VSCODE_R_SESS_INTERACTIVE: '1',
+                            VSCODE_R_SESS_OPTIONS: saved ? optionsFile : '',
+                        },
                     },
-                },
-            );
-            child.stdout.on('data', (data: Buffer) => log(data.toString()));
-            child.stderr.on('data', (data: Buffer) => log(data.toString()));
-            child.on('error', reject);
-            child.on('exit', (code) =>
-                code === 0
-                    ? resolve()
-                    : reject(
-                          new Error(
-                              'Could not install the private sess runtime from the bundled package. See R Interactive output for details.',
+                );
+                for (const input of [child.stdout, child.stderr]) {
+                    // Whole lines, so that a URL is never split.
+                    createInterface({ input }).on('line', (line) =>
+                        log(`${hideUrlCredentials(line)}\n`),
+                    );
+                }
+                child.on('error', reject);
+                child.on('close', (code) =>
+                    code === 0
+                        ? resolve()
+                        : reject(
+                              new Error(
+                                  'Could not install the private sess runtime from the bundled package. See R Interactive output for details.',
+                              ),
                           ),
-                      ),
-            );
-        });
+                );
+            });
+        } finally {
+            try {
+                fs.rmSync(temporary, { recursive: true, force: true });
+            } catch {
+                // On Windows, R can still hold its working directory after a timeout.
+            }
+        }
         fs.writeFileSync(path.join(runtime, 'ready'), version.stdout, { mode: 0o600 });
         return { library, resources };
     } finally {

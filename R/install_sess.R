@@ -15,6 +15,11 @@ local({
   } else {
     Sys.getenv("VSCODE_R_SESS_REPO", unset = "")
   }
+  # The repository options of a normal R startup, which --vanilla skips.
+  options_file <- Sys.getenv("VSCODE_R_SESS_OPTIONS", unset = "")
+  if (nzchar(options_file)) {
+    options(readRDS(options_file))
+  }
   library_arg <- if (length(args) >= 3L) args[3L] else ""
 
   if (!file.exists(file.path(pkg_path, "DESCRIPTION"))) {
