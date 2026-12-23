@@ -42,11 +42,11 @@ async function saveStartupOptions(
 
 /**
  * Repository URLs can contain credentials, which R prints when it downloads a package. R also
- * truncates long warnings, so hide a host that is followed by a space instead of a path as well:
- * it can be the start of credentials whose "@" was cut off.
+ * truncates long warnings, and its output can end within a line, so hide a host that is not
+ * followed by a path as well: it can be the start of credentials whose "@" was cut off.
  */
 function hideUrlCredentials(text: string): string {
-    return text.replace(/:\/\/(?:[^\s/]*@|[^\s/]+(?=\s))/g, (match) =>
+    return text.replace(/:\/\/(?:[^\s/]*@|[^\s/]+(?=\s|$))/g, (match) =>
         match.endsWith('@') ? '://***@' : '://***',
     );
 }

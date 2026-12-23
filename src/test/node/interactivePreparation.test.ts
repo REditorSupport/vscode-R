@@ -40,8 +40,9 @@ suite('Interactive sess installer repositories', function () {
 sess_install_dependencies <- function(packages, library, repos) {
     cat(paste0("repository ", names(repos), "=", repos, "\\n"), sep = "")
     cat("agent ", getOption("HTTPUserAgent"), "\\n", sep = "")
-    # R cuts long warnings, here before the end of the credentials.
+    # R cuts long warnings, and output can stop anywhere, here within the credentials.
     cat("cannot open URL https://user:secret [... truncated]\\n")
+    cat("cannot open URL https://user:secret\\n")
     stop("reported repositories")
 }
 `,
@@ -49,7 +50,7 @@ sess_install_dependencies <- function(packages, library, repos) {
         siteProfile = path.join(root, 'Rprofile.site');
         fs.writeFileSync(
             siteProfile,
-            'options(repos = c(P3M = "https://user:secret@p.invalid", CRAN = "https://c.invalid"))\n',
+            'options(repos = c(P3M = "https://user:secret@p.invalid/cran", CRAN = "https://c.invalid/cran"))\n',
         );
         const home = path.join(root, 'home');
         const project = path.join(root, 'project');
@@ -97,17 +98,17 @@ sess_install_dependencies <- function(packages, library, repos) {
     test('uses the site and user startup files but not the project', async () => {
         const output = await report();
         assert.deepStrictEqual(reported(output), [
-            'repository P3M=https://***@p.invalid',
-            'repository CRAN=https://c.invalid',
+            'repository P3M=https://***@p.invalid/cran',
+            'repository CRAN=https://c.invalid/cran',
             'agent user-profile-agent',
         ]);
         assert.ok(!output.includes('secret'));
     });
 
     test('an explicit repository takes precedence', async () => {
-        process.env.VSCODE_R_SESS_REPO = 'https://explicit.invalid';
+        process.env.VSCODE_R_SESS_REPO = 'https://explicit.invalid/cran';
         assert.deepStrictEqual(reported(await report()), [
-            'repository =https://explicit.invalid',
+            'repository =https://explicit.invalid/cran',
             'agent user-profile-agent',
         ]);
     });
