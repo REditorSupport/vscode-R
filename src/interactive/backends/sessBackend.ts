@@ -193,7 +193,7 @@ export class SessBackend implements SessionBackend {
                     base::writeLines(base::c(
                         line("pid", base::Sys.getpid()), line("rHome", base::R.home()),
                         line("libraries", base::.libPaths()), line("repos", base::Filter(base::Negate(base::is.na), base::unname(base::getOption("repos")))),
-                        line("packageType", base::getOption("pkgType")),
+                        line("packageType", base::getOption("pkgType")), line("userAgent", base::getOption("HTTPUserAgent")),
                         line("runtime", base::paste0(base::R.version$platform, "|", base::R.version$major, ".", base::strsplit(base::R.version$minor, ".", fixed=TRUE)[[1L]][1L]))
                     ), ${rString(offer.environmentFile)}, useBytes=TRUE)
                 };

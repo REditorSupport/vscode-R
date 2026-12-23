@@ -52,6 +52,10 @@ for (key in c("libraries", "packageType")) {
 # Use the session's repositories as they are: tool_library_plan() declines
 # to offer an installation, and says how to configure one, when none is usable.
 options(repos = environment$repos, pkgType = environment$packageType[[1L]], timeout = 30)
+# Package Manager serves Linux binaries only to a user agent that identifies R and the platform.
+if (!is.null(environment$userAgent)) {
+  options(HTTPUserAgent = environment$userAgent[[1L]])
+}
 tool <- new.env()
 sys.source(library_helper, envir = tool)
 if (identical(action, "plan")) {
