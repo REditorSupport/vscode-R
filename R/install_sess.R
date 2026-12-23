@@ -18,7 +18,13 @@ local({
   # The repository options of a normal R startup, which --vanilla skips.
   options_file <- Sys.getenv("VSCODE_R_SESS_OPTIONS", unset = "")
   if (nzchar(options_file)) {
-    options(readRDS(options_file))
+    startup_options <- tryCatch(readRDS(options_file), error = function(e) NULL)
+    unlink(options_file) # Repository URLs can contain credentials.
+    if (is.list(startup_options)) {
+      options(startup_options)
+    } else {
+      message("Could not read the R startup options. Using the default repositories of R.")
+    }
   }
   library_arg <- if (length(args) >= 3L) args[3L] else ""
 

@@ -6,7 +6,14 @@ import { installSessRuntime } from '../../interactive/backends/sessPreparation';
 
 suite('Interactive sess installer repositories', function () {
     this.timeout(60000);
-    const changed = ['R_PROFILE', 'R_PROFILE_USER', 'HOME', 'R_USER', 'VSCODE_R_SESS_REPO'];
+    const changed = [
+        'R_PROFILE',
+        'R_PROFILE_USER',
+        'R_ENVIRON_USER',
+        'HOME',
+        'R_USER',
+        'VSCODE_R_SESS_REPO',
+    ];
     const previousDirectory = process.cwd();
     const previous = new Map(changed.map((name) => [name, process.env[name]]));
     let root: string;
@@ -33,6 +40,8 @@ suite('Interactive sess installer repositories', function () {
 sess_install_dependencies <- function(packages, library, repos) {
     cat(paste0("repository ", names(repos), "=", repos, "\\n"), sep = "")
     cat("agent ", getOption("HTTPUserAgent"), "\\n", sep = "")
+    # R cuts long warnings, here before the end of the credentials.
+    cat("cannot open URL https://user:secret [... truncated]\\n")
     stop("reported repositories")
 }
 `,
@@ -55,6 +64,7 @@ sess_install_dependencies <- function(packages, library, repos) {
             'options(repos = c(project = "https://project.invalid"))\n',
         );
         delete process.env.R_PROFILE_USER;
+        delete process.env.R_ENVIRON_USER;
         delete process.env.VSCODE_R_SESS_REPO;
         Object.assign(process.env, { R_PROFILE: siteProfile, HOME: home, R_USER: home });
         process.chdir(project);

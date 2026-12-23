@@ -13,9 +13,9 @@ const STARTUP_OPTIONS_TIMEOUT_MS = 30000;
 
 /**
  * Save the repository options that R sets at startup to `file`, for the --vanilla installer.
- * R runs in `directory`, which has no .Rprofile or .Renviron. It therefore reads the site and
- * user startup files but no project code: the runtime is shared between projects, and the working
- * directory of an adopted session need not be trusted.
+ * R runs in `directory`, which has no .Rprofile or .Renviron, so it does not discover those of a
+ * project: the runtime is shared between projects, and the working directory of an adopted session
+ * need not be trusted. Startup files named by environment variables follow the usual rules of R.
  */
 async function saveStartupOptions(
     rPath: string,
@@ -40,9 +40,15 @@ async function saveStartupOptions(
     return completed && fs.existsSync(file);
 }
 
-/** Repository URLs can contain credentials, which R prints when it downloads a package. */
+/**
+ * Repository URLs can contain credentials, which R prints when it downloads a package. R also
+ * truncates long warnings, so hide a host that is followed by a space instead of a path as well:
+ * it can be the start of credentials whose "@" was cut off.
+ */
 function hideUrlCredentials(text: string): string {
-    return text.replace(/(:\/\/)[^\s/@]+@/g, '$1***@');
+    return text.replace(/:\/\/(?:[^\s/]*@|[^\s/]+(?=\s))/g, (match) =>
+        match.endsWith('@') ? '://***@' : '://***',
+    );
 }
 
 export async function installSessRuntime(

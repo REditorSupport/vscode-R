@@ -45,11 +45,13 @@ The extension installs its bundled pure R sess into a private, content-addressed
 
 That private library is used only to load the bridge; it is not added to your session's `.libPaths()` or `R_LIBS`. Package installation follows ordinary R behavior: `install.packages()` defaults to the first library in `.libPaths()`, usually your user library. Startup files can customize that order, and an explicit `lib=` still takes precedence. The extension does not force a user-library destination over a project library.
 
-The installer uses the `repos` and `HTTPUserAgent` options that R sets when it starts outside a project. Repositories set in `Rprofile.site` or your own `.Rprofile` are used, but those set in a project's `.Rprofile`, by renv, or later in the session are not, because the private library is shared between projects. Other settings from startup files, such as proxies, do not reach the installer; set them in the environment of the extension host. To see the repositories, run this with the same R installation in a directory without an `.Rprofile`:
+To choose the repositories, vscode-R starts R once in an empty directory without an interactive session and passes only its `repos` and `HTTPUserAgent` options to the installer. Repositories set in `Rprofile.site` or in the `.Rprofile` of your home directory are therefore used. The private library is shared between projects, so a project's `.Rprofile`, its renv lockfile, and changes made later in a session are not considered. If R cannot start this way within 30 seconds, the installer uses R's default repositories, which can include the public CRAN mirror. To see the repositories, run this in an empty directory with the same R installation:
 
 ```sh
 R --slave -e 'print(getOption("repos"))'
 ```
+
+Other settings from startup files, such as proxies, do not reach the installer; set them in the environment of the extension host. Changing the repositories does not reinstall packages that are already in the private library.
 
 The `jgd` backend uses the R installation and library paths reported by arf for package discovery and font metrics. You can install `jgd` and `systemfonts` in a personal library configured through `.Renviron` or `.Rprofile` on the R host.
 
