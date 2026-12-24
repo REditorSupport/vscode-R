@@ -99,15 +99,20 @@ The suite opens virtual and unsaved documents, runs editor commands, transfers f
 
 ### Releasing the webR language service
 
-The VSIX bundles `src/webr/resources/languageserver.tgz`, a complete R package
-for webR 0.6.1 / R 4.6.0. The package exports `languageserver::run_embedded()`
-and includes the matching compiled parser. Record the upstream Git commit in
-`sourceRevision` and the archive SHA-256 in `src/webr/packages.json`. Desktop
-and browser extension hosts verify the bundled bytes before starting the server.
+The [languageserver build](https://github.com/REditorSupport/languageserver/tree/master/.github/webr)
+publishes the installed R package with `languageserver::run_embedded()` and its
+compiled parser. Choose a build from the [release manifest](https://reditorsupport.github.io/languageserver/webr/releases.json)
+that matches the pinned webR and R versions.
+In `src/webr/packages.json`, update the `languageserver` entry with its Git
+commit (`sourceRevision`), archive SHA-256 (`sha256`) and GitHub Pages `url`.
+The filename is `<sha256>.tgz`. Keep older URLs available for existing clients.
 
-The [rebuild instructions](scripts/webr-languageserver/README.md) cover the
-compiler, package assembly and verification. After updating the archive, run
-the open-document activation tests above.
+Before merging a new pin, verify the published archive from an empty cache
+on desktop and in the browser using the tests above. Check the package and
+the live URL with `node .github/scripts/verify-vsix.js path/to/extension.vsix --live`.
+Draft PRs run the offline checks. When a PR changes the package manifest
+and is ready for review, CI also checks the download, checksum and cross-origin
+response header. Main and release builds always run that live check.
 
 ## Testing R Interactive
 

@@ -6,7 +6,7 @@ const path = require('node:path');
 const { createRequire } = require('node:module');
 const { test } = require('node:test');
 const { prepareBundledSess } = require('./prepare-sess');
-const { verifySessVsix } = require('../.github/scripts/verify-sess-vsix');
+const { verifyVsix, verifyWebRPin } = require('../.github/scripts/verify-vsix');
 const { ZipFile } = createRequire(require.resolve('@vscode/vsce/package.json'))('yazl');
 
 const root = path.join(__dirname, '..');
@@ -144,17 +144,20 @@ test('failed bootstrap leaves no stale stamp, including dirty sources', t => {
     assert.throws(() => prepareBundledSess(directory));
 });
 
-test('VSIX verification accepts the matching stamp and rejects invalid packaged metadata', async t => {
+test('VSIX verification checks the sess stamp and rejects a bundled languageserver', async t => {
     const { directory, bundledDescriptionPath } = fixture(t);
     const revision = prepareBundledSess(directory);
     const description = fs.readFileSync(bundledDescriptionPath, 'utf8');
     const vsix = path.join(directory, 'test.vsix');
-    async function writeVsix(content) {
+    async function writeVsix(content, includeServer = false) {
         const zip = new ZipFile();
         if (content !== undefined) {
             zip.addBuffer(Buffer.from(content), 'extension/dist/resources/sess/DESCRIPTION');
         } else {
             zip.addBuffer(Buffer.from('{}'), 'extension/package.json');
+        }
+        if (includeServer) {
+            zip.addBuffer(Buffer.from('archive'), 'extension/src/webr/resources/languageserver.tgz');
         }
         const output = fs.createWriteStream(vsix);
         const finished = new Promise((resolve, reject) => {
@@ -167,11 +170,27 @@ test('VSIX verification accepts the matching stamp and rejects invalid packaged 
         await finished;
     }
     await writeVsix(description);
-    await verifySessVsix(vsix, directory);
+    await verifyVsix(vsix, directory);
+    await writeVsix(description, true);
+    await assert.rejects(verifyVsix(vsix, directory), /languageserver/);
     await writeVsix(description.replace(revision, 'git-tree:' + 'a'.repeat(40)));
-    await assert.rejects(verifySessVsix(vsix, directory), /must match/);
+    await assert.rejects(verifyVsix(vsix, directory), /must match/);
     await writeVsix(description.replace(revision, '@VSCODE_R_SESS_SOURCE_REVISION@'));
-    await assert.rejects(verifySessVsix(vsix, directory), /must match/);
+    await assert.rejects(verifyVsix(vsix, directory), /must match/);
     await writeVsix(undefined);
-    await assert.rejects(verifySessVsix(vsix, directory), /missing/);
+    await assert.rejects(verifyVsix(vsix, directory), /missing/);
+});
+
+test('the webR pin requires a matching URL and a readable, intact archive', async () => {
+    const sha256 = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
+    const entry = {
+        name: 'languageserver', sourceRevision: 'a'.repeat(40), sha256,
+        url: `https://reditorsupport.github.io/languageserver/webr/${sha256}.tgz`
+    };
+    const headers = { 'Access-Control-Allow-Origin': '*' };
+    await verifyWebRPin([entry], async () => new Response('abc', { headers }));
+    await assert.rejects(verifyWebRPin([{ ...entry, url: entry.url + '.old' }]), /URL/);
+    await assert.rejects(verifyWebRPin([entry], async () => new Response('abc', { status: 404 })), /404/);
+    await assert.rejects(verifyWebRPin([entry], async () => new Response('abc')), /CORS/);
+    await assert.rejects(verifyWebRPin([entry], async () => new Response('wrong', { headers })), /checksum/);
 });

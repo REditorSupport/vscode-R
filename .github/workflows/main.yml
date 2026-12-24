@@ -31,8 +31,9 @@ on:
       - '.github/workflows/main.yml'
       - '.github/scripts/extension-version.js'
       - '.github/scripts/extension-version.test.js'
-      - '.github/scripts/verify-sess-vsix.js'
+      - '.github/scripts/verify-vsix.js'
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     branches:
       - main
     paths: *extension-paths
@@ -145,6 +146,9 @@ jobs:
       VSIX_FILE: vscode-R.vsix
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Compare the PR merge commit with its first parent for pin updates.
+          fetch-depth: 2
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -164,8 +168,16 @@ jobs:
       - name: Package extension
         if: ${{ !inputs.prerelease-date }}
         run: pnpm exec vsce package --no-dependencies -o $VSIX_FILE
-      - name: Verify packaged sess identity
-        run: node .github/scripts/verify-sess-vsix.js
+      - name: Verify packaged sess and webR languageserver pin
+        env:
+          DRAFT: ${{ github.event.pull_request.draft }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" != pull_request ]] ||
+             { [[ "$DRAFT" == false ]] && ! git diff --quiet HEAD^1 HEAD -- src/webr/packages.json; }; then
+            node .github/scripts/verify-vsix.js --live
+          else
+            node .github/scripts/verify-vsix.js
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ env.VSIX_FILE }}

@@ -1,10 +1,8 @@
-interface AssetIdentity {
+export interface WebRAsset {
     name: string;
+    url: string;
     sha256: string;
 }
-
-type RemoteAsset = AssetIdentity & { url: string };
-export type WebRAsset = RemoteAsset | (AssetIdentity & { bundledPath: string });
 
 export type LoadWebRAsset = (
     asset: WebRAsset,
@@ -20,7 +18,7 @@ export async function hasExpectedDigest(
 }
 
 export async function downloadWebRAsset(
-    asset: RemoteAsset,
+    asset: WebRAsset,
     signal?: AbortSignal,
 ): Promise<Uint8Array<ArrayBuffer>> {
     const response = await fetch(asset.url, { signal });
