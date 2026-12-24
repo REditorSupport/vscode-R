@@ -406,43 +406,22 @@ export class RHelp implements api.HelpPanel, vscode.WebviewPanelSerializer<strin
 
     // quickly open help for selection
     public async openHelpForSelection(preserveFocus: boolean = false): Promise<boolean> {
-        // only use if we failed to show help page:
-        let errMsg = '';
-
         const editor = vscode.window.activeTextEditor;
-        if (editor) {
-            // the text to show help for:
-            let txt = '';
-            if (editor.selection.isEmpty) {
-                // no text selected -> find word at current cursor position
-                // use regex including ":" to capture package/namespace (e.g. base::print)
-                const re = /([a-zA-Z0-9._:])+/;
-                const range = editor.document.getWordRangeAtPosition(editor.selection.start, re);
-                // check if the cursor is at a word (else: whitespace -> ignore)
-                if (range) {
-                    txt = editor.document.getText(range);
-                }
-            } else {
-                // use selected text
-                txt = editor.document.getText(editor.selection);
-            }
-            txt = txt.trim();
-            if (txt) {
-                const success = await this.openHelpByAlias(txt, preserveFocus);
-                if (!success) {
-                    errMsg = `Failed to open help for "${txt}"!`;
-                }
-            } else {
-                errMsg = 'Cannot show help: No valid text selected!';
-            }
-        } else {
-            errMsg = 'No editor active!';
-        }
-        if (errMsg) {
-            void vscode.window.showErrorMessage(errMsg);
+        if (!editor) {
+            void vscode.window.showErrorMessage('No editor active!');
             return false;
         }
-        return true;
+
+        // Include namespace qualifiers such as base::print in the word under the cursor.
+        const range = editor.selection.isEmpty
+            ? editor.document.getWordRangeAtPosition(editor.selection.start, /[a-zA-Z0-9._:]+/)
+            : editor.selection;
+        const token = range && editor.document.getText(range).trim();
+        if (!token) {
+            void vscode.window.showErrorMessage('Cannot show help: No valid text selected!');
+            return false;
+        }
+        return this.openHelpByAlias(token, preserveFocus);
     }
 
     // quickly open help page by alias
@@ -451,23 +430,21 @@ export class RHelp implements api.HelpPanel, vscode.WebviewPanelSerializer<strin
         preserveFocus: boolean = false,
     ): Promise<boolean> {
         const matchingAliases = await this.getMatchingAliases(token);
-
-        let pickedAlias: Alias | undefined;
-        if (!matchingAliases?.length) {
+        if (matchingAliases === undefined) {
+            // The alias provider already reported the load failure.
             return false;
-        } else if (matchingAliases.length === 1) {
-            pickedAlias = matchingAliases[0];
-        } else {
-            pickedAlias = await this.pickAlias(matchingAliases);
-            if (!pickedAlias) {
-                // aborted by user -> return successful
-                return true;
-            }
         }
-        if (pickedAlias) {
-            return await this.showHelpForAlias(pickedAlias, preserveFocus);
+        if (matchingAliases.length === 0) {
+            void vscode.window.showErrorMessage(`Failed to open help for "${token}"!`);
+            return false;
         }
-        return false;
+
+        const alias =
+            matchingAliases.length === 1
+                ? matchingAliases[0]
+                : await this.pickAlias(matchingAliases);
+        // Cancelling the picker is a successful interaction.
+        return alias ? this.showHelpForAlias(alias, preserveFocus) : true;
     }
 
     public async getMatchingAliases(token: string): Promise<Alias[] | undefined> {

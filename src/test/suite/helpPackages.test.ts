@@ -41,35 +41,94 @@ function manager(
     });
 }
 
-suite('Help package state and index requests', () => {
-    test('a missing R executable reports one actionable error instead of opening the topic picker', async () => {
-        const sandbox = sinon.createSandbox();
-        let help: RHelp | undefined;
-        try {
-            mockExtensionContext(path.resolve(__dirname, '../../..'), sandbox);
-            sandbox.stub(vscode.commands, 'registerCommand');
-            sandbox.stub(vscode.window, 'createTreeView');
+suite('R Help topic lookup', () => {
+    let sandbox: sinon.SinonSandbox;
+    let help: RHelp;
+
+    setup(() => {
+        sandbox = sinon.createSandbox();
+        mockExtensionContext(path.resolve(__dirname, '../../..'), sandbox);
+        sandbox.stub(vscode.commands, 'registerCommand');
+        sandbox.stub(vscode.window, 'createTreeView');
+        help = new RHelp({
+            rPath: path.join(__dirname, 'missing-R'),
+            rScriptFile: 'getAliases.R',
+            persistentState: jsonState(),
+            webviewScriptPath: '',
+            webviewStylePath: '',
+            rdToHtmlScriptFile: '',
+            indexTemplatePath: '',
+        });
+        sandbox.stub(help, 'watchPackageChanges');
+    });
+
+    teardown(() => {
+        help.dispose();
+        sandbox.restore();
+    });
+
+    function selectTopic() {
+        sandbox.stub(vscode.window, 'activeTextEditor').value({
+            selection: new vscode.Selection(0, 0, 0, 5),
+            document: { getText: () => 'print' },
+        });
+    }
+
+    for (const lookup of ['searchHelpByAlias', 'openHelpForSelection'] as const) {
+        test(`${lookup} reports a missing R executable once without opening the picker`, async () => {
+            selectTopic();
             const error = sandbox.stub(vscode.window, 'showErrorMessage');
             const pick = sandbox.stub(vscode.window, 'showQuickPick');
-            help = new RHelp({
-                rPath: path.join(__dirname, 'missing-R'),
-                rScriptFile: 'getAliases.R',
-                persistentState: jsonState(),
-                webviewScriptPath: '',
-                webviewStylePath: '',
-                rdToHtmlScriptFile: '',
-                indexTemplatePath: '',
-            });
-            assert.strictEqual(await help.searchHelpByAlias(), false);
+            assert.strictEqual(await help[lookup](), false);
             sinon.assert.notCalled(pick);
             sinon.assert.calledOnce(error);
             assert.match(error.firstCall.args[0], /r\.executablePath/);
-        } finally {
-            help?.dispose();
-            sandbox.restore();
-        }
+        });
+    }
+
+    test('a successful lookup with no matches reports the selected topic', async () => {
+        selectTopic();
+        sandbox.stub(help.aliasProvider, 'getAllAliases').resolves([]);
+        const error = sandbox.stub(vscode.window, 'showErrorMessage');
+        assert.strictEqual(await help.openHelpForSelection(), false);
+        sinon.assert.calledOnce(error);
+        assert.match(error.firstCall.args[0], /"print"/);
     });
 
+    test('a missing help page reports only the path of the matching topic', async () => {
+        selectTopic();
+        sandbox
+            .stub(help.aliasProvider, 'getAllAliases')
+            .resolves([{ alias: 'print', name: 'print', package: 'base' }]);
+        sandbox.stub(help, 'getHelpFileForPath').resolves(undefined);
+        const error = sandbox.stub(vscode.window, 'showErrorMessage');
+        assert.strictEqual(await help.openHelpForSelection(), false);
+        sinon.assert.calledOnce(error);
+        assert.match(error.firstCall.args[0], /\/library\/base\/html\/print\.html/);
+    });
+
+    test('a qualified word under the cursor opens the matching package and preserves focus', async () => {
+        const document = await vscode.workspace.openTextDocument({
+            language: 'r',
+            content: 'base::print(x)',
+        });
+        sandbox.stub(vscode.window, 'activeTextEditor').value({
+            document,
+            selection: new vscode.Selection(0, 8, 0, 8),
+        });
+        sandbox.stub(help.aliasProvider, 'getAllAliases').resolves([
+            { alias: 'print', name: 'print', package: 'base' },
+            { alias: 'print', name: 'print', package: 'other' },
+        ]);
+        const show = sandbox.stub(help, 'showHelpForPath').resolves(true);
+        const pick = sandbox.stub(vscode.window, 'showQuickPick');
+        assert.strictEqual(await help.openHelpForSelection(true), true);
+        sinon.assert.notCalled(pick);
+        sinon.assert.calledOnceWithExactly(show, '/library/base/html/print.html', undefined, true);
+    });
+});
+
+suite('Help package state and index requests', () => {
     test('favorites survive JSON persistence and can be removed after reloading', () => {
         const state = jsonState();
         const first = manager(state, () => Promise.resolve(undefined));
