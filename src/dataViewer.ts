@@ -80,7 +80,6 @@ export function getDataViewerScript(): string {
     let viewerSchema;
     let viewerFloatingFilters = false;
     let viewerInitialState;
-    let viewerDefaultPageSize;
     let viewerSizingMode = 'fit';
     // Arrow views call a missing value null, as Arrow does.
     let viewerMissingText = 'NA';
@@ -99,6 +98,8 @@ export function getDataViewerScript(): string {
         const text = document.createElement('span');
         text.className = 'dataview-drill-text';
         text.textContent = params.value;
+        // AG Grid cannot measure truncation inside a custom renderer.
+        params.setTooltip(text.textContent, () => text.scrollWidth > text.clientWidth);
         const button = document.createElement('button');
         button.type = 'button';
         button.className = 'dataview-drill-open';
@@ -180,6 +181,8 @@ export function getDataViewerScript(): string {
                 column.cellDataType = 'boolean';
                 column.filterParams = {
                     buttons: ['reset', 'apply'],
+                    // The boolean type supplies a debounce, which conflicts with Apply.
+                    debounceMs: null,
                     // Keep AG Grid's boolean choices and include R's NA (null).
                     filterOptions: [
                         'empty',
@@ -288,11 +291,12 @@ export function getDataViewerScript(): string {
     }
 
     function getViewerGridOptions(pageSize) {
-        viewerDefaultPageSize = pageSize > 0 ? pageSize : 500;
+        const viewerDefaultPageSize = pageSize > 0 ? pageSize : 500;
         const restoredPageSize = viewerInitialState?.pagination?.pageSize;
         return {
             theme: getAgTheme(),
             initialState: viewerInitialState,
+            enableFilterHandlers: true,
             // Updating defaultColDef for floating filters rebuilds the columns.
             // Keep the user's order until they explicitly reset the view.
             maintainColumnOrder: true,
@@ -301,9 +305,7 @@ export function getDataViewerScript(): string {
                 floatingFilter: viewerFloatingFilters,
                 initialWidth: 100, minWidth: 50,
                 initialFlex: viewerSizingMode === 'fit' ? 1 : 0,
-                filterParams: { buttons: ['reset', 'apply'] },
-                // v36.2's tooltip API displays the complete formatted cell value.
-                tooltip: true
+                filterParams: { buttons: ['reset', 'apply'] }
             },
             // Flex owns fit-width sizing. Content sizing is an explicit toolbar
             // action so scrolling or resizing cannot replace the fitted widths.
@@ -314,6 +316,9 @@ export function getDataViewerScript(): string {
             ].filter(size => Number.isInteger(size) && size > 0))].sort((a, b) => a - b),
             enableCellTextSelection: true,
             ensureDomOrder: true,
+            tooltipShowMode: 'auto',
+            tooltipTrigger: 'hoverOrFocus',
+            enableControlTooltips: true,
             tooltipShowDelay: 300,
             onStateUpdated: saveViewerState
         };
@@ -374,7 +379,10 @@ export function getDataViewerScript(): string {
         document.querySelector('#viewerAutoSize').addEventListener('click', () => setViewerSizingMode('content'));
         document.querySelector('#viewerFit').addEventListener('click', () => setViewerSizingMode('fit'));
         document.querySelector('#viewerReset').addEventListener('click', () => {
-            gridApi.setFilterModel(null);
+            // Reset filters and pagination together. Reassigning the unchanged
+            // page-size option leaves a restored or user-selected size in effect.
+            gridApi.setState({});
+            // setState keeps column order and widths when they are omitted.
             gridApi.resetColumnState();
             const rowNameColumn = gridApi.getColumn('0');
             if (rowNameColumn) {
@@ -384,8 +392,6 @@ export function getDataViewerScript(): string {
                     colId: '0', flex: null, width: rowNameColumn.getColDef().initialWidth
                 }] });
             }
-            gridApi.setGridOption('paginationPageSize', viewerDefaultPageSize);
-            gridApi.paginationGoToFirstPage();
             setFloatingFilters(false);
             setViewerSizingMode('fit');
         });

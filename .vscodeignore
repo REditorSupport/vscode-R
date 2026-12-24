@@ -22,5 +22,6 @@
 !dist/resources/codicon.ttf
 !dist/resources/LICENSE
 !dist/resources/LICENSE-CODE
+!dist/resources/ag-grid-community-LICENSE.txt
 !dist/resources/webr-LICENSE.md
 !src/webr/resources/languageserver.tgz

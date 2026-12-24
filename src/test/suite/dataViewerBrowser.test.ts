@@ -5,6 +5,7 @@ import * as vscode from 'vscode';
 import { gridColumnDefs, JdvDescriptor, JsonObject, parseDescriptor } from '../../jdvAdapter';
 import { fetchGridPage } from '../../jdvGrid';
 import * as session from '../../session';
+import * as util from '../../util';
 import { mockExtensionContext } from '../common/mockvscode';
 
 // Three rows: the logical column holds TRUE, FALSE and NA, and the display-only
@@ -93,19 +94,23 @@ interface ViewerReport {
     settled: boolean;
 }
 
-interface PageRequest {
-    filterModel?: Record<string, { type?: string }>;
+interface ResetReport {
+    before: JsonObject;
+    after: JsonObject;
+    resetId: number;
 }
 
-/**
- * Drives the column filter through the DOM of the Data Viewer page: open the
- * filter from the header, choose the option in the condition-type picker, press
- * Apply, and report the rows the grid shows.
- */
-function filterScript(colId: string, option: string, expected: string[]): string {
+interface PageRequest {
+    requestId: number;
+    filterModel?: Record<string, { type?: string }>;
+    sortModel: unknown;
+    /** Parameters sent to jdv after translating the webview request. */
+    params: JsonObject;
+}
+
+function viewerScript(action: string): string {
     return `<script>
 (() => {
-    const config = ${JSON.stringify({ colId, option, expected })};
     const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     async function until(what, check, timeout = 10000, soft = false) {
         const deadline = Date.now() + timeout;
@@ -146,7 +151,23 @@ function filterScript(colId: string, option: string, expected: string[]): string
 
     async function run() {
         await until('the unfiltered rows', () =>
-            activeFetches === 0 && renderedLabels().length === 3);
+            gridApi && activeFetches === 0 &&
+            renderedLabels().length === Math.min(3, gridApi.paginationGetPageSize()));
+        ${action}
+    }
+
+    run().then(
+        (report) => vscode.postMessage({ type: 'viewer-report', report }),
+        (error) => vscode.postMessage({ type: 'viewer-error', error: String(error && error.stack || error) })
+    );
+})();
+</script>`;
+}
+
+/** Open a header filter, choose an operator, apply it and report the rendered rows. */
+function filterScript(colId: string, option: string, expected: string[]): string {
+    return viewerScript(`
+        const config = ${JSON.stringify({ colId, option, expected })};
         const header = await until('the column header', () =>
             document.querySelector('#myGrid .ag-header-cell[col-id="' + config.colId + '"]'));
         const filterButton = header.querySelector('.ag-header-cell-filter-button');
@@ -182,17 +203,10 @@ function filterScript(colId: string, option: string, expected: string[]): string
             !document.querySelector('#myGrid .ag-row-loading') &&
             renderedLabels().join('\\n') === config.expected.join('\\n'), 8000, true));
         return { initial, options, labels: renderedLabels(), filteredRows, settled };
-    }
-
-    run().then(
-        (report) => vscode.postMessage({ type: 'filter-report', report }),
-        (error) => vscode.postMessage({ type: 'filter-error', error: String(error && error.stack || error) })
-    );
-})();
-</script>`;
+    `);
 }
 
-suite('Data viewer filters in a webview', () => {
+suite('Data viewer in a webview', () => {
     let sandbox: sinon.SinonSandbox;
     let panel: vscode.WebviewPanel | undefined;
 
@@ -212,8 +226,8 @@ suite('Data viewer filters in a webview', () => {
         sandbox.restore();
     });
 
-    /** Run the real viewer page, serving it jdv data, and filter one column through the DOM. */
-    async function applyFirstOption(colId: string, option: string, expected: string[]) {
+    /** Run the real viewer page, serving it jdv data. */
+    async function runInViewer<T = ViewerReport>(script: string) {
         const root = path.join(__dirname, '..', '..', '..');
         panel = vscode.window.createWebviewPanel(
             'dataview',
@@ -227,19 +241,18 @@ suite('Data viewer filters in a webview', () => {
         );
         const webview = panel.webview;
         const pageRequests: PageRequest[] = [];
-        const jdvFilters: (JsonObject | undefined)[] = [];
-        let finished!: (report: ViewerReport) => void;
+        let finished!: (report: T) => void;
         let failed!: (error: Error) => void;
-        const report = new Promise<ViewerReport>((resolve, reject) => {
+        const report = new Promise<T>((resolve, reject) => {
             finished = resolve;
             failed = reject;
         });
         webview.onDidReceiveMessage(async (message: JsonObject) => {
-            if (message.type === 'filter-report') {
-                finished(message.report as ViewerReport);
+            if (message.type === 'viewer-report') {
+                finished(message.report as T);
                 return;
             }
-            if (message.type === 'filter-error') {
+            if (message.type === 'viewer-error') {
                 failed(new Error(String(message.error)));
                 return;
             }
@@ -264,11 +277,14 @@ suite('Data viewer filters in a webview', () => {
                 if (message.action === 'init') {
                     await reply(true, { columns: gridColumnDefs(descriptor), totalRows: 3 });
                 } else if (message.action === 'page') {
-                    pageRequests.push(message as unknown as PageRequest);
-                    // The production conversion turns the AG Grid filter model into the jdv filter.
                     const result = await fetchGridPage(descriptor, message, (method, params) => {
                         assert.strictEqual(method, 'grid/rows');
-                        jdvFilters.push(params.filter as JsonObject | undefined);
+                        pageRequests.push({
+                            requestId: Number(message.requestId),
+                            filterModel: message.filterModel as PageRequest['filterModel'],
+                            sortModel: message.sortModel,
+                            params,
+                        });
                         return Promise.resolve(gridRows(params));
                     });
                     await reply(true, result);
@@ -284,24 +300,125 @@ suite('Data viewer filters in a webview', () => {
         const end = html.lastIndexOf('</body>');
         assert.ok(end >= 0, 'the viewer page ends with a body element');
         // Concatenation, not String.replace(), so "$" sequences in the script stay literal.
-        webview.html = html.slice(0, end) + filterScript(colId, option, expected) + html.slice(end);
+        webview.html = html.slice(0, end) + script + html.slice(end);
 
         let timer: NodeJS.Timeout | undefined;
         const timeout = new Promise<never>((_resolve, reject) => {
             timer = setTimeout(() => {
-                reject(new Error('The Data Viewer page did not report its filtered rows'));
+                reject(new Error('The Data Viewer page did not report its result'));
             }, 30000);
         });
         try {
-            return { report: await Promise.race([report, timeout]), pageRequests, jdvFilters };
+            return { report: await Promise.race([report, timeout]), pageRequests };
         } finally {
             clearTimeout(timer);
         }
     }
 
+    test('a focused column header exposes its R type even when the name fits', async function () {
+        this.timeout(45000);
+        const { report } = await runInViewer<string[]>(
+            viewerScript(`
+                // The test panel preserves editor focus. Send the focus event directly
+                // and read the accessible description before the visual tooltip opens.
+                const header = document.querySelector('#myGrid .ag-header-cell[col-id="1"]');
+                header.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+                const ids = header.getAttribute('aria-describedby') || '';
+                return ids.split(' ').map(id => document.getElementById(id)?.textContent);
+            `),
+        );
+        assert.ok(report.includes(gridColumnDefs(descriptor)[1].headerTooltip!));
+    });
+
+    test('Reset view restores columns and pagination and clears the query for later pages', async function () {
+        this.timeout(45000);
+        sandbox.stub(util, 'config').returns({
+            get: (key: string, fallback: unknown) =>
+                key === 'session.data.pageSize' ? 2 : fallback,
+        } as vscode.WorkspaceConfiguration);
+        const { report, pageRequests } = await runInViewer<ResetReport>(
+            viewerScript(`
+                const snapshot = () => {
+                    const columns = gridApi.getColumnState();
+                    return {
+                        page: gridApi.paginationGetCurrentPage(),
+                        pageSize: gridApi.paginationGetPageSize(),
+                        pinned: gridApi.getColumn('0').getPinned(),
+                        order: columns.map(c => c.colId),
+                        hidden: columns.filter(c => c.hide).map(c => c.colId),
+                        filter: gridApi.getFilterModel(),
+                        sort: (gridApi.getState().sort?.sortModel ?? [])
+                            .map(({ colId, sort }) => ({ colId, sort }))
+                    };
+                };
+                // TRUE and FALSE are already in descending order. Exclude the NA row.
+                gridApi.setGridOption('paginationPageSizeSelector', [1, 2]);
+                gridApi.setState({
+                    ...gridApi.getState(),
+                    pagination: { page: 0, pageSize: 1 },
+                    columnOrder: { orderedColIds: ['0', '2', '1'] },
+                    columnVisibility: { hiddenColIds: ['2'] },
+                    filter: { filterModel: { '1': { filterType: 'text', type: 'jdvNotNa' } } },
+                    sort: { sortModel: [{ colId: '1', sort: 'desc' }] }
+                });
+                await until('the filtered rows', () =>
+                    isFiltered && filteredRows === 2 && activeFetches === 0);
+                gridApi.paginationGoToPage(1);
+                await until('the second filtered page', () =>
+                    activeFetches === 0 && renderedLabels().join() === '2');
+
+                const before = snapshot();
+                const resetId = requestIdSeq;
+                document.querySelector('#viewerReset').click();
+                await until('the first reset page', () =>
+                    !isFiltered && activeFetches === 0 && renderedLabels().join() === '1,2');
+                const after = snapshot();
+
+                // Fetch another block to check that later requests also use the reset state.
+                gridApi.paginationGoToPage(1);
+                await until('the last row', () => activeFetches === 0 && renderedLabels().join() === '3');
+                return { before, after, resetId };
+            `),
+        );
+        assert.deepStrictEqual(report.before, {
+            page: 1,
+            pageSize: 1,
+            pinned: 'left',
+            order: ['0', '2', '1'],
+            hidden: ['2'],
+            filter: { '1': { filterType: 'text', type: 'jdvNotNa' } },
+            sort: [{ colId: '1', sort: 'desc' }],
+        });
+        assert.deepStrictEqual(report.after, {
+            page: 0,
+            pageSize: 2,
+            pinned: 'left',
+            order: ['0', '1', '2'],
+            hidden: [],
+            filter: {},
+            sort: [],
+        });
+
+        const before = pageRequests.filter((r) => r.requestId < report.resetId).at(-1);
+        assert.deepStrictEqual(before?.params.filter, { op: 'not', arg: { op: 'is_na', col: 0 } });
+        assert.deepStrictEqual(before?.params.sort, [{ col: 0, desc: true }]);
+        assert.deepStrictEqual(before?.params.cols, [0]);
+
+        // Restoring a hidden column can reload the same block more than once.
+        const after = pageRequests.filter((r) => r.requestId >= report.resetId);
+        assert.deepStrictEqual(new Set(after.map((r) => r.params.offset)), new Set([0, 2]));
+        for (const { filterModel, sortModel, params } of after) {
+            assert.deepStrictEqual(filterModel, {});
+            assert.deepStrictEqual(sortModel, []);
+            assert.strictEqual(params.filter, undefined);
+            assert.deepStrictEqual(params.sort, []);
+            assert.strictEqual(params.cols, undefined, 'all columns should be requested');
+        }
+    });
+
     test('applies TRUE chosen first on a logical column and shows only the TRUE row', async function () {
         this.timeout(45000);
-        const { report, pageRequests, jdvFilters } = await applyFirstOption('1', 'TRUE', ['1']);
+        const { report, pageRequests } = await runInViewer(filterScript('1', 'TRUE', ['1']));
 
         assert.notStrictEqual(
             report.initial,
@@ -314,7 +431,7 @@ suite('Data viewer filters in a webview', () => {
         );
         const filtered = pageRequests.find((request) => request.filterModel?.['1']);
         assert.strictEqual(filtered?.filterModel?.['1'].type, 'true');
-        assert.deepStrictEqual(jdvFilters.at(-1), { op: 'is_true', col: 0 });
+        assert.deepStrictEqual(filtered?.params.filter, { op: 'is_true', col: 0 });
         assert.strictEqual(report.settled, true, 'the filtered rows were rendered');
         assert.strictEqual(report.filteredRows, 1);
         assert.deepStrictEqual(report.labels, ['1']);
@@ -322,7 +439,7 @@ suite('Data viewer filters in a webview', () => {
 
     test('applies Is NA chosen first on a display-only column and shows only the NA row', async function () {
         this.timeout(45000);
-        const { report, pageRequests, jdvFilters } = await applyFirstOption('2', 'Is NA', ['2']);
+        const { report, pageRequests } = await runInViewer(filterScript('2', 'Is NA', ['2']));
 
         assert.notStrictEqual(
             report.initial,
@@ -331,7 +448,7 @@ suite('Data viewer filters in a webview', () => {
         );
         const filtered = pageRequests.find((request) => request.filterModel?.['2']);
         assert.strictEqual(filtered?.filterModel?.['2'].type, 'jdvIsNa');
-        assert.deepStrictEqual(jdvFilters.at(-1), { op: 'is_na', col: 1 });
+        assert.deepStrictEqual(filtered?.params.filter, { op: 'is_na', col: 1 });
         assert.strictEqual(report.settled, true, 'the filtered rows were rendered');
         assert.strictEqual(report.filteredRows, 1);
         assert.deepStrictEqual(report.labels, ['2']);
