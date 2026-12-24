@@ -94,8 +94,18 @@ interface ViewerReport {
     settled: boolean;
 }
 
+interface ResetReport {
+    before: JsonObject;
+    after: JsonObject;
+    resetId: number;
+}
+
 interface PageRequest {
+    requestId: number;
     filterModel?: Record<string, { type?: string }>;
+    sortModel: unknown;
+    /** Parameters sent to jdv after translating the webview request. */
+    params: JsonObject;
 }
 
 function viewerScript(action: string): string {
@@ -141,7 +151,8 @@ function viewerScript(action: string): string {
 
     async function run() {
         await until('the unfiltered rows', () =>
-            activeFetches === 0 && renderedLabels().length === 3);
+            gridApi && activeFetches === 0 &&
+            renderedLabels().length === Math.min(3, gridApi.paginationGetPageSize()));
         ${action}
     }
 
@@ -230,7 +241,6 @@ suite('Data viewer in a webview', () => {
         );
         const webview = panel.webview;
         const pageRequests: PageRequest[] = [];
-        const jdvFilters: (JsonObject | undefined)[] = [];
         let finished!: (report: T) => void;
         let failed!: (error: Error) => void;
         const report = new Promise<T>((resolve, reject) => {
@@ -267,11 +277,14 @@ suite('Data viewer in a webview', () => {
                 if (message.action === 'init') {
                     await reply(true, { columns: gridColumnDefs(descriptor), totalRows: 3 });
                 } else if (message.action === 'page') {
-                    pageRequests.push(message as unknown as PageRequest);
-                    // The production conversion turns the AG Grid filter model into the jdv filter.
                     const result = await fetchGridPage(descriptor, message, (method, params) => {
                         assert.strictEqual(method, 'grid/rows');
-                        jdvFilters.push(params.filter as JsonObject | undefined);
+                        pageRequests.push({
+                            requestId: Number(message.requestId),
+                            filterModel: message.filterModel as PageRequest['filterModel'],
+                            sortModel: message.sortModel,
+                            params,
+                        });
                         return Promise.resolve(gridRows(params));
                     });
                     await reply(true, result);
@@ -296,7 +309,7 @@ suite('Data viewer in a webview', () => {
             }, 30000);
         });
         try {
-            return { report: await Promise.race([report, timeout]), pageRequests, jdvFilters };
+            return { report: await Promise.race([report, timeout]), pageRequests };
         } finally {
             clearTimeout(timer);
         }
@@ -317,28 +330,95 @@ suite('Data viewer in a webview', () => {
         assert.ok(report.includes(gridColumnDefs(descriptor)[1].headerTooltip!));
     });
 
-    test('Reset view restores the configured page size and keeps row labels pinned', async function () {
+    test('Reset view restores columns and pagination and clears the query for later pages', async function () {
         this.timeout(45000);
         sandbox.stub(util, 'config').returns({
             get: (key: string, fallback: unknown) =>
-                key === 'session.data.pageSize' ? 20 : fallback,
+                key === 'session.data.pageSize' ? 2 : fallback,
         } as vscode.WorkspaceConfiguration);
-        const { report } = await runInViewer<{ before: number; after: number; pinned: string }>(
+        const { report, pageRequests } = await runInViewer<ResetReport>(
             viewerScript(`
-                gridApi.setState({ pagination: { page: 0, pageSize: 50 } });
-                const before = gridApi.paginationGetPageSize();
+                const snapshot = () => {
+                    const columns = gridApi.getColumnState();
+                    return {
+                        page: gridApi.paginationGetCurrentPage(),
+                        pageSize: gridApi.paginationGetPageSize(),
+                        pinned: gridApi.getColumn('0').getPinned(),
+                        order: columns.map(c => c.colId),
+                        hidden: columns.filter(c => c.hide).map(c => c.colId),
+                        filter: gridApi.getFilterModel(),
+                        sort: (gridApi.getState().sort?.sortModel ?? [])
+                            .map(({ colId, sort }) => ({ colId, sort }))
+                    };
+                };
+                // TRUE and FALSE are already in descending order. Exclude the NA row.
+                gridApi.setGridOption('paginationPageSizeSelector', [1, 2]);
+                gridApi.setState({
+                    ...gridApi.getState(),
+                    pagination: { page: 0, pageSize: 1 },
+                    columnOrder: { orderedColIds: ['0', '2', '1'] },
+                    columnVisibility: { hiddenColIds: ['2'] },
+                    filter: { filterModel: { '1': { filterType: 'text', type: 'jdvNotNa' } } },
+                    sort: { sortModel: [{ colId: '1', sort: 'desc' }] }
+                });
+                await until('the filtered rows', () =>
+                    isFiltered && filteredRows === 2 && activeFetches === 0);
+                gridApi.paginationGoToPage(1);
+                await until('the second filtered page', () =>
+                    activeFetches === 0 && renderedLabels().join() === '2');
+
+                const before = snapshot();
+                const resetId = requestIdSeq;
                 document.querySelector('#viewerReset').click();
-                return { before, after: gridApi.paginationGetPageSize(), pinned: gridApi.getColumn('0').getPinned() };
+                await until('the first reset page', () =>
+                    !isFiltered && activeFetches === 0 && renderedLabels().join() === '1,2');
+                const after = snapshot();
+
+                // Fetch another block to check that later requests also use the reset state.
+                gridApi.paginationGoToPage(1);
+                await until('the last row', () => activeFetches === 0 && renderedLabels().join() === '3');
+                return { before, after, resetId };
             `),
         );
-        assert.deepStrictEqual(report, { before: 50, after: 20, pinned: 'left' });
+        assert.deepStrictEqual(report.before, {
+            page: 1,
+            pageSize: 1,
+            pinned: 'left',
+            order: ['0', '2', '1'],
+            hidden: ['2'],
+            filter: { '1': { filterType: 'text', type: 'jdvNotNa' } },
+            sort: [{ colId: '1', sort: 'desc' }],
+        });
+        assert.deepStrictEqual(report.after, {
+            page: 0,
+            pageSize: 2,
+            pinned: 'left',
+            order: ['0', '1', '2'],
+            hidden: [],
+            filter: {},
+            sort: [],
+        });
+
+        const before = pageRequests.filter((r) => r.requestId < report.resetId).at(-1);
+        assert.deepStrictEqual(before?.params.filter, { op: 'not', arg: { op: 'is_na', col: 0 } });
+        assert.deepStrictEqual(before?.params.sort, [{ col: 0, desc: true }]);
+        assert.deepStrictEqual(before?.params.cols, [0]);
+
+        // Restoring a hidden column can reload the same block more than once.
+        const after = pageRequests.filter((r) => r.requestId >= report.resetId);
+        assert.deepStrictEqual(new Set(after.map((r) => r.params.offset)), new Set([0, 2]));
+        for (const { filterModel, sortModel, params } of after) {
+            assert.deepStrictEqual(filterModel, {});
+            assert.deepStrictEqual(sortModel, []);
+            assert.strictEqual(params.filter, undefined);
+            assert.deepStrictEqual(params.sort, []);
+            assert.strictEqual(params.cols, undefined, 'all columns should be requested');
+        }
     });
 
     test('applies TRUE chosen first on a logical column and shows only the TRUE row', async function () {
         this.timeout(45000);
-        const { report, pageRequests, jdvFilters } = await runInViewer(
-            filterScript('1', 'TRUE', ['1']),
-        );
+        const { report, pageRequests } = await runInViewer(filterScript('1', 'TRUE', ['1']));
 
         assert.notStrictEqual(
             report.initial,
@@ -351,7 +431,7 @@ suite('Data viewer in a webview', () => {
         );
         const filtered = pageRequests.find((request) => request.filterModel?.['1']);
         assert.strictEqual(filtered?.filterModel?.['1'].type, 'true');
-        assert.deepStrictEqual(jdvFilters.at(-1), { op: 'is_true', col: 0 });
+        assert.deepStrictEqual(filtered?.params.filter, { op: 'is_true', col: 0 });
         assert.strictEqual(report.settled, true, 'the filtered rows were rendered');
         assert.strictEqual(report.filteredRows, 1);
         assert.deepStrictEqual(report.labels, ['1']);
@@ -359,9 +439,7 @@ suite('Data viewer in a webview', () => {
 
     test('applies Is NA chosen first on a display-only column and shows only the NA row', async function () {
         this.timeout(45000);
-        const { report, pageRequests, jdvFilters } = await runInViewer(
-            filterScript('2', 'Is NA', ['2']),
-        );
+        const { report, pageRequests } = await runInViewer(filterScript('2', 'Is NA', ['2']));
 
         assert.notStrictEqual(
             report.initial,
@@ -370,7 +448,7 @@ suite('Data viewer in a webview', () => {
         );
         const filtered = pageRequests.find((request) => request.filterModel?.['2']);
         assert.strictEqual(filtered?.filterModel?.['2'].type, 'jdvIsNa');
-        assert.deepStrictEqual(jdvFilters.at(-1), { op: 'is_na', col: 1 });
+        assert.deepStrictEqual(filtered?.params.filter, { op: 'is_na', col: 1 });
         assert.strictEqual(report.settled, true, 'the filtered rows were rendered');
         assert.strictEqual(report.filteredRows, 1);
         assert.deepStrictEqual(report.labels, ['2']);
