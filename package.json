@@ -2844,7 +2844,7 @@
   },
   "dependencies": {
     "@vscode/codicons": "0.0.46-24",
-    "ag-grid-community": "^36.3.0",
+    "ag-grid-community": "^37.0.0",
     "apache-arrow": "21.2.0",
     "cheerio": "1.2.0",
     "ejs": "^7.0.2",

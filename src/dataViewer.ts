@@ -180,6 +180,8 @@ export function getDataViewerScript(): string {
                 column.cellDataType = 'boolean';
                 column.filterParams = {
                     buttons: ['reset', 'apply'],
+                    // The boolean type supplies a debounce, which conflicts with Apply.
+                    debounceMs: null,
                     // Keep AG Grid's boolean choices and include R's NA (null).
                     filterOptions: [
                         'empty',
@@ -293,6 +295,7 @@ export function getDataViewerScript(): string {
         return {
             theme: getAgTheme(),
             initialState: viewerInitialState,
+            enableFilterHandlers: true,
             // Updating defaultColDef for floating filters rebuilds the columns.
             // Keep the user's order until they explicitly reset the view.
             maintainColumnOrder: true,
