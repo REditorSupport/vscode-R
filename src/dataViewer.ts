@@ -80,7 +80,6 @@ export function getDataViewerScript(): string {
     let viewerSchema;
     let viewerFloatingFilters = false;
     let viewerInitialState;
-    let viewerDefaultPageSize;
     let viewerSizingMode = 'fit';
     // Arrow views call a missing value null, as Arrow does.
     let viewerMissingText = 'NA';
@@ -292,7 +291,7 @@ export function getDataViewerScript(): string {
     }
 
     function getViewerGridOptions(pageSize) {
-        viewerDefaultPageSize = pageSize > 0 ? pageSize : 500;
+        const viewerDefaultPageSize = pageSize > 0 ? pageSize : 500;
         const restoredPageSize = viewerInitialState?.pagination?.pageSize;
         return {
             theme: getAgTheme(),
@@ -380,7 +379,10 @@ export function getDataViewerScript(): string {
         document.querySelector('#viewerAutoSize').addEventListener('click', () => setViewerSizingMode('content'));
         document.querySelector('#viewerFit').addEventListener('click', () => setViewerSizingMode('fit'));
         document.querySelector('#viewerReset').addEventListener('click', () => {
-            gridApi.setFilterModel(null);
+            // Reset filters and pagination together. Reassigning the unchanged
+            // page-size option leaves a restored or user-selected size in effect.
+            gridApi.setState({});
+            // setState keeps column order and widths when they are omitted.
             gridApi.resetColumnState();
             const rowNameColumn = gridApi.getColumn('0');
             if (rowNameColumn) {
@@ -390,8 +392,6 @@ export function getDataViewerScript(): string {
                     colId: '0', flex: null, width: rowNameColumn.getColDef().initialWidth
                 }] });
             }
-            gridApi.setGridOption('paginationPageSize', viewerDefaultPageSize);
-            gridApi.paginationGoToFirstPage();
             setFloatingFilters(false);
             setViewerSizingMode('fit');
         });

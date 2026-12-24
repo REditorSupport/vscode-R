@@ -5,6 +5,7 @@ import * as vscode from 'vscode';
 import { gridColumnDefs, JdvDescriptor, JsonObject, parseDescriptor } from '../../jdvAdapter';
 import { fetchGridPage } from '../../jdvGrid';
 import * as session from '../../session';
+import * as util from '../../util';
 import { mockExtensionContext } from '../common/mockvscode';
 
 // Three rows: the logical column holds TRUE, FALSE and NA, and the display-only
@@ -314,6 +315,23 @@ suite('Data viewer in a webview', () => {
             `),
         );
         assert.ok(report.includes(gridColumnDefs(descriptor)[1].headerTooltip!));
+    });
+
+    test('Reset view restores the configured page size and keeps row labels pinned', async function () {
+        this.timeout(45000);
+        sandbox.stub(util, 'config').returns({
+            get: (key: string, fallback: unknown) =>
+                key === 'session.data.pageSize' ? 20 : fallback,
+        } as vscode.WorkspaceConfiguration);
+        const { report } = await runInViewer<{ before: number; after: number; pinned: string }>(
+            viewerScript(`
+                gridApi.setState({ pagination: { page: 0, pageSize: 50 } });
+                const before = gridApi.paginationGetPageSize();
+                document.querySelector('#viewerReset').click();
+                return { before, after: gridApi.paginationGetPageSize(), pinned: gridApi.getColumn('0').getPinned() };
+            `),
+        );
+        assert.deepStrictEqual(report, { before: 50, after: 20, pinned: 'left' });
     });
 
     test('applies TRUE chosen first on a logical column and shows only the TRUE row', async function () {
