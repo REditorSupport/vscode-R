@@ -97,15 +97,9 @@ interface PageRequest {
     filterModel?: Record<string, { type?: string }>;
 }
 
-/**
- * Drives the column filter through the DOM of the Data Viewer page: open the
- * filter from the header, choose the option in the condition-type picker, press
- * Apply, and report the rows the grid shows.
- */
-function filterScript(colId: string, option: string, expected: string[]): string {
+function viewerScript(action: string): string {
     return `<script>
 (() => {
-    const config = ${JSON.stringify({ colId, option, expected })};
     const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     async function until(what, check, timeout = 10000, soft = false) {
         const deadline = Date.now() + timeout;
@@ -147,6 +141,21 @@ function filterScript(colId: string, option: string, expected: string[]): string
     async function run() {
         await until('the unfiltered rows', () =>
             activeFetches === 0 && renderedLabels().length === 3);
+        ${action}
+    }
+
+    run().then(
+        (report) => vscode.postMessage({ type: 'viewer-report', report }),
+        (error) => vscode.postMessage({ type: 'viewer-error', error: String(error && error.stack || error) })
+    );
+})();
+</script>`;
+}
+
+/** Open a header filter, choose an operator, apply it and report the rendered rows. */
+function filterScript(colId: string, option: string, expected: string[]): string {
+    return viewerScript(`
+        const config = ${JSON.stringify({ colId, option, expected })};
         const header = await until('the column header', () =>
             document.querySelector('#myGrid .ag-header-cell[col-id="' + config.colId + '"]'));
         const filterButton = header.querySelector('.ag-header-cell-filter-button');
@@ -182,17 +191,10 @@ function filterScript(colId: string, option: string, expected: string[]): string
             !document.querySelector('#myGrid .ag-row-loading') &&
             renderedLabels().join('\\n') === config.expected.join('\\n'), 8000, true));
         return { initial, options, labels: renderedLabels(), filteredRows, settled };
-    }
-
-    run().then(
-        (report) => vscode.postMessage({ type: 'filter-report', report }),
-        (error) => vscode.postMessage({ type: 'filter-error', error: String(error && error.stack || error) })
-    );
-})();
-</script>`;
+    `);
 }
 
-suite('Data viewer filters in a webview', () => {
+suite('Data viewer in a webview', () => {
     let sandbox: sinon.SinonSandbox;
     let panel: vscode.WebviewPanel | undefined;
 
@@ -212,8 +214,8 @@ suite('Data viewer filters in a webview', () => {
         sandbox.restore();
     });
 
-    /** Run the real viewer page, serving it jdv data, and filter one column through the DOM. */
-    async function applyFirstOption(colId: string, option: string, expected: string[]) {
+    /** Run the real viewer page, serving it jdv data. */
+    async function runInViewer<T = ViewerReport>(script: string) {
         const root = path.join(__dirname, '..', '..', '..');
         panel = vscode.window.createWebviewPanel(
             'dataview',
@@ -228,18 +230,18 @@ suite('Data viewer filters in a webview', () => {
         const webview = panel.webview;
         const pageRequests: PageRequest[] = [];
         const jdvFilters: (JsonObject | undefined)[] = [];
-        let finished!: (report: ViewerReport) => void;
+        let finished!: (report: T) => void;
         let failed!: (error: Error) => void;
-        const report = new Promise<ViewerReport>((resolve, reject) => {
+        const report = new Promise<T>((resolve, reject) => {
             finished = resolve;
             failed = reject;
         });
         webview.onDidReceiveMessage(async (message: JsonObject) => {
-            if (message.type === 'filter-report') {
-                finished(message.report as ViewerReport);
+            if (message.type === 'viewer-report') {
+                finished(message.report as T);
                 return;
             }
-            if (message.type === 'filter-error') {
+            if (message.type === 'viewer-error') {
                 failed(new Error(String(message.error)));
                 return;
             }
@@ -284,12 +286,12 @@ suite('Data viewer filters in a webview', () => {
         const end = html.lastIndexOf('</body>');
         assert.ok(end >= 0, 'the viewer page ends with a body element');
         // Concatenation, not String.replace(), so "$" sequences in the script stay literal.
-        webview.html = html.slice(0, end) + filterScript(colId, option, expected) + html.slice(end);
+        webview.html = html.slice(0, end) + script + html.slice(end);
 
         let timer: NodeJS.Timeout | undefined;
         const timeout = new Promise<never>((_resolve, reject) => {
             timer = setTimeout(() => {
-                reject(new Error('The Data Viewer page did not report its filtered rows'));
+                reject(new Error('The Data Viewer page did not report its result'));
             }, 30000);
         });
         try {
@@ -299,9 +301,26 @@ suite('Data viewer filters in a webview', () => {
         }
     }
 
+    test('a focused column header exposes its R type even when the name fits', async function () {
+        this.timeout(45000);
+        const { report } = await runInViewer<string[]>(
+            viewerScript(`
+                // The test panel preserves editor focus. Send the focus event directly
+                // and read the accessible description before the visual tooltip opens.
+                const header = document.querySelector('#myGrid .ag-header-cell[col-id="1"]');
+                header.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+                const ids = header.getAttribute('aria-describedby') || '';
+                return ids.split(' ').map(id => document.getElementById(id)?.textContent);
+            `),
+        );
+        assert.ok(report.includes(gridColumnDefs(descriptor)[1].headerTooltip!));
+    });
+
     test('applies TRUE chosen first on a logical column and shows only the TRUE row', async function () {
         this.timeout(45000);
-        const { report, pageRequests, jdvFilters } = await applyFirstOption('1', 'TRUE', ['1']);
+        const { report, pageRequests, jdvFilters } = await runInViewer(
+            filterScript('1', 'TRUE', ['1']),
+        );
 
         assert.notStrictEqual(
             report.initial,
@@ -322,7 +341,9 @@ suite('Data viewer filters in a webview', () => {
 
     test('applies Is NA chosen first on a display-only column and shows only the NA row', async function () {
         this.timeout(45000);
-        const { report, pageRequests, jdvFilters } = await applyFirstOption('2', 'Is NA', ['2']);
+        const { report, pageRequests, jdvFilters } = await runInViewer(
+            filterScript('2', 'Is NA', ['2']),
+        );
 
         assert.notStrictEqual(
             report.initial,

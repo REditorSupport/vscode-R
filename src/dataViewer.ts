@@ -99,6 +99,8 @@ export function getDataViewerScript(): string {
         const text = document.createElement('span');
         text.className = 'dataview-drill-text';
         text.textContent = params.value;
+        // AG Grid cannot measure truncation inside a custom renderer.
+        params.setTooltip(text.textContent, () => text.scrollWidth > text.clientWidth);
         const button = document.createElement('button');
         button.type = 'button';
         button.className = 'dataview-drill-open';
@@ -304,9 +306,7 @@ export function getDataViewerScript(): string {
                 floatingFilter: viewerFloatingFilters,
                 initialWidth: 100, minWidth: 50,
                 initialFlex: viewerSizingMode === 'fit' ? 1 : 0,
-                filterParams: { buttons: ['reset', 'apply'] },
-                // v36.2's tooltip API displays the complete formatted cell value.
-                tooltip: true
+                filterParams: { buttons: ['reset', 'apply'] }
             },
             // Flex owns fit-width sizing. Content sizing is an explicit toolbar
             // action so scrolling or resizing cannot replace the fitted widths.
@@ -317,6 +317,9 @@ export function getDataViewerScript(): string {
             ].filter(size => Number.isInteger(size) && size > 0))].sort((a, b) => a - b),
             enableCellTextSelection: true,
             ensureDomOrder: true,
+            tooltipShowMode: 'auto',
+            tooltipTrigger: 'hoverOrFocus',
+            enableControlTooltips: true,
             tooltipShowDelay: 300,
             onStateUpdated: saveViewerState
         };

@@ -96,7 +96,10 @@ to a positive number.
   resized. **Size to content** sizes the currently displayed cells, up to 480
   pixels, and keeps those widths; **Fit width** switches back to filling the
   viewer. Manually resized columns retain their widths while the remaining
-  flexible columns share the space. Hover over a cell to see its full value.
+  flexible columns share the space.
+- Hover over a clipped cell or move to it with the arrow keys to see its full
+  value. Hover over a column header or focus it with the keyboard to inspect
+  the column type. Press Escape to dismiss the tooltip.
 - Repeated `View()` calls for the same object refresh the existing tab and
   retain the viewer's sizing mode, column layout, sorting, and filters when the
   column names, order, and types are unchanged. With pagination enabled, they
