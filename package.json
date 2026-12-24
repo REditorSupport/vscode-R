@@ -1173,6 +1173,18 @@
     "menus": {
       "commandPalette": [
         {
+          "command": "r.runCommand",
+          "when": "false"
+        },
+        {
+          "command": "r.runCommandWithSelectionOrWord",
+          "when": "false"
+        },
+        {
+          "command": "r.runCommandWithEditorPath",
+          "when": "false"
+        },
+        {
           "command": "r.completeFromSession",
           "when": "!r.webExtension && (editorLangId == r || editorLangId == rmd)"
         },

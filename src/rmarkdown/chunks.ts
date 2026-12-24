@@ -449,13 +449,14 @@ export function selectCurrentChunk(
     if (!editor || !currentChunk || !isWithinChunk(currentChunk, line)) {
         return;
     }
-    const lines = editor.document.getText().split(/\r?\n/);
-
+    // A CodeLens can outlive the lines it was generated for.
+    const { startLine, endLine } = currentChunk;
+    if (endLine >= editor.document.lineCount) {
+        return;
+    }
     editor.selection = new vscode.Selection(
-        currentChunk.startLine,
-        0,
-        currentChunk.endLine,
-        lines[currentChunk.endLine].length,
+        new vscode.Position(startLine, 0),
+        editor.document.lineAt(endLine).range.end,
     );
 }
 
