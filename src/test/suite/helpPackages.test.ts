@@ -1,8 +1,12 @@
 import * as assert from 'assert';
+import * as path from 'path';
+import * as sinon from 'sinon';
+import * as vscode from 'vscode';
 import type { Memento } from 'vscode';
 import '../../extension';
 import { PackageManager } from '../../helpViewer/packages';
-import type { HelpFile, RHelp } from '../../helpViewer';
+import { type HelpFile, RHelp } from '../../helpViewer';
+import { mockExtensionContext } from '../common/mockvscode';
 
 function jsonState(initial: Record<string, unknown> = {}): Memento {
     const values = new Map(Object.entries(initial));
@@ -38,6 +42,34 @@ function manager(
 }
 
 suite('Help package state and index requests', () => {
+    test('a missing R executable reports one actionable error instead of opening the topic picker', async () => {
+        const sandbox = sinon.createSandbox();
+        let help: RHelp | undefined;
+        try {
+            mockExtensionContext(path.resolve(__dirname, '../../..'), sandbox);
+            sandbox.stub(vscode.commands, 'registerCommand');
+            sandbox.stub(vscode.window, 'createTreeView');
+            const error = sandbox.stub(vscode.window, 'showErrorMessage');
+            const pick = sandbox.stub(vscode.window, 'showQuickPick');
+            help = new RHelp({
+                rPath: path.join(__dirname, 'missing-R'),
+                rScriptFile: 'getAliases.R',
+                persistentState: jsonState(),
+                webviewScriptPath: '',
+                webviewStylePath: '',
+                rdToHtmlScriptFile: '',
+                indexTemplatePath: '',
+            });
+            assert.strictEqual(await help.searchHelpByAlias(), false);
+            sinon.assert.notCalled(pick);
+            sinon.assert.calledOnce(error);
+            assert.match(error.firstCall.args[0], /r\.executablePath/);
+        } finally {
+            help?.dispose();
+            sandbox.restore();
+        }
+    });
+
     test('favorites survive JSON persistence and can be removed after reloading', () => {
         const state = jsonState();
         const first = manager(state, () => Promise.resolve(undefined));

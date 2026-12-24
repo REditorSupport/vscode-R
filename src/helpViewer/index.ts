@@ -514,9 +514,6 @@ export class RHelp implements api.HelpPanel, vscode.WebviewPanelSerializer<strin
             vscode.ProgressLocation.Window,
         );
         if (!aliases) {
-            void vscode.window.showErrorMessage(
-                'Failed to get list of R functions. Make sure that `jsonlite` is installed and r.executablePath points to a valid R executable.',
-            );
             return undefined;
         }
         if (includePreview) {
