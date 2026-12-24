@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { withRCommand } from '../runCommand';
 import { getSelection, moveAfterSelection } from '../selection';
 import {
     createChunkCommands,
@@ -57,7 +58,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         'r.runSourcewithEcho': chunks.runSourceWithEcho,
         'r.runSelection': () => runSelection(true),
         'r.runSelectionRetainCursor': () => runSelection(false),
-        'r.runCommand': (code: string) => interactive.submit(code),
+        'r.runCommand': withRCommand((code) => interactive.submit(code)),
         'r.runCurrentChunk': chunks.runCurrentChunk,
         'r.runCurrentChunkAndMove': chunks.runCurrentChunkAndMove,
         'r.runPreviousChunk': chunks.runPreviousChunk,

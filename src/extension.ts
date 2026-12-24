@@ -11,6 +11,7 @@ import * as rGitignore from './rGitignore';
 import * as lintrConfig from './lintrConfig';
 import * as cppProperties from './cppProperties';
 import * as rTerminal from './rTerminal';
+import { withRCommand } from './runCommand';
 import * as session from './session';
 import * as util from './util';
 import * as rstudioapi from './rstudioapi';
@@ -112,9 +113,9 @@ export async function activate(
         'r.runFromLineToEnd': rTerminal.runFromLineToEnd,
         'r.runFromBeginningToLine': rTerminal.runFromBeginningToLine,
         'r.runSelectionRetainCursor': rTerminal.runSelectionRetainCursor,
-        'r.runCommandWithSelectionOrWord': rTerminal.runCommandWithSelectionOrWord,
-        'r.runCommandWithEditorPath': rTerminal.runCommandWithEditorPath,
-        'r.runCommand': rTerminal.runCommand,
+        'r.runCommandWithSelectionOrWord': withRCommand(rTerminal.runCommandWithSelectionOrWord),
+        'r.runCommandWithEditorPath': withRCommand(rTerminal.runCommandWithEditorPath),
+        'r.runCommand': withRCommand(rTerminal.runCommand),
         'r.runSourcewithEcho': rmarkdown.runSourceWithEcho,
 
         // chunk related
