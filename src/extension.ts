@@ -194,10 +194,8 @@ export async function activate(
 
         // workspace viewer
         'r.workspaceViewer.refreshEntry': session.updateWorkspace,
-        'r.workspaceViewer.view': (node: workspaceViewer.GlobalEnvItem) =>
-            node && workspaceViewer.viewItem(node),
-        'r.workspaceViewer.remove': (node: workspaceViewer.GlobalEnvItem) =>
-            node?.label && workspaceViewer.removeItem(node),
+        'r.workspaceViewer.view': workspaceViewer.viewItem,
+        'r.workspaceViewer.remove': workspaceViewer.removeItem,
         'r.workspaceViewer.clear': workspaceViewer.clearWorkspace,
         'r.workspaceViewer.load': workspaceViewer.loadWorkspace,
         'r.workspaceViewer.save': workspaceViewer.saveWorkspace,

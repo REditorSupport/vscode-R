@@ -86,6 +86,24 @@ suite('R Help topic lookup', () => {
         });
     }
 
+    test('a selected expression with a null alias list does not report a second error', async () => {
+        const document = await vscode.workspace.openTextDocument({
+            language: 'r',
+            content: 'x <- 1\nmean(x)',
+        });
+        sandbox.stub(vscode.window, 'activeTextEditor').value({
+            document,
+            selection: new vscode.Selection(1, 0, 1, 7),
+        });
+        const getAllAliases = sandbox.stub().resolves(null);
+        sandbox.stub(help, 'aliasProvider').value({ getAllAliases });
+        const error = sandbox.stub(vscode.window, 'showErrorMessage');
+
+        assert.strictEqual(await help.openHelpForSelection(), false);
+        sinon.assert.calledOnce(getAllAliases);
+        sinon.assert.notCalled(error);
+    });
+
     test('a successful lookup with no matches reports the selected topic', async () => {
         selectTopic();
         sandbox.stub(help.aliasProvider, 'getAllAliases').resolves([]);

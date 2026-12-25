@@ -582,8 +582,13 @@ export async function loadWorkspace(): Promise<void> {
     }
 }
 
-export async function viewItem(node: GlobalEnvItem): Promise<void> {
-    if (node.owner && !node.owner.workspaceUnavailable && node.rootName) {
+export async function viewItem(node: unknown): Promise<void> {
+    if (
+        node instanceof GlobalEnvItem &&
+        node.owner &&
+        !node.owner.workspaceUnavailable &&
+        node.rootName
+    ) {
         if (node.owner.jdv === undefined) {
             void window.showWarningMessage(
                 'R Workspace: This R Interactive session was started by an earlier version of vscode-R. Restart the session, or detach and adopt it again, to use the data viewer.',
@@ -621,8 +626,8 @@ export async function viewItem(node: GlobalEnvItem): Promise<void> {
     }
 }
 
-export async function removeItem(node: GlobalEnvItem): Promise<void> {
-    if (node.owner && node.label) {
+export async function removeItem(node: unknown): Promise<void> {
+    if (node instanceof GlobalEnvItem && node.owner && node.label) {
         await runWorkspaceCode(
             `rm(list = ${JSON.stringify(node.label)}, envir = .GlobalEnv)`,
             node.owner,

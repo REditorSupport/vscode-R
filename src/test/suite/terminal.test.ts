@@ -274,6 +274,36 @@ suite('R Terminal', () => {
         sinon.assert.notCalled(create);
     });
 
+    test('Run Selection in active-terminal mode stops when the terminal is closed', async () => {
+        const document = await vscode.workspace.openTextDocument({
+            language: 'r',
+            content: 'x <- 1',
+        });
+        sandbox.stub(vscode.window, 'activeTextEditor').value({
+            document,
+            selection: new vscode.Selection(0, 0, 0, 6),
+        });
+        sandbox
+            .stub(vscode.workspace, 'getConfiguration')
+            .callThrough()
+            .withArgs('r')
+            .returns(
+                configuration({
+                    alwaysUseActiveTerminal: true,
+                    'interactive.executionTarget': 'terminal',
+                }),
+            );
+        sandbox.stub(vscode.window, 'terminals').value([]);
+        sandbox.stub(vscode.window, 'activeTerminal').value(undefined);
+        const create = sandbox.stub(vscode.window, 'createTerminal');
+        const info = sandbox.stub(vscode.window, 'showInformationMessage');
+
+        await vscode.commands.executeCommand('r.runSelection');
+        sinon.assert.notCalled(create);
+        sinon.assert.calledOnce(info);
+        assert.match(info.firstCall.args[0], /no open terminals/i);
+    });
+
     test('makeTerminalOptions respects legacy plot.useHttpgd configurations', async () => {
         // Leave plot.backend at its default to verify the legacy boolean still selects httpgd.
         const configStub = {
