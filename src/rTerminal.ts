@@ -676,7 +676,7 @@ export async function runChunksInTerm(chunks: vscode.Range[]): Promise<void> {
     // getText(undefined) would run the entire document.
     const code: string[] = [];
     for (const range of chunks) {
-        if (!isChunkRange(range)) {
+        if (!isChunkRange(range, textEditor.document)) {
             return;
         }
         const chunk = textEditor.document.getText(range).trim();

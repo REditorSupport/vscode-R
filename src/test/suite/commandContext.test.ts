@@ -87,6 +87,7 @@ suite('R command context', () => {
         sandbox.stub(vscode.window, 'activeTextEditor').value(editor);
         const chunks = getChunks(document);
         const missingRange = { ...chunks[1], codeRange: undefined };
+        const staleEnd = { ...chunks[1], endLine: document.lineCount };
         for (const command of [
             'r.selectCurrentChunk',
             'r.goToPreviousChunk',
@@ -100,12 +101,21 @@ suite('R command context', () => {
             'r.runBelowChunks',
             'r.runAllChunks',
         ]) {
-            for (const arg of [null, {}, [null], [chunks[0], missingRange]]) {
+            for (const arg of [
+                null,
+                {},
+                [null],
+                [chunks[0], missingRange],
+                [chunks[0], staleEnd],
+            ]) {
                 await vscode.commands.executeCommand(command, arg, 0);
                 assert.strictEqual(editor.selection, selection, command);
                 sinon.assert.notCalled(sendText);
             }
         }
+
+        await vscode.commands.executeCommand('r.runCurrentChunk', chunks, document.lineCount);
+        sinon.assert.notCalled(sendText);
 
         await vscode.commands.executeCommand('r.runCurrentChunk');
         await vscode.commands.executeCommand('r.runCurrentChunk', chunks, 2);
@@ -121,7 +131,18 @@ suite('R command context', () => {
         const range = document.lineAt(5).range;
         await vscode.commands.executeCommand('r.runChunks');
         const fractional = new vscode.Range(0.5, 0, 1, 0);
-        for (const arg of [null, {}, [], [undefined], [range, null], [fractional]]) {
+        const pastLastLine = new vscode.Range(0, 0, document.lineCount, 0);
+        const pastLastColumn = range.with({ end: range.end.translate(0, 1) });
+        for (const arg of [
+            null,
+            {},
+            [],
+            [undefined],
+            [range, null],
+            [fractional],
+            [range, pastLastLine],
+            [pastLastColumn],
+        ]) {
             await vscode.commands.executeCommand('r.runChunks', arg);
         }
         sinon.assert.notCalled(sendText);

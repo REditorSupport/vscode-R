@@ -219,14 +219,6 @@ function getNextChunk(chunks: RMarkdownChunk[], line: number): RMarkdownChunk | 
     }
 }
 
-// Helpers
-function _getChunks(): RMarkdownChunk[] {
-    const textEditor = vscode.window.activeTextEditor;
-    if (!textEditor) {
-        return [];
-    }
-    return getChunks(textEditor.document);
-}
 function _getStartLine(): number {
     const textEditor = vscode.window.activeTextEditor;
     if (!textEditor) {
@@ -238,14 +230,15 @@ export function isWithinChunk(chunk: RMarkdownChunk, line: number = _getStartLin
     return line >= chunk.startLine && line <= chunk.endLine;
 }
 
-// VS Code can construct a Range with fractional positions, but getText cannot read it.
-export function isChunkRange(range: unknown): range is vscode.Range {
+// getText can throw on fractional positions or silently clip a stale range.
+export function isChunkRange(range: unknown, document: vscode.TextDocument): range is vscode.Range {
     return (
         range instanceof vscode.Range &&
         Number.isInteger(range.start.line) &&
         Number.isInteger(range.start.character) &&
         Number.isInteger(range.end.line) &&
-        Number.isInteger(range.end.character)
+        Number.isInteger(range.end.character) &&
+        document.validateRange(range).isEqual(range)
     );
 }
 
@@ -253,15 +246,17 @@ export function isChunkRange(range: unknown): range is vscode.Range {
 // with one-based IDs. Never fall back to the active editor for malformed input.
 function withChunks<T>(command: (chunks: RMarkdownChunk[], line: number) => T) {
     return (chunks?: RMarkdownChunk[], line = _getStartLine()) => {
-        if (!Number.isInteger(line) || line < 0) {
+        const document = vscode.window.activeTextEditor?.document;
+        if (!document || !Number.isInteger(line) || line < 0 || line >= document.lineCount) {
             return;
         }
         if (chunks === undefined) {
-            return command(_getChunks(), line);
+            return command(getChunks(document), line);
         }
         if (!Array.isArray(chunks)) {
             return;
         }
+        // A CodeLens can outlive the lines it was generated for.
         for (const [index, chunk] of chunks.entries()) {
             if (
                 chunk?.id !== index + 1 ||
@@ -269,7 +264,8 @@ function withChunks<T>(command: (chunks: RMarkdownChunk[], line: number) => T) {
                 chunk.startLine < 0 ||
                 !Number.isInteger(chunk.endLine) ||
                 chunk.endLine < chunk.startLine ||
-                !isChunkRange(chunk.codeRange)
+                chunk.endLine >= document.lineCount ||
+                !isChunkRange(chunk.codeRange, document)
             ) {
                 return;
             }
@@ -459,11 +455,7 @@ export const selectCurrentChunk = withChunks((chunks, line) => {
     if (!editor || !currentChunk || !isWithinChunk(currentChunk, line)) {
         return;
     }
-    // A CodeLens can outlive the lines it was generated for.
     const { startLine, endLine } = currentChunk;
-    if (endLine >= editor.document.lineCount) {
-        return;
-    }
     editor.selection = new vscode.Selection(
         new vscode.Position(startLine, 0),
         editor.document.lineAt(endLine).range.end,
