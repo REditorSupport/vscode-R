@@ -49,8 +49,8 @@ importers:
         version: 8.23.3
     devDependencies:
       '@microsoft/tui-test':
-        specifier: 0.1.1
-        version: 0.1.1
+        specifier: 0.1.2
+        version: 0.1.2
       '@types/ejs':
         specifier: ^3.1.5
         version: 3.1.5
@@ -662,54 +662,60 @@ packages:
   '@marijn/find-cluster-break@1.0.4':
     resolution: {integrity: sha512-Wy0V7+SGUjnF9/TkiM1hKVDPj7jKXduPNboMVtHTA8dySMURWqfg/JZ9E2Sq8JgSJmkl7k7Qe9FLeMSrSraWmQ==}
 
-  '@microsoft/tui-test-darwin-arm64@0.1.1':
-    resolution: {integrity: sha512-5AbGcOKsDnvRiYuJPc/5vensFgSjG7Jo1H8B80zcPb2CTC78Z+Ma33hANweE3xgUjNrrBP0Jxkg1j94Ex0PfLQ==}
+  '@microsoft/tui-test-darwin-arm64@0.1.2':
+    resolution: {integrity: sha512-8DMCvD1dpNRaNhrqSDgiNWgvjlCaNMgemvyv4PXWa8HNoqxImdIy8kc3Ft0Dy/qiQals4e4cj78Ty4zCbp/SlQ==}
     engines: {node: '>=20'}
     cpu: [arm64]
     os: [darwin]
 
-  '@microsoft/tui-test-darwin-x64@0.1.1':
-    resolution: {integrity: sha512-XR2Eg0XL6xBERebPTIHjfBiINL2CLJ/AXgCmtHfiE70eW+ZcBwjnf7anqDLXswGl1FobHwIm+51AA61OFRjS+A==}
+  '@microsoft/tui-test-darwin-x64@0.1.2':
+    resolution: {integrity: sha512-f0S5AtTLkhzZbQbbjYdgRcGwFjV7vSGeHvo4jwCxb2WM2sY0Fq8IB4GeLV7ZHDkBi86waeUGoL4feqQlHd8qgg==}
     engines: {node: '>=20'}
     cpu: [x64]
     os: [darwin]
 
-  '@microsoft/tui-test-linux-arm64-gnu@0.1.1':
-    resolution: {integrity: sha512-jG5MBkD+09IdVWvsnljG1Kme3L+i4rKI36MnPvQkYuCCK5c9Jazyad9cvlQy12dmbNzk8TqrP/bC3md6eusc8Q==}
+  '@microsoft/tui-test-linux-arm64-gnu@0.1.2':
+    resolution: {integrity: sha512-srRf5LX7S3ZEiV2pRY7LWMOBBfvzHjyxelV6G7o05wi7BNEAQ42UpLor03t3BbxkuffhSnHa+D5QqUzwtHAFTQ==}
     engines: {node: '>=20'}
     cpu: [arm64]
     os: [linux]
     libc: [glibc]
 
-  '@microsoft/tui-test-linux-arm64-musl@0.1.1':
-    resolution: {integrity: sha512-zyqOILGPz3/zqcxYgdZj3G0yQwr+1y2oY0O+RZ6/VoG3Crl1h5zuad6Bd6u0eq9EMWnnMQotebHYvfx2khVkrQ==}
+  '@microsoft/tui-test-linux-arm64-musl@0.1.2':
+    resolution: {integrity: sha512-RQfLc1IWGs8HSjx1KcrwIPopm+9yhzGXsktD+I/cz0+ZXnhVSQ9LSSttjtiNSJ5im5PMff822bX64rWhbqfGdw==}
     engines: {node: '>=20'}
     cpu: [arm64]
     os: [linux]
     libc: [musl]
 
-  '@microsoft/tui-test-linux-x64-gnu@0.1.1':
-    resolution: {integrity: sha512-0ebPAuhPVz31veE2aiiL269vTuRV9HjyoT6WoZ0YrjTjycSkkGvCtXGPv5fgKGpu/Kut3D4Zrp35mP/utTioPQ==}
+  '@microsoft/tui-test-linux-x64-gnu@0.1.2':
+    resolution: {integrity: sha512-m6X+eGNgDpxyNUUkNHShEBUMsfzPE8r3CaohVdHWhr4MmwyWWJyXBRHzf1LapvWNtrNG8lAfr0nx/RfN2+h2Cg==}
     engines: {node: '>=20'}
     cpu: [x64]
     os: [linux]
     libc: [glibc]
 
-  '@microsoft/tui-test-linux-x64-musl@0.1.1':
-    resolution: {integrity: sha512-VeSWaERhRwSYFpvEwSerYQ28UYu7g0ZaM5m30XGFIdZUwaZfEVanh+f5si+046PsorKtrPNA3jzglUC4GOU8jw==}
+  '@microsoft/tui-test-linux-x64-musl@0.1.2':
+    resolution: {integrity: sha512-a8oFL0f544C1vcAxW3OEjhNGhpa5JGaO7KwgSqTNMlf0SylGw3D01Sp/buH5gWEKWt3+DLmabJdW/Htf+enQGA==}
     engines: {node: '>=20'}
     cpu: [x64]
     os: [linux]
     libc: [musl]
 
-  '@microsoft/tui-test-win32-x64-msvc@0.1.1':
-    resolution: {integrity: sha512-TfKzP136m7W9DWZLCt86A1ucVPRhgQROgsBYAgE7mulAHPDGSdUO4JVow2tcKWF0PWTsiezB8s12LFPZs1zUpA==}
+  '@microsoft/tui-test-win32-arm64-msvc@0.1.2':
+    resolution: {integrity: sha512-iaMmMERdAd/jwTXRyVuBATJcz/yTgoaoyetYYQeFoIlHZiV2ddSk5m1EheXU741/VyDm/NcXCHC+6Z1LxIJKCw==}
+    engines: {node: '>=20'}
+    cpu: [arm64]
+    os: [win32]
+
+  '@microsoft/tui-test-win32-x64-msvc@0.1.2':
+    resolution: {integrity: sha512-aWR0q38E1n8ctEkW5j8ArmBafwMGW3SeNh+N0ML6Mq+Gwy+1Lj2OmlboJ0nUGP+Kt3q4XCL76GWR0mhcoDMVeg==}
     engines: {node: '>=20'}
     cpu: [x64]
     os: [win32]
 
-  '@microsoft/tui-test@0.1.1':
-    resolution: {integrity: sha512-wIovmT/fkcHve2lYKJdtlIQcBrzA98yVp7l5hdjEHFmSELPTzdtCfJ5H+6rMqXEYpC0PDPdErUVqYp4YnTDNfg==}
+  '@microsoft/tui-test@0.1.2':
+    resolution: {integrity: sha512-mAaq6SJPCvlGjNTP0ZCjot9Xo22EOBI+mjLxfLLKZUXQ4ubjHSvS9OXUmiXJCoBw0GoQHKj1g5LQeOu1XJXsXg==}
     engines: {node: '>=20'}
 
   '@msgpack/msgpack@2.8.0':
@@ -3167,38 +3173,42 @@ snapshots:
 
   '@marijn/find-cluster-break@1.0.4': {}
 
-  '@microsoft/tui-test-darwin-arm64@0.1.1':
+  '@microsoft/tui-test-darwin-arm64@0.1.2':
     optional: true
 
-  '@microsoft/tui-test-darwin-x64@0.1.1':
+  '@microsoft/tui-test-darwin-x64@0.1.2':
     optional: true
 
-  '@microsoft/tui-test-linux-arm64-gnu@0.1.1':
+  '@microsoft/tui-test-linux-arm64-gnu@0.1.2':
     optional: true
 
-  '@microsoft/tui-test-linux-arm64-musl@0.1.1':
+  '@microsoft/tui-test-linux-arm64-musl@0.1.2':
     optional: true
 
-  '@microsoft/tui-test-linux-x64-gnu@0.1.1':
+  '@microsoft/tui-test-linux-x64-gnu@0.1.2':
     optional: true
 
-  '@microsoft/tui-test-linux-x64-musl@0.1.1':
+  '@microsoft/tui-test-linux-x64-musl@0.1.2':
     optional: true
 
-  '@microsoft/tui-test-win32-x64-msvc@0.1.1':
+  '@microsoft/tui-test-win32-arm64-msvc@0.1.2':
     optional: true
 
-  '@microsoft/tui-test@0.1.1':
+  '@microsoft/tui-test-win32-x64-msvc@0.1.2':
+    optional: true
+
+  '@microsoft/tui-test@0.1.2':
     dependencies:
       koffi: 3.3.8
     optionalDependencies:
-      '@microsoft/tui-test-darwin-arm64': 0.1.1
-      '@microsoft/tui-test-darwin-x64': 0.1.1
-      '@microsoft/tui-test-linux-arm64-gnu': 0.1.1
-      '@microsoft/tui-test-linux-arm64-musl': 0.1.1
-      '@microsoft/tui-test-linux-x64-gnu': 0.1.1
-      '@microsoft/tui-test-linux-x64-musl': 0.1.1
-      '@microsoft/tui-test-win32-x64-msvc': 0.1.1
+      '@microsoft/tui-test-darwin-arm64': 0.1.2
+      '@microsoft/tui-test-darwin-x64': 0.1.2
+      '@microsoft/tui-test-linux-arm64-gnu': 0.1.2
+      '@microsoft/tui-test-linux-arm64-musl': 0.1.2
+      '@microsoft/tui-test-linux-x64-gnu': 0.1.2
+      '@microsoft/tui-test-linux-x64-musl': 0.1.2
+      '@microsoft/tui-test-win32-arm64-msvc': 0.1.2
+      '@microsoft/tui-test-win32-x64-msvc': 0.1.2
 
   '@msgpack/msgpack@2.8.0': {}
 
