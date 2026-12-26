@@ -5,8 +5,9 @@
 ### Compatibility and upgrade notes
 
 - On desktop, if no R path is configured and R cannot be found, R and R Markdown files now use **experimental** language features from webR, a WebAssembly build of R. The first use downloads webR and its packages from the internet. To disable this fallback, set `r.lsp.runtime` to `"native"` and reload the window. (#2004, #2083)
-- The VS Code data and list viewers now require jdv 0.1.2 or later. If needed, vscode-R offers to install it when you start or attach an R terminal, or start or connect to an arf session. (#2074)
-- Restart R in terminals opened before the update before attaching them again. R Interactive sessions that are already running can still be reconnected, but need a restart to use the new viewer and completion features. Restarting R discards its in-memory objects.
+- The VS Code data and list viewers now require jdv 0.1.2 or later. If needed, vscode-R offers to install it when you start or attach an R terminal, start an arf session, or first connect R Interactive to an existing one. (#2074)
+- If an R terminal has an older sess or jdv loaded, save your work and restart R before attaching it again. Restarting R discards in-memory objects.
+- You can still reconnect to running R Interactive sessions. To use function views and S7 property completion there, start a new arf session or save your work and restart the current one.
 - After `$` or `@`, members from the live R session are now suggested automatically only when higher-priority completion providers, such as a language server, have no suggestions. Run the new **R: Complete from R Session** command to choose from the live members directly. (#2063)
 
 ### New features
