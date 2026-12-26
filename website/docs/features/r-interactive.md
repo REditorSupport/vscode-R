@@ -48,7 +48,7 @@ That private library is used only to load the bridge; it is not added to your se
 To choose the repositories, vscode-R starts R once in an empty directory without an interactive session and passes only its `repos` and `HTTPUserAgent` options to the installer. Repositories set in `Rprofile.site` or in the `.Rprofile` of your home directory are therefore used. The private library is shared between projects, so a project's `.Rprofile` is not read unless `R_PROFILE_USER` names it, and its renv lockfile and changes made later in a session are not considered. If R cannot start this way within 30 seconds, the installer uses R's default repositories, which can include the public CRAN mirror. To see the repository settings before the installer applies its fallback rules, run this in an empty directory with the same R installation:
 
 ```sh
-R --slave -e 'print(getOption("repos"))'
+R --slave -e 'invisible(loadNamespace("utils")); print(getOption("repos"))'
 ```
 
 Other settings from startup files, such as proxies, do not reach the installer; set them in the environment of the extension host. Changing the repositories does not reinstall packages that are already in the private library.

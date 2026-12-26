@@ -120,10 +120,14 @@ sess_install_dependencies <- function(packages, library, repos) {
             'menu_name\tURL\tdefault\tsource\twin.binary\tmac.binary\n' +
                 'CRAN\tCRAN\thttps://mirror.invalid/cran\tTRUE\tTRUE\tTRUE\tTRUE\n',
         );
-        assert.deepStrictEqual(reported(await report()), [
+        const expected = [
             'repository CRAN=https://mirror.invalid/cran',
             'agent user-profile-agent',
-        ]);
+        ];
+        assert.deepStrictEqual(reported(await report()), expected);
+        // Unlike .Renviron, the environment of the extension host also reaches the installer.
+        process.env.R_DEFAULT_PACKAGES = 'NULL';
+        assert.deepStrictEqual(reported(await report()), expected);
     });
 
     test('an explicit repository takes precedence', async () => {

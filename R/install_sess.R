@@ -45,7 +45,7 @@ local({
   if (!length(script_files)) {
     stop("Cannot locate install_sess.R")
   }
-  script_directory <- dirname(tail(script_files, 1))
+  script_directory <- dirname(utils::tail(script_files, 1))
   source(file.path(script_directory, "sess_source.R"), local = TRUE)
   expected_revision <- sess_source_revision(file.path(pkg_path, "DESCRIPTION"))
   if (is.null(expected_revision)) {
