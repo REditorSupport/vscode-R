@@ -7,6 +7,30 @@ sess_install_command <- function(package, library) {
   identical(as.integer(status), 0L)
 }
 
+# Use every repository the user configured, in order, as install.packages() would.
+# "@CRAN@" cannot be used without asking for a mirror. It is replaced only as
+# the CRAN entry, or as the first entry when none is named CRAN. Elsewhere it is
+# dropped, so that a configured CRAN mirror does not gain another repository.
+sess_resolve_repositories <- function(repos) {
+  cloud <- "https://cloud.r-project.org"
+  if (is.list(repos)) {
+    # Keep the positions of unset entries until the primary one is identified.
+    repos <- vapply(
+      repos,
+      function(repo) {
+        if (!length(repo) || (length(repo) == 1L && is.na(repo))) NA_character_ else repo
+      },
+      ""
+    )
+  }
+  primary <- match("CRAN", names(repos), nomatch = 1L)
+  if (length(repos) && repos[[primary]] %in% "@CRAN@") {
+    repos[[primary]] <- cloud
+  }
+  repos <- repos[!is.na(repos) & nzchar(repos) & repos != "@CRAN@"]
+  if (length(repos)) repos else c(CRAN = cloud)
+}
+
 sess_install_dependencies <- function(packages, library, repos) {
   utils::install.packages(packages, lib = library, repos = repos)
 }
@@ -48,7 +72,8 @@ sess_verify_package <- function(library, required, expected_revision, interactiv
   }
 }
 
-sess_install <- function(pkg_path, library, repos, interactive = FALSE) {
+# repos is NULL unless the caller was given an explicit repository.
+sess_install <- function(pkg_path, library, repos = NULL, interactive = FALSE) {
   description <- read.dcf(file.path(pkg_path, "DESCRIPTION"))
   required <- description[1L, "Version"]
   expected_revision <- description[1L, "Config/vscode-R/source-revision"]
@@ -80,7 +105,12 @@ sess_install <- function(pkg_path, library, repos, interactive = FALSE) {
   installed <- utils::installed.packages(lib.loc = unique(c(library, .libPaths())))
   missing <- setdiff(deps[nzchar(deps)], rownames(installed))
   if (length(missing)) {
-    sess_install_dependencies(missing, library, repos)
+    # Read the option only now: in a startup profile it can be unset until utils
+    # is loaded, which installed.packages() above has done.
+    if (is.null(repos)) {
+      repos <- getOption("repos")
+    }
+    sess_install_dependencies(missing, library, sess_resolve_repositories(repos))
   }
   message("Installing bundled sess from: ", pkg_path)
   if (!sess_install_command(pkg_path, library)) {

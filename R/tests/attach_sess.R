@@ -1324,5 +1324,82 @@ if (!is.null(attr(timeout_output, "status")) && attr(timeout_output, "status") !
 stopifnot(identical(readLines(timeout_result, warn = FALSE), "ok"))
 stopifnot(dir.exists(timeout_lock), identical(readLines(foreign_marker, warn = FALSE), "preserve"))
 stopifnot(!file.exists(file.path(dirname(timeout_lock), ".ready")))
+# A terminal installs missing dependencies from every repository that the user's
+# profile configures, in order.
+local({
+  case_root <- file.path(root, "configured-repositories")
+  package <- file.path(case_root, "sess")
+  consent <- file.path(case_root, "consent")
+  for (directory in c(package, consent)) {
+    dir.create(directory, recursive = TRUE)
+  }
+  writeLines(
+    c(
+      "Package: sess",
+      "Version: 1.0.0",
+      "Imports: sessmissingfixture",
+      paste0("Config/vscode-R/source-revision: ", revision)
+    ),
+    file.path(package, "DESCRIPTION")
+  )
+  record <- file.path(case_root, "repositories.rds")
+  installer_helper <- file.path(case_root, "installer.R")
+  writeLines(
+    c(
+      readLines(file.path("R", "sess-package-install.R")),
+      "sess_install_dependencies <- function(packages, library, repos) {",
+      "  saveRDS(repos, Sys.getenv('VSCODE_R_TEST_REPOSITORIES'))",
+      "  stop('recorded repositories')",
+      "}"
+    ),
+    installer_helper
+  )
+  user_profile <- file.path(case_root, "user-profile.R")
+  writeLines(
+    c(
+      "options(repos = c(P3M = 'https://p.invalid', CRAN = 'https://c.invalid'))",
+      # The setup polls for the answer with Sys.sleep(), so approve from there.
+      "Sys.sleep <- function(time) {",
+      "  consent <- Sys.getenv('VSCODE_R_SESS_CONSENT_DIRECTORY')",
+      "  requests <- list.files(consent, '[.]request$', full.names = TRUE)",
+      "  for (request in requests) {",
+      "    writeLines('approve', sub('request$', 'response', request))",
+      "  }",
+      "}"
+    ),
+    user_profile
+  )
+  environment <- c(
+    R_PROFILE_USER = file.path(getwd(), "R", "profile.R"),
+    R_PROFILE_USER_OLD = user_profile,
+    VSCODE_R_SESS_PKG_PATH = package,
+    VSCODE_R_SESS_SOURCE_HELPER = file.path(getwd(), "R", "sess_source.R"),
+    VSCODE_R_SESS_ATTACH_HELPER = file.path(getwd(), "R", "attach_sess.R"),
+    VSCODE_R_SESS_INSTALLER_HELPER = installer_helper,
+    VSCODE_R_SESS_ROOT = file.path(case_root, "vscode-R"),
+    VSCODE_R_SESS_CONSENT_DIRECTORY = consent,
+    VSCODE_R_TEST_REPOSITORIES = record
+  )
+  previous <- Sys.getenv(names(environment), unset = NA_character_)
+  on.exit(
+    {
+      Sys.unsetenv(names(environment))
+      if (!all(is.na(previous))) do.call(Sys.setenv, as.list(previous[!is.na(previous)]))
+    },
+    add = TRUE
+  )
+  do.call(Sys.setenv, as.list(environment))
+  output <- suppressWarnings(system2(
+    r_binary,
+    shQuote(c("--no-site-file", "--no-environ", "--slave", "--no-save", "-e", "invisible()")),
+    stdout = TRUE,
+    stderr = TRUE
+  ))
+  if (!file.exists(record)) {
+    stop(paste(output, collapse = "\n"))
+  }
+  stopifnot(identical(readRDS(record), c(P3M = "https://p.invalid", CRAN = "https://c.invalid")))
+})
+
 unlink(root, recursive = TRUE)
 cat("manual attach consent bridge tests passed\n")

@@ -91,6 +91,8 @@ export async function installSessRuntime(
         ]) {
             fs.copyFileSync(path.join(extensionPath, 'R', file), path.join(resources, file));
         }
+        // Known limitation: --vanilla skips .Rprofile and Rprofile.site, so the installer cannot see
+        // repositories configured only there. See website/docs/features/r-interactive.md.
         await new Promise<void>((resolve, reject) => {
             const child = spawn(
                 rPath,
