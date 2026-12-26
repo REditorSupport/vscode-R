@@ -38,11 +38,14 @@ suite('R command context', () => {
         assert.match(warn.firstCall.args[0], /folder/i);
     });
 
-    test('Workspace actions tolerate a missing tree item', async () => {
+    test('Workspace actions ignore missing and malformed tree items', async () => {
+        const warn = sandbox.stub(vscode.window, 'showWarningMessage');
         for (const command of ['r.workspaceViewer.view', 'r.workspaceViewer.remove']) {
             await vscode.commands.executeCommand(command);
             await vscode.commands.executeCommand(command, null);
+            await vscode.commands.executeCommand(command, { owner: {}, rootName: 'x', label: [] });
         }
+        sinon.assert.notCalled(warn);
         sinon.assert.notCalled(sendText);
     });
 
@@ -72,6 +75,80 @@ suite('R command context', () => {
         editor.selection = new vscode.Selection(0, 0, 0, 0);
         await vscode.commands.executeCommand('r.selectCurrentChunk', chunks, 0);
         assert.ok(editor.selection.isEmpty);
+    });
+
+    test('chunk commands ignore malformed lists without falling back to the editor', async () => {
+        const document = await vscode.workspace.openTextDocument({
+            language: 'r',
+            content: '# %%\nx <- 1\n# %%\ny <- 2',
+        });
+        const selection = new vscode.Selection(0, 0, 0, 0);
+        const editor = { document, selection };
+        sandbox.stub(vscode.window, 'activeTextEditor').value(editor);
+        const chunks = getChunks(document);
+        const missingRange = { ...chunks[1], codeRange: undefined };
+        const staleEnd = { ...chunks[1], endLine: document.lineCount };
+        for (const command of [
+            'r.selectCurrentChunk',
+            'r.goToPreviousChunk',
+            'r.goToNextChunk',
+            'r.runCurrentChunk',
+            'r.runCurrentChunkAndMove',
+            'r.runPreviousChunk',
+            'r.runNextChunk',
+            'r.runAboveChunks',
+            'r.runCurrentAndBelowChunks',
+            'r.runBelowChunks',
+            'r.runAllChunks',
+        ]) {
+            for (const arg of [
+                null,
+                {},
+                [null],
+                [chunks[0], missingRange],
+                [chunks[0], staleEnd],
+            ]) {
+                await vscode.commands.executeCommand(command, arg, 0);
+                assert.strictEqual(editor.selection, selection, command);
+                sinon.assert.notCalled(sendText);
+            }
+        }
+
+        await vscode.commands.executeCommand('r.runCurrentChunk', chunks, document.lineCount);
+        sinon.assert.notCalled(sendText);
+
+        await vscode.commands.executeCommand('r.runCurrentChunk');
+        await vscode.commands.executeCommand('r.runCurrentChunk', chunks, 2);
+        assert.deepStrictEqual(sendText.args, [['x <- 1'], ['y <- 2']]);
+    });
+
+    test('r.runChunks rejects malformed ranges without consuming R Markdown parameters', async () => {
+        const document = await vscode.workspace.openTextDocument({
+            language: 'rmd',
+            content: '---\nparams:\n  n: 2\n---\n```{r}\ny <- params$n\n```',
+        });
+        sandbox.stub(vscode.window, 'activeTextEditor').value({ document });
+        const range = document.lineAt(5).range;
+        await vscode.commands.executeCommand('r.runChunks');
+        const fractional = new vscode.Range(0.5, 0, 1, 0);
+        const pastLastLine = new vscode.Range(0, 0, document.lineCount, 0);
+        const pastLastColumn = range.with({ end: range.end.translate(0, 1) });
+        for (const arg of [
+            null,
+            {},
+            [],
+            [undefined],
+            [range, null],
+            [fractional],
+            [range, pastLastLine],
+            [pastLastColumn],
+        ]) {
+            await vscode.commands.executeCommand('r.runChunks', arg);
+        }
+        sinon.assert.notCalled(sendText);
+
+        await vscode.commands.executeCommand('r.runChunks', [range]);
+        assert.deepStrictEqual(sendText.args, [['params <- list(n = 2)'], ['y <- params$n']]);
     });
 
     for (const [command, expression, expected] of [

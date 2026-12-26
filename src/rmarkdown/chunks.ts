@@ -219,14 +219,6 @@ function getNextChunk(chunks: RMarkdownChunk[], line: number): RMarkdownChunk | 
     }
 }
 
-// Helpers
-function _getChunks(): RMarkdownChunk[] {
-    const textEditor = vscode.window.activeTextEditor;
-    if (!textEditor) {
-        return [];
-    }
-    return getChunks(textEditor.document);
-}
 function _getStartLine(): number {
     const textEditor = vscode.window.activeTextEditor;
     if (!textEditor) {
@@ -238,19 +230,60 @@ export function isWithinChunk(chunk: RMarkdownChunk, line: number = _getStartLin
     return line >= chunk.startLine && line <= chunk.endLine;
 }
 
+// getText can throw on fractional positions or silently clip a stale range.
+export function isChunkRange(range: unknown, document: vscode.TextDocument): range is vscode.Range {
+    return (
+        range instanceof vscode.Range &&
+        Number.isInteger(range.start.line) &&
+        Number.isInteger(range.start.character) &&
+        Number.isInteger(range.end.line) &&
+        Number.isInteger(range.end.character) &&
+        document.validateRange(range).isEqual(range)
+    );
+}
+
+// Keyboard shortcuts omit the arguments. CodeLens supplies an ordered list
+// with one-based IDs. Never fall back to the active editor for malformed input.
+function withChunks<T>(command: (chunks: RMarkdownChunk[], line: number) => T) {
+    return (chunks?: RMarkdownChunk[], line = _getStartLine()) => {
+        const document = vscode.window.activeTextEditor?.document;
+        if (!document || !Number.isInteger(line) || line < 0 || line >= document.lineCount) {
+            return;
+        }
+        if (chunks === undefined) {
+            return command(getChunks(document), line);
+        }
+        if (!Array.isArray(chunks)) {
+            return;
+        }
+        // A CodeLens can outlive the lines it was generated for.
+        for (const [index, chunk] of chunks.entries()) {
+            if (
+                chunk?.id !== index + 1 ||
+                !Number.isInteger(chunk.startLine) ||
+                chunk.startLine < 0 ||
+                !Number.isInteger(chunk.endLine) ||
+                chunk.endLine < chunk.startLine ||
+                chunk.endLine >= document.lineCount ||
+                !isChunkRange(chunk.codeRange, document)
+            ) {
+                return;
+            }
+        }
+        return command(chunks, line);
+    };
+}
+
 export function createChunkCommands(
     runChunksInTerm: (ranges: vscode.Range[]) => Promise<void>,
     runSource: (echo: boolean) => Promise<void>,
 ) {
-    async function runCurrentChunk(
-        chunks: RMarkdownChunk[] = _getChunks(),
-        line: number = _getStartLine(),
-    ): Promise<void> {
+    const runCurrentChunk = withChunks(async (chunks, line) => {
         const currentChunk = getCurrentChunk(chunks, line);
         if (currentChunk) {
             await runChunksInTerm([currentChunk.codeRange]);
         }
-    }
+    });
 
     function runSourceWithEcho(options?: { runChunkAtCursor?: boolean }): Promise<void> {
         const editor = vscode.window.activeTextEditor;
@@ -264,10 +297,7 @@ export function createChunkCommands(
         return runSource(true);
     }
 
-    async function runCurrentChunkAndMove(
-        chunks: RMarkdownChunk[] = _getChunks(),
-        line: number = _getStartLine(),
-    ): Promise<void> {
+    const runCurrentChunkAndMove = withChunks(async (chunks, line) => {
         const currentChunk = getCurrentChunk(chunks, line);
         if (currentChunk) {
             await runChunksInTerm([currentChunk.codeRange]);
@@ -276,12 +306,9 @@ export function createChunkCommands(
         if (nextChunk) {
             void goToChunk(nextChunk);
         }
-    }
+    });
 
-    async function runPreviousChunk(
-        chunks: RMarkdownChunk[] = _getChunks(),
-        line: number = _getStartLine(),
-    ): Promise<void> {
+    const runPreviousChunk = withChunks(async (chunks, line) => {
         const currentChunk = getCurrentChunk(chunks, line);
         const previousChunk = getPreviousChunk(chunks, line);
 
@@ -292,12 +319,9 @@ export function createChunkCommands(
         } else if (previousChunk && previousChunk !== currentChunk) {
             await runChunksInTerm([previousChunk.codeRange]);
         }
-    }
+    });
 
-    async function runNextChunk(
-        chunks: RMarkdownChunk[] = _getChunks(),
-        line: number = _getStartLine(),
-    ): Promise<void> {
+    const runNextChunk = withChunks(async (chunks, line) => {
         const currentChunk = getCurrentChunk(chunks, line);
         const nextChunk = getNextChunk(chunks, line);
 
@@ -305,12 +329,9 @@ export function createChunkCommands(
         if (nextChunk && nextChunk !== currentChunk) {
             await runChunksInTerm([nextChunk.codeRange]);
         }
-    }
+    });
 
-    async function runAboveChunks(
-        chunks: RMarkdownChunk[] = _getChunks(),
-        line: number = _getStartLine(),
-    ): Promise<void> {
+    const runAboveChunks = withChunks(async (chunks, line) => {
         const currentChunk = getCurrentChunk(chunks, line);
         const previousChunk = getPreviousChunk(chunks, line);
         if (!currentChunk || !previousChunk) {
@@ -331,12 +352,9 @@ export function createChunkCommands(
             }
             await runChunksInTerm(codeRanges);
         }
-    }
+    });
 
-    async function runBelowChunks(
-        chunks: RMarkdownChunk[] = _getChunks(),
-        line: number = _getStartLine(),
-    ): Promise<void> {
+    const runBelowChunks = withChunks(async (chunks, line) => {
         const currentChunk = getCurrentChunk(chunks, line);
         const nextChunk = getNextChunk(chunks, line);
         if (!currentChunk || !nextChunk) {
@@ -357,12 +375,9 @@ export function createChunkCommands(
             }
             await runChunksInTerm(codeRanges);
         }
-    }
+    });
 
-    async function runCurrentAndBelowChunks(
-        chunks: RMarkdownChunk[] = _getChunks(),
-        line: number = _getStartLine(),
-    ): Promise<void> {
+    const runCurrentAndBelowChunks = withChunks(async (chunks, line) => {
         const currentChunk = getCurrentChunk(chunks, line);
         if (!currentChunk) {
             return;
@@ -379,9 +394,9 @@ export function createChunkCommands(
             }
         }
         await runChunksInTerm(codeRanges);
-    }
+    });
 
-    async function runAllChunks(chunks: RMarkdownChunk[] = _getChunks()): Promise<void> {
+    const runAllChunks = withChunks(async (chunks) => {
         const firstChunkId = 1;
         const lastChunkId = chunks.length;
 
@@ -394,7 +409,7 @@ export function createChunkCommands(
             }
         }
         await runChunksInTerm(codeRanges);
-    }
+    });
 
     return {
         runCurrentChunk,
@@ -420,45 +435,32 @@ async function goToChunk(chunk: RMarkdownChunk) {
     await vscode.commands.executeCommand('revealLine', { lineNumber: line, at: 'center' });
 }
 
-export function goToPreviousChunk(
-    chunks: RMarkdownChunk[] = _getChunks(),
-    line: number = _getStartLine(),
-): void {
+export const goToPreviousChunk = withChunks((chunks, line) => {
     const previousChunk = getPreviousChunk(chunks, line);
     if (previousChunk) {
         void goToChunk(previousChunk);
     }
-}
+});
 
-export function goToNextChunk(
-    chunks: RMarkdownChunk[] = _getChunks(),
-    line: number = _getStartLine(),
-): void {
+export const goToNextChunk = withChunks((chunks, line) => {
     const nextChunk = getNextChunk(chunks, line);
     if (nextChunk) {
         void goToChunk(nextChunk);
     }
-}
+});
 
-export function selectCurrentChunk(
-    chunks: RMarkdownChunk[] = _getChunks(),
-    line: number = _getStartLine(),
-): void {
+export const selectCurrentChunk = withChunks((chunks, line) => {
     const editor = vscode.window.activeTextEditor;
     const currentChunk = getCurrentChunk(chunks, line);
     if (!editor || !currentChunk || !isWithinChunk(currentChunk, line)) {
         return;
     }
-    // A CodeLens can outlive the lines it was generated for.
     const { startLine, endLine } = currentChunk;
-    if (endLine >= editor.document.lineCount) {
-        return;
-    }
     editor.selection = new vscode.Selection(
         new vscode.Position(startLine, 0),
         editor.document.lineAt(endLine).range.end,
     );
-}
+});
 
 export function getCodeLenses(
     chunks: RMarkdownChunk[],
