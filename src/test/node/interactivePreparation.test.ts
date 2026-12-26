@@ -13,12 +13,15 @@ suite('Interactive sess installer repositories', function () {
         'HOME',
         'R_USER',
         'VSCODE_R_SESS_REPO',
+        'R_DEFAULT_PACKAGES',
+        'R_REPOSITORIES',
     ];
     const previousDirectory = process.cwd();
     const previous = new Map(changed.map((name) => [name, process.env[name]]));
     let root: string;
     let extension: string;
     let siteProfile: string;
+    let home: string;
 
     setup(() => {
         root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'r-sess-repositories-')));
@@ -52,7 +55,7 @@ sess_install_dependencies <- function(packages, library, repos) {
             siteProfile,
             'options(repos = c(P3M = "https://user:secret@p.invalid/cran", CRAN = "https://c.invalid/cran"))\n',
         );
-        const home = path.join(root, 'home');
+        home = path.join(root, 'home');
         const project = path.join(root, 'project');
         fs.mkdirSync(home);
         fs.mkdirSync(project);
@@ -67,6 +70,8 @@ sess_install_dependencies <- function(packages, library, repos) {
         delete process.env.R_PROFILE_USER;
         delete process.env.R_ENVIRON_USER;
         delete process.env.VSCODE_R_SESS_REPO;
+        delete process.env.R_DEFAULT_PACKAGES;
+        delete process.env.R_REPOSITORIES;
         Object.assign(process.env, { R_PROFILE: siteProfile, HOME: home, R_USER: home });
         process.chdir(project);
     });
@@ -105,6 +110,22 @@ sess_install_dependencies <- function(packages, library, repos) {
         assert.ok(!output.includes('secret'));
     });
 
+    test('uses the default mirror of the user when R starts without its default packages', async () => {
+        // utils sets the default repositories when it loads, which it does not do at this startup.
+        fs.writeFileSync(path.join(home, '.Renviron'), 'R_DEFAULT_PACKAGES=NULL\n');
+        fs.writeFileSync(siteProfile, '');
+        fs.mkdirSync(path.join(home, '.R'));
+        fs.writeFileSync(
+            path.join(home, '.R', 'repositories'),
+            'menu_name\tURL\tdefault\tsource\twin.binary\tmac.binary\n' +
+                'CRAN\tCRAN\thttps://mirror.invalid/cran\tTRUE\tTRUE\tTRUE\tTRUE\n',
+        );
+        assert.deepStrictEqual(reported(await report()), [
+            'repository CRAN=https://mirror.invalid/cran',
+            'agent user-profile-agent',
+        ]);
+    });
+
     test('an explicit repository takes precedence', async () => {
         process.env.VSCODE_R_SESS_REPO = 'https://explicit.invalid/cran';
         assert.deepStrictEqual(reported(await report()), [
@@ -116,7 +137,7 @@ sess_install_dependencies <- function(packages, library, repos) {
     test('continues with the defaults of R when a startup file fails', async () => {
         fs.appendFileSync(siteProfile, 'stop("broken startup file")\n');
         const output = await report();
-        assert.match(output, /Could not read the repositories set in the R startup files/);
+        assert.match(output, /Continuing without the startup options/);
         assert.match(output, /^repository /m);
         assert.doesNotMatch(output, /p\.invalid/);
     });

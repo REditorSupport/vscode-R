@@ -22,8 +22,10 @@ async function saveStartupOptions(
     directory: string,
     file: string,
 ): Promise<boolean> {
+    // utils sets the defaults of these options when it loads, and R_DEFAULT_PACKAGES can keep it
+    // from loading at startup.
     const code =
-        "base::saveRDS(base::options('repos','HTTPUserAgent'),base::Sys.getenv('VSCODE_R_SESS_OPTIONS'))";
+        "base::loadNamespace('utils');base::saveRDS(base::options('repos','HTTPUserAgent'),base::Sys.getenv('VSCODE_R_SESS_OPTIONS'))";
     // Ignore the output: startup files can print anything, and an open pipe
     // could outlive the timeout.
     const completed = await new Promise<boolean>((resolve) => {
@@ -143,7 +145,7 @@ export async function installSessRuntime(
             const saved = await saveStartupOptions(rPath, temporary, optionsFile);
             if (!saved) {
                 log(
-                    'Could not read the repositories set in the R startup files. Using the default repositories of R.\n',
+                    'Could not read the repositories set in the R startup files. Continuing without the startup options.\n',
                 );
             }
             await new Promise<void>((resolve, reject) => {

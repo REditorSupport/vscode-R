@@ -23,7 +23,7 @@ local({
     if (is.list(startup_options)) {
       options(startup_options)
     } else {
-      message("Could not read the R startup options. Using the default repositories of R.")
+      message("Could not read the R startup options. Continuing without the startup options.")
     }
   }
   library_arg <- if (length(args) >= 3L) args[3L] else ""
