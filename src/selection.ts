@@ -2,7 +2,7 @@
 
 import { commands, Position, Range, TextEditor, window, workspace } from 'vscode';
 
-import { LineCache } from './lineCache';
+import { LineCache, narrowToStatement } from './lineCache';
 
 export function getWordOrSelection(): string | undefined {
     const textEditor = window.activeTextEditor;
@@ -248,6 +248,7 @@ export function extendSelection(
     let flagAbort = false;
     const unmatched = { 0: [] as string[], 1: [] as string[] };
     let quoteChar = '';
+    let joinedBrace = false;
     while (!flagAbort && !(flagsFinish[0] && flagsFinish[1])) {
         const { nextChar, nextPos, isEndOfCodeLine, isEndOfFile } = getNextChar(
             poss[lookingForward ? 1 : 0],
@@ -257,6 +258,16 @@ export function extendSelection(
             lineCount,
         );
         poss[lookingForward ? 1 : 0] = nextPos;
+        if (
+            !lookingForward &&
+            nextPos.character === -1 &&
+            !isEndOfCodeLine &&
+            !unmatched[0].length &&
+            getLineFromCache(nextPos.line - 1).endsWith('{')
+        ) {
+            // Going on to the line above only because it seems to end in an operator.
+            joinedBrace = true;
+        }
         if (quoteChar === '') {
             if (isQuote(nextChar)) {
                 quoteChar = nextChar;
@@ -305,7 +316,11 @@ export function extendSelection(
         return { startLine: line, endLine: line };
     }
 
-    return { startLine: poss[0].line, endLine: poss[1].line };
+    const selected = { startLine: poss[0].line, endLine: poss[1].line };
+    // A `#` in a string, as in `test_that("works (#123)", {`, can make a line look like it ends in
+    // an operator and a comment, which joins the first statement of the block to the whole call
+    // (#2049). Reading the lines as R code tells whether the `{` ends its line.
+    return joinedBrace ? narrowToStatement(line, getLine, selected) : selected;
 }
 
 /**
