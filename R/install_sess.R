@@ -15,6 +15,17 @@ local({
   } else {
     Sys.getenv("VSCODE_R_SESS_REPO", unset = "")
   }
+  # The repository options of a normal R startup, which --vanilla skips.
+  options_file <- Sys.getenv("VSCODE_R_SESS_OPTIONS", unset = "")
+  if (nzchar(options_file)) {
+    startup_options <- tryCatch(readRDS(options_file), error = function(e) NULL)
+    unlink(options_file) # Repository URLs can contain credentials.
+    if (is.list(startup_options)) {
+      options(startup_options)
+    } else {
+      message("Could not read the R startup options. Continuing without the startup options.")
+    }
+  }
   library_arg <- if (length(args) >= 3L) args[3L] else ""
 
   if (!file.exists(file.path(pkg_path, "DESCRIPTION"))) {
@@ -34,7 +45,7 @@ local({
   if (!length(script_files)) {
     stop("Cannot locate install_sess.R")
   }
-  script_directory <- dirname(tail(script_files, 1))
+  script_directory <- dirname(utils::tail(script_files, 1))
   source(file.path(script_directory, "sess_source.R"), local = TRUE)
   expected_revision <- sess_source_revision(file.path(pkg_path, "DESCRIPTION"))
   if (is.null(expected_revision)) {

@@ -441,6 +441,13 @@ local({
   }
   stopifnot(identical(requested(""), c(P3M = "https://p.invalid", CRAN = "https://c.invalid")))
   stopifnot(identical(requested("https://explicit.invalid"), "https://explicit.invalid"))
+  # An unreadable options file does not prevent the installation.
+  options_file <- file.path(staged, "options.rds")
+  writeLines("not an RDS file", options_file)
+  Sys.setenv(VSCODE_R_SESS_OPTIONS = options_file)
+  on.exit(Sys.unsetenv("VSCODE_R_SESS_OPTIONS"), add = TRUE)
+  stopifnot(identical(requested("https://explicit.invalid"), "https://explicit.invalid"))
+  stopifnot(!file.exists(options_file))
 })
 
 Sys.unsetenv(c(
