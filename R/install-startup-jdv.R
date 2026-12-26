@@ -53,8 +53,12 @@ for (key in c("libraries", "packageType")) {
 # to offer an installation, and says how to configure one, when none is usable.
 options(repos = environment$repos, pkgType = environment$packageType[[1L]], timeout = 30)
 # Package Manager serves Linux binaries only to a user agent that identifies R and the platform.
-if (!is.null(environment$userAgent)) {
-  options(HTTPUserAgent = environment$userAgent[[1L]])
+# A session can unset it with NULL, which has its own key because an absent userAgent keeps the
+# default. `$` would match userAgentNull partially.
+if (!is.null(environment[["userAgentNull"]])) {
+  options(HTTPUserAgent = NULL)
+} else if (!is.null(environment[["userAgent"]])) {
+  options(HTTPUserAgent = environment[["userAgent"]][[1L]])
 }
 tool <- new.env()
 sys.source(library_helper, envir = tool)

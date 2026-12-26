@@ -346,7 +346,8 @@ local({
   writeLines(
     c(
       "report <- function(...) {",
-      "  message('agent: ', getOption('HTTPUserAgent'))",
+      "  agent <- getOption('HTTPUserAgent')",
+      "  message(if (is.null(agent)) 'agent is NULL' else paste('agent:', agent))",
       "  NULL",
       "}",
       "tool_library_plan <- report",
@@ -358,6 +359,13 @@ local({
     reported <- run_worker(action, agent_file, agent_helper)
     stopifnot(identical(reported$status, 0L))
     stopifnot("agent: R/9.9.9 (session agent)" %in% reported$output)
+  }
+  # A session can also unset the user agent, unlike a file that does not mention it.
+  writeLines(c(readLines(environment_file), "userAgentNull=TRUE"), agent_file)
+  for (action in c("plan", "install")) {
+    reported <- run_worker(action, agent_file, agent_helper)
+    stopifnot(identical(reported$status, 0L))
+    stopifnot("agent is NULL" %in% reported$output)
   }
   # Without a usable repository the worker declines like the terminal does,
   # rather than substituting one the session did not configure.
