@@ -4,32 +4,33 @@
 
 ### Compatibility and upgrade notes
 
-- On desktop, if no R path is configured and R cannot be found, R source files now use **experimental** language features from webR, a WebAssembly build of R. The first use downloads webR and its packages. To disable this fallback, set `r.lsp.runtime` to `"native"`. (#2004)
-- The VS Code data and list viewers now require jdv 0.1.2 or later. R terminals and R Interactive offer to install it when they start or attach. (#2074)
-- After `$` and `@`, members from the live R session are now suggested automatically only when no other extension or language server has suggestions. Run **R: Complete from R Session** to choose from them at any time. (#2063)
+- On desktop, if no R path is configured and R cannot be found, R and R Markdown files now use **experimental** language features from webR, a WebAssembly build of R. The first use downloads webR and its packages from the internet. To disable this fallback, set `r.lsp.runtime` to `"native"` and reload the window. (#2004, #2083)
+- The VS Code data and list viewers now require jdv 0.1.2 or later. If needed, vscode-R offers to install it when you start or attach an R terminal, or start or connect to an arf session. (#2074)
+- Restart R in terminals opened before the update before attaching them again. R Interactive sessions that are already running can still be reconnected, but need a restart to use the new viewer and completion features. Restarting R discards its in-memory objects.
+- After `$` or `@`, members from the live R session are now suggested automatically only when higher-priority completion providers, such as a language server, have no suggestions. Run the new **R: Complete from R Session** command to choose from the live members directly. (#2063)
 
 ### New features
 
-- **Experimental:** R Interactive can run on webR, without installing R or arf. Choose **webR** when you create a session. (#2005)
+- **Experimental:** R Interactive can run on webR, without installing R or arf. Choose **webR** when you create a session. (#2005, #2007)
 - **Experimental:** vscode-R now runs in VS Code for the Web, such as vscode.dev, with language features and R Interactive on webR. (#2006)
-- Opening a function or method from the Workspace viewer or with `View()` now shows its definition in a read-only editor. Each tab keeps a snapshot of the definition. (#2059)
+- Viewing a function or method from the Workspace viewer or with `View()` shows its definition again, now in a read-only editor. Symbols, formulas, and calls open the same way. Each tab keeps a snapshot of the object. (#2073, #2074)
 - The Workspace viewer now shows the class and available dimensions of Arrow and Polars objects, such as `FileSystemDataset: ? x 3`, without scanning data to count rows. Polars lazy frames show only their class. (#2072)
-- Added **R: Complete from R Session**, which inserts a member of a live R object after `$` or `@`. (#2063)
 - Turn off the new `r.session.editorFeatures` setting to stop automatic completion, hover, and signature help from the R session while keeping the Workspace viewer. (#2064)
 - Session completion after `@` now includes S7 properties. (#2061)
 
 ### Improvements and bug fixes
 
 - Session completion no longer mistakes methods of objects such as Arrow tables and Polars data frames for columns, and it quotes names that need backticks. (#2061, #2062)
-- Hover information from the R session is now labeled and appears alongside documentation from other providers. (#2064)
+- Hover information from the R session is now labeled and can appear alongside documentation from other providers. (#2064)
 - In the data viewer, column types and the full values of clipped cells now appear on hover or keyboard focus. **Reset view** now restores the default page size. (#2097)
 - A variable that cannot be read no longer prevents the Workspace viewer from listing the others. It is shown as `(unavailable)`. (#2076)
 - Fixed a `could not find function "head"` warning when R starts with a named list or data frame in the global environment. (#2056)
 - Fixed standard plots after changing the working directory when `TMPDIR` is a relative path. (#2078)
 - In remote windows, a terminal opened from the **R Terminal** profile now takes focus. (#1839)
-- R Help now reports a failed topic lookup once, with the cause. Commands no longer fail when a keybinding omits its arguments or a chunk has changed. (#2096, #2114)
+- R Help now reports a failed topic lookup once, with the cause. (#2096)
+- Commands now handle missing arguments and outdated chunk positions safely, and commands that need keybinding arguments no longer appear in the Command Palette. (#2096, #2114)
 - Missing dependencies of sess are now installed from all configured R repositories, not only `CRAN`. On Linux, this allows binary packages from Posit Public Package Manager. (#2079)
-- R Interactive now uses repositories set in `Rprofile.site` or in the `.Rprofile` of your home directory to install the dependencies of sess, and can install jdv from Posit Public Package Manager binaries on Linux. (#2080)
+- For arf sessions, R Interactive now uses repositories set in `Rprofile.site` or in the `.Rprofile` of your home directory to install the dependencies of sess, and can install jdv from Posit Public Package Manager binaries on Linux. (#2080)
 
 **Full Changelog**: <https://github.com/REditorSupport/vscode-R/compare/v3.6.0...v3.8.0>
 
