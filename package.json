@@ -2694,7 +2694,8 @@
     },
     "configurationDefaults": {
       "[r]": {
-        "editor.wordSeparators": "`~!@#$%^&*()-=+[{]}\\|;:'\",<>/"
+        "editor.wordSeparators": "`~!@#$%^&*()-=+[{]}\\|;:'\",<>/",
+        "editor.tabSize": 2
       }
     },
     "taskDefinitions": [
