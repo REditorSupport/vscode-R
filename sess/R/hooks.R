@@ -374,6 +374,8 @@ runtime_start <- function(
     new_plot <- function() {
       if (check_null_dev()) {
         plot_updated <<- TRUE
+        # R skips the task callback if the command fails; poll_connection() then runs this.
+        .runtime_set_field("check_plot", update_plot)
       }
     }
 
@@ -385,6 +387,7 @@ runtime_start <- function(
     })
 
     update_plot <- function(..., notify = TRUE) {
+      .runtime_set_field("check_plot", NULL)
       tryCatch(
         {
           if (check_null_dev()) {

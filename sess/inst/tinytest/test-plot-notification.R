@@ -77,3 +77,46 @@ local({
   sess:::runtime_stop()
   expect_equal(grDevices::dev.cur(), original_device)
 })
+
+# R skips task callbacks when a command fails, so its plot is announced at the next
+# prompt. While a command runs the event loop, its plot still has to wait (#1575).
+if (.Platform$OS.type == "unix") {
+  local({
+    log <- tempfile()
+    file.create(log)
+    r <- processx::process$new(
+      file.path(R.home("bin"), "R"),
+      c("--vanilla", "--interactive"),
+      stdin = "|",
+      env = c("current", LOG = log, R_LIBS = paste(.libPaths(), collapse = ":"))
+    )
+    on.exit(r$kill(), add = TRUE)
+    # Run a command and wait until the log has this many lines.
+    run <- function(command, lines) {
+      r$write_input(paste0(command, "\n"))
+      deadline <- Sys.time() + 10
+      while (length(readLines(log)) < lines && Sys.time() < deadline) {
+        Sys.sleep(0.05)
+      }
+    }
+    run(
+      '{
+        notify <- function(method, ...) write(method, Sys.getenv("LOG"), append = TRUE)
+        assignInNamespace("notify_client", notify, "sess")
+        env <- sess:::.sess_env
+        cons <- processx::conn_create_pipepair()
+        env$con <- cons[[2L]]
+        env$latest_plot_path <- tempfile()
+        sess:::runtime_start(use_rstudioapi = FALSE, plot_backend = "standard")
+        sess:::poll_connection()
+      }',
+      1L
+    )
+    run('{ plot(1); stop("failed") }', 2L)
+    run('{ plot(2); for (i in 1:5) later::run_now(0.05); notify("ended") }', 5L)
+    expect_identical(
+      readLines(log),
+      c("workspace_updated", "plot_updated", "ended", "plot_updated", "workspace_updated")
+    )
+  })
+}
