@@ -752,6 +752,11 @@ poll_connection <- function(generation = .sess_env$transport_generation, pending
   }
   if (current()) {
     later::later(function() poll_connection(generation), 0.01)
+    # Two frames mean that later called this at the prompt, not while a command runs.
+    # This comes last, so that an error or interrupt in it cannot end the polling.
+    if (sys.nframe() == 2L && is.function(.sess_env$check_plot)) {
+      .sess_env$check_plot()
+    }
   }
 }
 
