@@ -75,6 +75,7 @@ local({
   expect_equal(grDevices::dev.cur(), getOption("sess.null_dev"))
   expect_inherits(sess_env$latest_plot_record, "recordedplot")
   sess:::runtime_stop()
+  expect_false("check_plot" %in% ls(sess_env))
   expect_equal(grDevices::dev.cur(), original_device)
 })
 
@@ -101,22 +102,26 @@ if (.Platform$OS.type == "unix") {
     }
     run(
       '{
-        notify <- function(method, ...) write(method, Sys.getenv("LOG"), append = TRUE)
+        log <- Sys.getenv("LOG")
+        notify <- function(method, ...) {
+          if (method != "workspace_updated") cat(paste0(method, "\\n"), file = log, append = TRUE)
+        }
         assignInNamespace("notify_client", notify, "sess")
         env <- sess:::.sess_env
+        fail <- function() { env$check_plot <- FALSE; notify("error"); stop() }
         cons <- processx::conn_create_pipepair()
         env$con <- cons[[2L]]
         env$latest_plot_path <- tempfile()
         sess:::runtime_start(use_rstudioapi = FALSE, plot_backend = "standard")
         sess:::poll_connection()
       }',
-      1L
+      0L
     )
+    # An error in the check itself must not end the polling.
+    run('{ env$check_plot <- fail; stop() }', 1L)
     run('{ plot(1); stop("failed") }', 2L)
+    run('notify("next")', 3L)
     run('{ plot(2); for (i in 1:5) later::run_now(0.05); notify("ended") }', 5L)
-    expect_identical(
-      readLines(log),
-      c("workspace_updated", "plot_updated", "ended", "plot_updated", "workspace_updated")
-    )
+    expect_identical(readLines(log), c("error", "plot_updated", "next", "ended", "plot_updated"))
   })
 }

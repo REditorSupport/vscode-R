@@ -387,7 +387,7 @@ runtime_start <- function(
     })
 
     update_plot <- function(..., notify = TRUE) {
-      .runtime_set_field("check_plot", NULL)
+      .runtime_set_field("check_plot", FALSE)
       tryCatch(
         {
           if (check_null_dev()) {
