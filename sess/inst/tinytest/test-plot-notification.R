@@ -118,7 +118,7 @@ if (.Platform$OS.type == "unix") {
       0L
     )
     # An error in the check itself must not end the polling.
-    run('{ env$check_plot <- fail; stop() }', 1L)
+    run("{ env$check_plot <- fail; stop() }", 1L)
     run('{ plot(1); stop("failed") }', 2L)
     run('notify("next")', 3L)
     run('{ plot(2); for (i in 1:5) later::run_now(0.05); notify("ended") }', 5L)
