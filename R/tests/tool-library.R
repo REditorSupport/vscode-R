@@ -312,7 +312,11 @@ local({
     ),
     environment_file
   )
-  run_worker <- function(action, environment = environment_file) {
+  run_worker <- function(
+    action,
+    environment = environment_file,
+    helper = normalizePath("R/tool-library.R", winslash = "/")
+  ) {
     output <- suppressWarnings(system2(
       file.path(R.home("bin"), "Rscript"),
       c(
@@ -322,7 +326,7 @@ local({
         action,
         "999.0.0",
         shQuote(root_path),
-        shQuote(normalizePath("R/tool-library.R", winslash = "/")),
+        shQuote(helper),
         shQuote(file.path(root, "startup-plan.rds"))
       ),
       stdout = TRUE,
@@ -331,6 +335,37 @@ local({
     status <- attr(output, "status")
     attr(output, "status") <- NULL
     list(status = if (is.null(status)) 0L else status, output = output)
+  }
+  # Both steps download with the user agent of the session.
+  agent_file <- file.path(root, "startup-environment-agent")
+  writeLines(
+    c(readLines(environment_file), paste0("userAgent=", encode("R/9.9.9 (session agent)"))),
+    agent_file
+  )
+  agent_helper <- file.path(root, "report-agent.R")
+  writeLines(
+    c(
+      "report <- function(...) {",
+      "  agent <- getOption('HTTPUserAgent')",
+      "  message(if (is.null(agent)) 'agent is NULL' else paste('agent:', agent))",
+      "  NULL",
+      "}",
+      "tool_library_plan <- report",
+      "tool_library_install <- report"
+    ),
+    agent_helper
+  )
+  for (action in c("plan", "install")) {
+    reported <- run_worker(action, agent_file, agent_helper)
+    stopifnot(identical(reported$status, 0L))
+    stopifnot("agent: R/9.9.9 (session agent)" %in% reported$output)
+  }
+  # A session can also unset the user agent, unlike a file that does not mention it.
+  writeLines(c(readLines(environment_file), "userAgentNull=TRUE"), agent_file)
+  for (action in c("plan", "install")) {
+    reported <- run_worker(action, agent_file, agent_helper)
+    stopifnot(identical(reported$status, 0L))
+    stopifnot("agent is NULL" %in% reported$output)
   }
   # Without a usable repository the worker declines like the terminal does,
   # rather than substituting one the session did not configure.

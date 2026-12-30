@@ -145,6 +145,10 @@ exports.run = async () => {
         }
 
         await vscode.window.showTextDocument(first);
+        await command('r.runCommand');
+        await command('r.runCommand', null);
+        assert(!vscode.workspace.notebookDocuments.some(doc => doc.notebookType === 'r-interactive'),
+            'Run Command opened an R session without an expression.');
         const edit = new vscode.WorkspaceEdit();
         edit.replace(first.uri, new vscode.Range(0,0,0,9),'triple_it');
         assert(await vscode.workspace.applyEdit(edit), 'Could not edit R document.');

@@ -166,7 +166,7 @@ export function ToRStringLiteral(s: string, quote: string): string {
         '\v': '\\v',
     };
     const escaped = Array.from(s, (character) => {
-        if (character === '"' || character === "'") {
+        if (character === '"' || character === "'" || character === quote) {
             return !quote || character === quote ? `\\${character}` : character;
         }
         return escapes[character] ?? character;

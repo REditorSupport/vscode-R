@@ -2606,6 +2606,7 @@ export function getTableHtml(
 
     [class*="vscode"] div.ag-root-wrapper {
         background-color: var(--vscode-editor-background);
+        --ag-range-selection-border-color: var(--vscode-editorCursor-foreground, var(--vscode-focusBorder));
     }
 
     [class*="vscode"] div.ag-header {
@@ -2631,17 +2632,11 @@ export function getTableHtml(
     }
 
     [class*="vscode"] div.ag-row-even {
-        border: 0px;
         background-color: var(--vscode-editor-background);
     }
 
     [class*="vscode"] div.ag-row-odd {
-        border: 0px;
         background-color: var(--vscode-sideBar-background);
-    }
-
-    [class*="vscode"] div.ag-ltr div.ag-has-focus div.ag-cell-focus:not(div.ag-cell-range-selected) {
-        border-color: var(--vscode-editorCursor-foreground);
     }
 
     [class*="vscode"] div.ag-menu {

@@ -584,6 +584,31 @@ attach_peer <- function(mode = "accept") {
   )
 }
 
+# A relative TMPDIR must still identify the same session files after setwd().
+local({
+  peer <- attach_peer()
+  on.exit({
+    sess:::.transport_disconnect(silent = TRUE)
+    peer$close()
+  })
+  env <- new.env(parent = asNamespace("sess"))
+  env$connect <- sess::connect
+  environment(env$connect) <- env
+  env$tempdir <- function() {
+    "relative-tmp"
+  }
+  local({
+    previous <- setwd(tempdir())
+    on.exit(setwd(previous))
+    expect_true(env$connect(peer$path, use_rstudioapi = FALSE, plot_backend = "standard"))
+  })
+
+  directory <- normalizePath(file.path(tempdir(), "relative-tmp", "sess"), "/", mustWork = TRUE)
+  expect_identical(jsonlite::fromJSON(peer$request)$params$tempdir, directory)
+  expect_identical(sess:::.sess_env$latest_plot_path, file.path(directory, "sess_plot.png"))
+  expect_true(file.exists(sess:::.sess_env$latest_plot_path))
+})
+
 local({
   # attach accepts a split acknowledgement and preserves following frames
   peer <- attach_peer("split")

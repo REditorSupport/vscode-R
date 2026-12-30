@@ -69,9 +69,14 @@ workspace_length <- function(object) {
   }
   # unclass() can copy an entire classed vector. Check dispatch before using the
   # primitive length instead; unknown custom lengths belong to explicit queries.
+  if (has_base_method(object, "length")) NULL else length(object)
+}
+
+# Check for custom dispatch without forcing a method binding.
+has_base_method <- function(object, generic) {
   registry <- get(".__S3MethodsTable__.", envir = .BaseNamespaceEnv, inherits = FALSE)
-  has_method <- any(vapply(
-    paste0("length.", c(class(object), "default")),
+  any(vapply(
+    paste0(generic, ".", c(class(object), "default")),
     function(method) {
       # exists(mode = "any") does not force active bindings or promises. Treat an
       # ambiguous binding as a method; getS3method's function lookup would force it.
@@ -80,14 +85,154 @@ workspace_length <- function(object) {
     },
     logical(1)
   ))
-  if (has_method) NULL else length(object)
+}
+
+# The tables of other packages that the data viewer opens, described from the
+# metadata they already hold, as jdv lists them in its resource tree. An entry
+# with `dim` or `length` calls `generic`, so it matches only the
+# package's own classes as the first class, which keeps out subclasses defined
+# elsewhere, and an entry with `inherits` also requires that class, which keeps
+# out unrelated classes of the same name. Other entries are described by class
+# alone. The package methods read only stored metadata; nothing here may scan
+# data, run a query, or resolve a schema, since the Workspace view is
+# refreshed after every top-level command. Before calling the generic, its
+# candidate method names are checked in the global environment (see
+# workspace_user_method()); other methods that replace the package's own still
+# dispatch as usual, as in jdv.
+# Only the summary follows jdv's resource tree, which lists these objects as
+# leaves. R6 objects such as Arrow Tables stay expandable as environments, so
+# users can still open their methods from the Workspace view.
+workspace_foreign_tables <- list(
+  # Tables and record batches are materialized. A reader holds its schema and
+  # reports unknown rows without reading a batch.
+  list(
+    package = "arrow",
+    classes = c("Table", "RecordBatch", "RecordBatchReader", "RecordBatchStreamReader"),
+    inherits = "ArrowObject",
+    generic = "dim",
+    dim = function(x) dim(x)
+  ),
+  # dim() of a dataset or a query can scan or run the query to count rows, so
+  # only the columns are counted. names() reads the stored schema or the
+  # columns the query selected.
+  list(
+    package = "arrow",
+    classes = c("Dataset", "FileSystemDataset", "InMemoryDataset", "UnionDataset"),
+    inherits = "ArrowObject",
+    generic = "names",
+    dim = function(x) c(NA, length(names(x)))
+  ),
+  list(
+    package = "arrow",
+    classes = "arrow_dplyr_query",
+    generic = "names",
+    dim = function(x) c(NA, length(names(x)))
+  ),
+  list(
+    package = "polars",
+    classes = "polars_data_frame",
+    generic = "dim",
+    dim = function(x) dim(x)
+  ),
+  list(
+    package = "polars",
+    classes = "polars_series",
+    generic = "length",
+    length = function(x) length(x)
+  ),
+  # Resolving the schema of a lazy frame can read a file or remote storage,
+  # and reading the schema of a stream can wait on its producer.
+  list(package = "polars", classes = "polars_lazy_frame"),
+  list(package = "nanoarrow", classes = "nanoarrow_array_stream")
+)
+
+# Whether the global environment binds a method that dispatching `generic` on
+# `classes` would look up, such as `dim.Table`. Such a method could run user
+# code, and the method lookup would force an active binding of that name before
+# any method is called. exists() forces nothing. A failed check, for example
+# on a class name too long for a variable name, counts as a binding.
+# Any binding counts, even one that is not a function.
+# Known limitation: only the global environment is checked, and only for the
+# generic called here and for `$` on the object itself, which package methods
+# use to read its fields. Method lookup can still force active bindings outside
+# the global environment, or during other nested calls such as names.Schema,
+# even when the nested method name is bound in the global environment.
+workspace_user_method <- function(generic, classes) {
+  methods <- paste0(generic, ".", c(classes, "default"))
+  tryCatch(
+    any(vapply(
+      methods,
+      function(method) exists(method, envir = .GlobalEnv, mode = "any", inherits = FALSE),
+      logical(1)
+    )),
+    error = function(e) TRUE
+  )
+}
+
+# Non-negative whole numbers that a double holds exactly, the first possibly
+# NA, or NULL.
+workspace_counts <- function(values, n) {
+  if (!typeof(values) %in% c("integer", "double") || is.object(values) || length(values) != n) {
+    return(NULL)
+  }
+  values <- as.double(values)
+  known <- if (n > 1L && is.na(values[[1L]])) values[-1L] else values
+  if (
+    anyNA(known) ||
+      !all(is.finite(known)) ||
+      any(known < 0) ||
+      any(known != floor(known)) ||
+      any(known > 2^53 - 1)
+  ) {
+    return(NULL)
+  }
+  values
+}
+
+# The Workspace description of a table of another package, such as
+# "Table: 150 x 5" or "FileSystemDataset: ? x 3", or NULL for other objects.
+# A package that is not loaded is never loaded for this.
+workspace_foreign_str <- function(object, loaded = isNamespaceLoaded) {
+  classes <- class(object)
+  for (entry in workspace_foreign_tables) {
+    calls <- !is.null(entry$dim) || !is.null(entry$length)
+    matched <- if (calls) classes[[1L]] %in% entry$classes else any(entry$classes %in% classes)
+    if (!is.null(entry$inherits)) {
+      matched <- matched && inherits(object, entry$inherits)
+    }
+    if (!matched || !loaded(entry$package)) {
+      next
+    }
+    first_class <- classes[[1L]]
+    if (
+      calls &&
+        (workspace_user_method(entry$generic, classes) || workspace_user_method("$", classes))
+    ) {
+      return(first_class)
+    }
+    if (!is.null(entry$dim)) {
+      dims <- workspace_counts(tryCatch(entry$dim(object), error = function(e) NULL), 2L)
+      if (!is.null(dims)) {
+        counts <- ifelse(is.na(dims), "?", sprintf("%.0f", dims))
+        return(paste0(first_class, ": ", paste(counts, collapse = " x ")))
+      }
+    }
+    if (!is.null(entry$length)) {
+      size <- workspace_counts(tryCatch(entry$length(object), error = function(e) NULL), 1L)
+      if (!is.null(size)) {
+        return(paste0(first_class, ", length ", sprintf("%.0f", size)))
+      }
+    }
+    return(first_class)
+  }
+  NULL
 }
 
 get_workspace_data <- function(revision = NULL) {
   env <- .GlobalEnv
   all_names <- workspace_env_names(env)
 
-  objs <- lapply(all_names, function(name) {
+  describe <- function(name) {
     if (bindingIsActive(name, env)) {
       return(list(
         class = "active_binding",
@@ -98,6 +243,9 @@ get_workspace_data <- function(revision = NULL) {
       ))
     }
 
+    # Refreshes retry failed promises. With warn = 2, R's retry warning can
+    # become an error and leave the promise under evaluation. Suppressing
+    # warnings here would also silence warnings from the user's expression.
     obj <- env[[name]]
     obj_class <- class(obj)
     obj_type <- typeof(obj)
@@ -108,11 +256,14 @@ get_workspace_data <- function(revision = NULL) {
       attr(obj, "dim", exact = TRUE)
     }
     first_class <- if (length(obj_class)) obj_class[[1]] else obj_type
+    foreign_str <- workspace_foreign_str(obj)
     info <- list(
       class = class(obj),
       type = obj_type,
       length = obj_length,
-      str = if (!is.null(obj_dim)) {
+      str = if (!is.null(foreign_str)) {
+        foreign_str
+      } else if (!is.null(obj_dim)) {
         paste0(first_class, ": ", paste(obj_dim, collapse = " x "))
       } else if (obj_type == "environment") {
         "<environment>"
@@ -154,6 +305,21 @@ get_workspace_data <- function(revision = NULL) {
       info$dim <- obj_dim
     }
     info
+  }
+  # Reading a binding forces a promise, which can fail. Keep the other variables
+  # listed, and leave out the error message: it can hold private or changing text.
+  objs <- lapply(all_names, function(name) {
+    tryCatch(
+      describe(name),
+      error = function(e) {
+        list(
+          class = "unavailable",
+          type = "unavailable",
+          str = "(unavailable)",
+          has_children = FALSE
+        )
+      }
+    )
   })
   names(objs) <- all_names
 
@@ -339,6 +505,10 @@ workspace_format_values <- function(values) {
 }
 
 workspace_child_summary <- function(object) {
+  foreign_str <- workspace_foreign_str(object)
+  if (!is.null(foreign_str)) {
+    return(foreign_str)
+  }
   if (is.atomic(object) || inherits(object, "POSIXlt")) {
     size <- length(object)
     type <- if (is.object(object)) {
@@ -450,6 +620,52 @@ handle_complete <- function(expr_str, trigger = NULL) {
   tryCatch(inspection_completion(expr_str, trigger), error = function(e) NULL)
 }
 
+unknown_member <- function(name) {
+  list(name = name, type = "unknown", str = "")
+}
+
+member_info <- function(name, value) {
+  list(name = name, type = typeof(value), str = paste0(class(value), collapse = ", "))
+}
+
+# .DollarNames() can advertise virtual members. With custom `$` dispatch
+# neither the underlying storage nor `[[` tells us what `obj$name` returns.
+# Leave these as names instead of running getters for every suggestion.
+dollar_members <- function(obj, nms) {
+  if (isS4(obj) || (is.object(obj) && has_base_method(obj, "$"))) {
+    return(lapply(nms, unknown_member))
+  }
+  if (is.environment(obj)) {
+    return(lapply(nms, function(n) {
+      tryCatch(
+        {
+          if (bindingIsActive(n, obj)) {
+            return(unknown_member(n))
+          }
+          # substitute() avoids forcing a promise but cannot identify one.
+          # A literal promise looks like its value. Calls, symbols (including
+          # ordinary .GlobalEnv bindings) and other language objects get no
+          # type hint because they may be unevaluated expressions.
+          value <- do.call(base::substitute, list(as.name(n), obj))
+          if (is.language(value)) unknown_member(n) else member_info(n, value)
+        },
+        error = function(e) unknown_member(n)
+      )
+    }))
+  }
+  if (typeof(obj) %in% c("list", "pairlist")) {
+    indices <- match(nms, attr(obj, "names", exact = TRUE))
+    return(lapply(seq_along(nms), function(i) {
+      n <- nms[[i]]
+      if (is.na(indices[[i]])) {
+        return(unknown_member(n))
+      }
+      tryCatch(member_info(n, .subset2(obj, indices[[i]])), error = function(e) unknown_member(n))
+    }))
+  }
+  lapply(nms, unknown_member)
+}
+
 # Completion items for the members of `obj` after the `trigger` operator.
 completion_items <- function(obj, trigger = NULL) {
   if (is.null(obj) || is.null(trigger)) {
@@ -465,25 +681,22 @@ completion_items <- function(obj, trigger = NULL) {
       NULL
     }
 
-    if (is.null(nms)) {
+    if (!is.character(nms)) {
       return(NULL)
     }
-
-    return(lapply(nms, function(n) {
-      item <- obj[[n]]
-      list(name = n, type = typeof(item), str = paste0(class(item), collapse = ", "))
-    }))
+    return(dollar_members(obj, unique(nms[!is.na(nms) & nzchar(nms)])))
   }
 
-  # TODO: S7 objects are not S4, so their properties are not offered after `@`
-  # yet. They can be recognised without S7 (class "S7_object"), but listing
-  # property names needs S7::prop_names() or S7 internals.
   if (trigger == "@" && isS4(obj)) {
     nms <- methods::slotNames(obj)
     return(lapply(nms, function(n) {
-      item <- methods::slot(obj, n)
-      list(name = n, type = typeof(item), str = paste0(class(item), collapse = ", "))
+      tryCatch(member_info(n, methods::slot(obj, n)), error = function(e) unknown_member(n))
     }))
+  }
+
+  if (trigger == "@" && inherits(obj, "S7_object") && requireNamespace("S7", quietly = TRUE)) {
+    # S7 properties can be computed. Never invoke their getters to list them.
+    return(lapply(S7::prop_names(obj), unknown_member))
   }
 
   NULL

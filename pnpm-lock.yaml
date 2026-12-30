@@ -12,8 +12,8 @@ importers:
         specifier: 0.0.46-24
         version: 0.0.46-24
       ag-grid-community:
-        specifier: ^36.3.0
-        version: 36.3.0
+        specifier: ^37.0.0
+        version: 37.0.0
       apache-arrow:
         specifier: 21.2.0
         version: 21.2.0
@@ -24,14 +24,14 @@ importers:
         specifier: ^7.0.2
         version: 7.0.2
       highlight.js:
-        specifier: ^11.12.0
-        version: 11.12.0
+        specifier: ^11.13.0
+        version: 11.13.0
       js-yaml:
         specifier: ^5.5.0
         version: 5.5.0
       tar:
-        specifier: 8.1.7
-        version: 8.1.7
+        specifier: 8.1.9
+        version: 8.1.9
       vscode-jsonrpc:
         specifier: 10.0.2
         version: 10.0.2
@@ -45,12 +45,12 @@ importers:
         specifier: ^1.2.5
         version: 1.2.5
       ws:
-        specifier: ^8.23.2
-        version: 8.23.2
+        specifier: ^8.23.3
+        version: 8.23.3
     devDependencies:
       '@microsoft/tui-test':
-        specifier: 0.1.1
-        version: 0.1.1
+        specifier: 0.1.2
+        version: 0.1.2
       '@types/ejs':
         specifier: ^3.1.5
         version: 3.1.5
@@ -73,8 +73,8 @@ importers:
         specifier: ^0.0.16
         version: 0.0.16
       '@vscode/test-electron':
-        specifier: ^3.1.0
-        version: 3.1.0(supports-color@8.1.1)
+        specifier: ^4.0.0
+        version: 4.0.0
       '@vscode/vsce':
         specifier: ^4.1.1
         version: 4.1.1(supports-color@8.1.1)
@@ -91,8 +91,8 @@ importers:
         specifier: ^12.0.3
         version: 12.0.3
       ovsx:
-        specifier: ^1.4.0
-        version: 1.4.0(@types/node@22.20.8)(supports-color@8.1.1)
+        specifier: ^1.5.0
+        version: 1.5.0(@types/node@22.20.8)(supports-color@8.1.1)
       oxfmt:
         specifier: 0.81.0
         version: 0.81.0
@@ -662,54 +662,60 @@ packages:
   '@marijn/find-cluster-break@1.0.4':
     resolution: {integrity: sha512-Wy0V7+SGUjnF9/TkiM1hKVDPj7jKXduPNboMVtHTA8dySMURWqfg/JZ9E2Sq8JgSJmkl7k7Qe9FLeMSrSraWmQ==}
 
-  '@microsoft/tui-test-darwin-arm64@0.1.1':
-    resolution: {integrity: sha512-5AbGcOKsDnvRiYuJPc/5vensFgSjG7Jo1H8B80zcPb2CTC78Z+Ma33hANweE3xgUjNrrBP0Jxkg1j94Ex0PfLQ==}
+  '@microsoft/tui-test-darwin-arm64@0.1.2':
+    resolution: {integrity: sha512-8DMCvD1dpNRaNhrqSDgiNWgvjlCaNMgemvyv4PXWa8HNoqxImdIy8kc3Ft0Dy/qiQals4e4cj78Ty4zCbp/SlQ==}
     engines: {node: '>=20'}
     cpu: [arm64]
     os: [darwin]
 
-  '@microsoft/tui-test-darwin-x64@0.1.1':
-    resolution: {integrity: sha512-XR2Eg0XL6xBERebPTIHjfBiINL2CLJ/AXgCmtHfiE70eW+ZcBwjnf7anqDLXswGl1FobHwIm+51AA61OFRjS+A==}
+  '@microsoft/tui-test-darwin-x64@0.1.2':
+    resolution: {integrity: sha512-f0S5AtTLkhzZbQbbjYdgRcGwFjV7vSGeHvo4jwCxb2WM2sY0Fq8IB4GeLV7ZHDkBi86waeUGoL4feqQlHd8qgg==}
     engines: {node: '>=20'}
     cpu: [x64]
     os: [darwin]
 
-  '@microsoft/tui-test-linux-arm64-gnu@0.1.1':
-    resolution: {integrity: sha512-jG5MBkD+09IdVWvsnljG1Kme3L+i4rKI36MnPvQkYuCCK5c9Jazyad9cvlQy12dmbNzk8TqrP/bC3md6eusc8Q==}
+  '@microsoft/tui-test-linux-arm64-gnu@0.1.2':
+    resolution: {integrity: sha512-srRf5LX7S3ZEiV2pRY7LWMOBBfvzHjyxelV6G7o05wi7BNEAQ42UpLor03t3BbxkuffhSnHa+D5QqUzwtHAFTQ==}
     engines: {node: '>=20'}
     cpu: [arm64]
     os: [linux]
     libc: [glibc]
 
-  '@microsoft/tui-test-linux-arm64-musl@0.1.1':
-    resolution: {integrity: sha512-zyqOILGPz3/zqcxYgdZj3G0yQwr+1y2oY0O+RZ6/VoG3Crl1h5zuad6Bd6u0eq9EMWnnMQotebHYvfx2khVkrQ==}
+  '@microsoft/tui-test-linux-arm64-musl@0.1.2':
+    resolution: {integrity: sha512-RQfLc1IWGs8HSjx1KcrwIPopm+9yhzGXsktD+I/cz0+ZXnhVSQ9LSSttjtiNSJ5im5PMff822bX64rWhbqfGdw==}
     engines: {node: '>=20'}
     cpu: [arm64]
     os: [linux]
     libc: [musl]
 
-  '@microsoft/tui-test-linux-x64-gnu@0.1.1':
-    resolution: {integrity: sha512-0ebPAuhPVz31veE2aiiL269vTuRV9HjyoT6WoZ0YrjTjycSkkGvCtXGPv5fgKGpu/Kut3D4Zrp35mP/utTioPQ==}
+  '@microsoft/tui-test-linux-x64-gnu@0.1.2':
+    resolution: {integrity: sha512-m6X+eGNgDpxyNUUkNHShEBUMsfzPE8r3CaohVdHWhr4MmwyWWJyXBRHzf1LapvWNtrNG8lAfr0nx/RfN2+h2Cg==}
     engines: {node: '>=20'}
     cpu: [x64]
     os: [linux]
     libc: [glibc]
 
-  '@microsoft/tui-test-linux-x64-musl@0.1.1':
-    resolution: {integrity: sha512-VeSWaERhRwSYFpvEwSerYQ28UYu7g0ZaM5m30XGFIdZUwaZfEVanh+f5si+046PsorKtrPNA3jzglUC4GOU8jw==}
+  '@microsoft/tui-test-linux-x64-musl@0.1.2':
+    resolution: {integrity: sha512-a8oFL0f544C1vcAxW3OEjhNGhpa5JGaO7KwgSqTNMlf0SylGw3D01Sp/buH5gWEKWt3+DLmabJdW/Htf+enQGA==}
     engines: {node: '>=20'}
     cpu: [x64]
     os: [linux]
     libc: [musl]
 
-  '@microsoft/tui-test-win32-x64-msvc@0.1.1':
-    resolution: {integrity: sha512-TfKzP136m7W9DWZLCt86A1ucVPRhgQROgsBYAgE7mulAHPDGSdUO4JVow2tcKWF0PWTsiezB8s12LFPZs1zUpA==}
+  '@microsoft/tui-test-win32-arm64-msvc@0.1.2':
+    resolution: {integrity: sha512-iaMmMERdAd/jwTXRyVuBATJcz/yTgoaoyetYYQeFoIlHZiV2ddSk5m1EheXU741/VyDm/NcXCHC+6Z1LxIJKCw==}
+    engines: {node: '>=20'}
+    cpu: [arm64]
+    os: [win32]
+
+  '@microsoft/tui-test-win32-x64-msvc@0.1.2':
+    resolution: {integrity: sha512-aWR0q38E1n8ctEkW5j8ArmBafwMGW3SeNh+N0ML6Mq+Gwy+1Lj2OmlboJ0nUGP+Kt3q4XCL76GWR0mhcoDMVeg==}
     engines: {node: '>=20'}
     cpu: [x64]
     os: [win32]
 
-  '@microsoft/tui-test@0.1.1':
-    resolution: {integrity: sha512-wIovmT/fkcHve2lYKJdtlIQcBrzA98yVp7l5hdjEHFmSELPTzdtCfJ5H+6rMqXEYpC0PDPdErUVqYp4YnTDNfg==}
+  '@microsoft/tui-test@0.1.2':
+    resolution: {integrity: sha512-mAaq6SJPCvlGjNTP0ZCjot9Xo22EOBI+mjLxfLLKZUXQ4ubjHSvS9OXUmiXJCoBw0GoQHKj1g5LQeOu1XJXsXg==}
     engines: {node: '>=20'}
 
   '@msgpack/msgpack@2.8.0':
@@ -1353,9 +1359,9 @@ packages:
     engines: {node: ^20.19.0 || >=22.12.0}
     hasBin: true
 
-  '@vscode/test-electron@3.1.0':
-    resolution: {integrity: sha512-CRqv5u+YYoseuNVJ6Tyo4k0sF0mx4qnKMihRB0PjsUF8Dc0WKtCXo6CNL6nWWm5esfFQsQA/pejMj4ZbpJVLTw==}
-    engines: {node: '>=22'}
+  '@vscode/test-electron@4.0.0':
+    resolution: {integrity: sha512-J4g9QMPjnwC/CcM1d2c1EmM0Lb05dfiT1hQHiNijmvBVaG71CPecZGOG+yeulPKgDDD8GL4L68Gg0LrlyO4eWw==}
+    engines: {node: '>=24.5'}
 
   '@vscode/vsce-sign-alpine-arm64@2.0.8':
     resolution: {integrity: sha512-3HSEDf4R2zhI3/eckZPWBoeFUiLpnG9O0/NBW8xCM3j+Ri0uhmOPvCDuCYsUmIsFVUJETaMu+JMY2DF8v8hNPg==}
@@ -1418,14 +1424,14 @@ packages:
   '@xterm/xterm@5.5.0':
     resolution: {integrity: sha512-hqJHYaQb5OptNunnyAnkHyM8aCjZ1MEIDTQu1iIbbTD/xops91NB5yq1ZK/dC2JDbVWtF23zUtl9JE2NqwT87A==}
 
-  ag-charts-types@14.3.0:
-    resolution: {integrity: sha512-6VtzUYBKN5mFY24/Eye3RUn1AAq7s+/B4hEu83ZOK/Pjqx26tHq2MoxiXlBE8F7oQO0VpjV5rZZaw6wxSpMNJg==}
+  ag-charts-types@15.0.0:
+    resolution: {integrity: sha512-L4f3T+Lh4ae8fTMN6eHkwxd4UYb4M1STNSZuBXpbMBJc0qVLTx23nUlvjbJ7aoFtkLoHlV0WnEgizfLJP4m/PQ==}
 
-  ag-grid-community@36.3.0:
-    resolution: {integrity: sha512-0JRaIwE82TuOcx+upA3OnTyhDAIUDqrMxLoBib6yVON0SyfICdpOnwD4QdiT0A1lgrC8SkzLBFRst73bTREF6Q==}
+  ag-grid-community@37.0.0:
+    resolution: {integrity: sha512-SE0FIZf7ThOEpxWdPjvf4extYWeMpCL9h/4r+m8On83SAzAeOo6Qss3AUNAYwQ+d4H1bsC5RNEaGwlTsm00KHg==}
 
-  ag-stack@36.3.0:
-    resolution: {integrity: sha512-KbX/b6cM0GIJ4cz6W3jk8YoDG/XpqOC4WurYl8CDuQtER2d4rihjPI4tOLN4LqS0yfVspZ31ED1273kfG+6m0w==}
+  ag-stack@37.0.0:
+    resolution: {integrity: sha512-/EI0CPsmFKY/9LbvHWR/jdqXeeXjht9aLQ6xTeI11JCp8l8JYu4eHSAT+fPo/DbT3+wiwN7hyjzgDUZemo7eqQ==}
 
   agent-base@7.1.4:
     resolution: {integrity: sha512-MnA+YT8fwfJPgBx3m60MNqakm30XOkyIoH1y6huTQvC0PwZG7ki8NacLBcrPbNoo8vEZy7Jpuk7+jMO+CUovTQ==}
@@ -1852,9 +1858,9 @@ packages:
     resolution: {integrity: sha512-T2UbfbBEF32wiepXIsMlTW9+dDYC6wMh/t/vYA4tuOMKqWz/n3vr1NFSxQiyP+zk2mXsoMA/i/7qV6LKut1t1A==}
     engines: {node: '>= 0.4'}
 
-  highlight.js@11.12.0:
-    resolution: {integrity: sha512-nbfWpyRMcMrPMmDwJB+dhX/eiaPKtc2RB+0QZskqJ3WjRA/FDS0e9hZrx8EC/lbEv8gXy98FcDbNa/dspAaJMg==}
-    engines: {node: '>=12.0.0'}
+  highlight.js@11.13.0:
+    resolution: {integrity: sha512-eyn4tCkC3kKevzvqd8cCxa2q32BRvWj9unB3+4X+2O1JYYuet+bOcKi5eSmnj/T4efffovvinVoYZa0qO/PgQw==}
+    engines: {node: '>=20.0.0'}
 
   hosted-git-info@4.1.0:
     resolution: {integrity: sha512-kyCuEOWjJqZuDbRHzL8V93NzQhwIB71oFWSyzVo+KPZI+pnQPPxucdkrOZvkLRnrf5URsQM+IJ09Dw29cRALIA==}
@@ -2202,8 +2208,8 @@ packages:
     resolution: {integrity: sha512-weP+BZ8MVNnlCm8c0Qdc1WSWq4Qn7I+9CJGm7Qali6g44e/PUzbjNqJX5NJ9ljlNMosfJvg1fKEGILklK9cwnw==}
     engines: {node: '>=18'}
 
-  ovsx@1.4.0:
-    resolution: {integrity: sha512-QrbKEXh9EEaDfZ8kojxtsRkJTXXdhX4zH3gweANSbonDlMF69vDjLm0cYQFQOExlVAQ+0A0F5CATawTG/iN4iw==}
+  ovsx@1.5.0:
+    resolution: {integrity: sha512-ohEnUIrsZEGpbGs3yCIKo8ltMDOLZNy+P8SOV+g4IZzpBFojm1xA3X/TMnNb/sYULOLXFraYSTY2nflat0fgmQ==}
     engines: {node: '>=22.0.0'}
     hasBin: true
 
@@ -2501,8 +2507,8 @@ packages:
     resolution: {integrity: sha512-uxc/zpqFg6x7C8vOE7lh6Lbda8eEL9zmVm/PLeTPBRhh1xCgdWaQ+J1CUieGpIfm2HdtsUpRv+HshiasBMcc6A==}
     engines: {node: '>=6'}
 
-  tar@8.1.7:
-    resolution: {integrity: sha512-3UV/00hTZUoslA2syKZQlFlQwxNwy40Qcy3YCKBV3dOCkhbseSsF3GtTRXoFAoJXFtfm7QrBM0nkfj0CQED+AQ==}
+  tar@8.1.9:
+    resolution: {integrity: sha512-Plyss5boVYRxjz6MJKWsEvXdCsIHqIheY/E/ZqbNIbsPhh0IBIvfumnSHzjeZT3tNV3k5+37+YR5sGoFi9ZIBg==}
     engines: {node: '>=22'}
 
   test-exclude@8.0.0:
@@ -2636,8 +2642,8 @@ packages:
     resolution: {integrity: sha512-42AtmgqjV+X1VpdOfyTGOYRi0/zsoLqtXQckTmqTeybT+BDIbM/Guxo7x3pE2vtpr1ok6xRqM9OpBe+Jyoqyww==}
     engines: {node: '>=18'}
 
-  ws@8.23.2:
-    resolution: {integrity: sha512-k8Zc7HsqpROHbKpQHKLrwhmxCjtQjinQaM0+9KTmMvwl+kKvLKS3DZWvJYcBVcc1bRX0lo9T0zgVwmmclQ9V7g==}
+  ws@8.23.3:
+    resolution: {integrity: sha512-ezVYJPCegmCKBHT601xMRCmEkPIfkpOPwDjbAtrqG2JTYl5BlJgC5EUDoHRCq81oSMoqA0Tr0S4pns1xtL+PSg==}
     engines: {node: '>=10.0.0'}
     peerDependencies:
       bufferutil: ^4.0.1
@@ -3167,38 +3173,42 @@ snapshots:
 
   '@marijn/find-cluster-break@1.0.4': {}
 
-  '@microsoft/tui-test-darwin-arm64@0.1.1':
+  '@microsoft/tui-test-darwin-arm64@0.1.2':
     optional: true
 
-  '@microsoft/tui-test-darwin-x64@0.1.1':
+  '@microsoft/tui-test-darwin-x64@0.1.2':
     optional: true
 
-  '@microsoft/tui-test-linux-arm64-gnu@0.1.1':
+  '@microsoft/tui-test-linux-arm64-gnu@0.1.2':
     optional: true
 
-  '@microsoft/tui-test-linux-arm64-musl@0.1.1':
+  '@microsoft/tui-test-linux-arm64-musl@0.1.2':
     optional: true
 
-  '@microsoft/tui-test-linux-x64-gnu@0.1.1':
+  '@microsoft/tui-test-linux-x64-gnu@0.1.2':
     optional: true
 
-  '@microsoft/tui-test-linux-x64-musl@0.1.1':
+  '@microsoft/tui-test-linux-x64-musl@0.1.2':
     optional: true
 
-  '@microsoft/tui-test-win32-x64-msvc@0.1.1':
+  '@microsoft/tui-test-win32-arm64-msvc@0.1.2':
     optional: true
 
-  '@microsoft/tui-test@0.1.1':
+  '@microsoft/tui-test-win32-x64-msvc@0.1.2':
+    optional: true
+
+  '@microsoft/tui-test@0.1.2':
     dependencies:
       koffi: 3.3.8
     optionalDependencies:
-      '@microsoft/tui-test-darwin-arm64': 0.1.1
-      '@microsoft/tui-test-darwin-x64': 0.1.1
-      '@microsoft/tui-test-linux-arm64-gnu': 0.1.1
-      '@microsoft/tui-test-linux-arm64-musl': 0.1.1
-      '@microsoft/tui-test-linux-x64-gnu': 0.1.1
-      '@microsoft/tui-test-linux-x64-musl': 0.1.1
-      '@microsoft/tui-test-win32-x64-msvc': 0.1.1
+      '@microsoft/tui-test-darwin-arm64': 0.1.2
+      '@microsoft/tui-test-darwin-x64': 0.1.2
+      '@microsoft/tui-test-linux-arm64-gnu': 0.1.2
+      '@microsoft/tui-test-linux-arm64-musl': 0.1.2
+      '@microsoft/tui-test-linux-x64-gnu': 0.1.2
+      '@microsoft/tui-test-linux-x64-musl': 0.1.2
+      '@microsoft/tui-test-win32-arm64-msvc': 0.1.2
+      '@microsoft/tui-test-win32-x64-msvc': 0.1.2
 
   '@msgpack/msgpack@2.8.0': {}
 
@@ -3587,15 +3597,11 @@ snapshots:
     transitivePeerDependencies:
       - monocart-coverage-reports
 
-  '@vscode/test-electron@3.1.0(supports-color@8.1.1)':
+  '@vscode/test-electron@4.0.0':
     dependencies:
-      http-proxy-agent: 7.0.2(supports-color@8.1.1)
-      https-proxy-agent: 7.0.6(supports-color@8.1.1)
       jszip: 3.10.1
       ora: 8.2.0
       semver: 7.8.6
-    transitivePeerDependencies:
-      - supports-color
 
   '@vscode/vsce-sign-alpine-arm64@2.0.8':
     optional: true
@@ -3673,14 +3679,14 @@ snapshots:
 
   '@xterm/xterm@5.5.0': {}
 
-  ag-charts-types@14.3.0: {}
+  ag-charts-types@15.0.0: {}
 
-  ag-grid-community@36.3.0:
+  ag-grid-community@37.0.0:
     dependencies:
-      ag-charts-types: 14.3.0
-      ag-stack: 36.3.0
+      ag-charts-types: 15.0.0
+      ag-stack: 37.0.0
 
-  ag-stack@36.3.0: {}
+  ag-stack@37.0.0: {}
 
   agent-base@7.1.4: {}
 
@@ -4133,7 +4139,7 @@ snapshots:
     dependencies:
       function-bind: 1.1.2
 
-  highlight.js@11.12.0: {}
+  highlight.js@11.13.0: {}
 
   hosted-git-info@4.1.0:
     dependencies:
@@ -4476,7 +4482,7 @@ snapshots:
       string-width: 7.2.0
       strip-ansi: 7.2.0
 
-  ovsx@1.4.0(@types/node@22.20.8)(supports-color@8.1.1):
+  ovsx@1.5.0(@types/node@22.20.8)(supports-color@8.1.1):
     dependencies:
       '@inquirer/prompts': 7.10.1(@types/node@22.20.8)
       '@vscode/vsce': 4.1.1(supports-color@8.1.1)
@@ -4795,7 +4801,7 @@ snapshots:
 
   tapable@2.3.3: {}
 
-  tar@8.1.7: {}
+  tar@8.1.9: {}
 
   test-exclude@8.0.0:
     dependencies:
@@ -4958,7 +4964,7 @@ snapshots:
       string-width: 7.2.0
       strip-ansi: 7.2.0
 
-  ws@8.23.2: {}
+  ws@8.23.3: {}
 
   wsl-utils@1.0.1:
     dependencies:

@@ -15,20 +15,18 @@ local({
   } else {
     Sys.getenv("VSCODE_R_SESS_REPO", unset = "")
   }
-  if (!nzchar(repo)) {
-    configured <- getOption("repos")
-    repo <- if ("CRAN" %in% names(configured)) {
-      configured[["CRAN"]]
-    } else if (length(configured)) {
-      configured[[1L]]
+  # The repository options of a normal R startup, which --vanilla skips.
+  options_file <- Sys.getenv("VSCODE_R_SESS_OPTIONS", unset = "")
+  if (nzchar(options_file)) {
+    startup_options <- tryCatch(readRDS(options_file), error = function(e) NULL)
+    unlink(options_file) # Repository URLs can contain credentials.
+    if (is.list(startup_options)) {
+      options(startup_options)
     } else {
-      ""
+      message("Could not read the R startup options. Continuing without the startup options.")
     }
   }
   library_arg <- if (length(args) >= 3L) args[3L] else ""
-  if (!length(repo) || is.na(repo) || !nzchar(repo) || identical(repo, "@CRAN@")) {
-    repo <- "https://cloud.r-project.org"
-  }
 
   if (!file.exists(file.path(pkg_path, "DESCRIPTION"))) {
     stop(paste("DESCRIPTION file not found in", pkg_path))
@@ -47,7 +45,7 @@ local({
   if (!length(script_files)) {
     stop("Cannot locate install_sess.R")
   }
-  script_directory <- dirname(tail(script_files, 1))
+  script_directory <- dirname(utils::tail(script_files, 1))
   source(file.path(script_directory, "sess_source.R"), local = TRUE)
   expected_revision <- sess_source_revision(file.path(pkg_path, "DESCRIPTION"))
   if (is.null(expected_revision)) {
@@ -71,7 +69,7 @@ local({
   installer$sess_install(
     pkg_path,
     library,
-    repo,
+    if (nzchar(repo)) repo,
     interactive = identical(Sys.getenv("VSCODE_R_SESS_INTERACTIVE"), "1")
   )
   if ("sess" %in% loadedNamespaces()) {

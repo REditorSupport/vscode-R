@@ -95,6 +95,18 @@ const columns = (): ColDef[] => [
 ];
 
 suite('Data viewer', () => {
+    test('shows clipped text and column metadata on hover or keyboard focus', () => {
+        const viewer = viewerScript();
+        const defs = columns();
+        defs[1].headerTooltip = 'Name, class: [character], type: string';
+        viewer.script.prepareViewerColumns(defs);
+        const options = viewer.script.getViewerGridOptions(20);
+        assert.strictEqual(options.tooltipTrigger, 'hoverOrFocus');
+        assert.strictEqual(options.tooltipShowMode, 'auto');
+        assert.strictEqual(options.enableControlTooltips, true);
+        assert.strictEqual(defs[1].headerTooltip, 'Name, class: [character], type: string');
+    });
+
     test('defaults to flexible widths and prevents content sizing on scroll and resize', () => {
         const viewer = viewerScript();
         viewer.script.prepareViewerColumns(columns());

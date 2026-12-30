@@ -2,7 +2,7 @@
   "name": "r",
   "displayName": "R",
   "description": "R Extension for Visual Studio Code",
-  "version": "3.6.0",
+  "version": "3.8.0",
   "packageManager": "pnpm@11.27.1",
   "author": "REditorSupport",
   "license": "SEE LICENSE IN LICENSE",
@@ -301,6 +301,12 @@
         "category": "R",
         "command": "r.createRTerm",
         "enablement": "!r.webExtension"
+      },
+      {
+        "title": "Complete from R Session",
+        "category": "R",
+        "command": "r.completeFromSession",
+        "enablement": "!r.webExtension && config.r.session.watchGlobalEnvironment && (editorLangId == r || editorLangId == rmd)"
       },
       {
         "title": "Run Source",
@@ -1167,6 +1173,22 @@
     "menus": {
       "commandPalette": [
         {
+          "command": "r.runCommand",
+          "when": "false"
+        },
+        {
+          "command": "r.runCommandWithSelectionOrWord",
+          "when": "false"
+        },
+        {
+          "command": "r.runCommandWithEditorPath",
+          "when": "false"
+        },
+        {
+          "command": "r.completeFromSession",
+          "when": "!r.webExtension && (editorLangId == r || editorLangId == rmd)"
+        },
+        {
           "command": "r.htmlViewer.back",
           "when": "activeWebviewPanelId == 'r.htmlViewer'"
         },
@@ -1549,7 +1571,7 @@
         {
           "command": "r.workspaceViewer.remove",
           "group": "inline",
-          "when": "view == workspaceViewer && viewItem == rootNode"
+          "when": "view == workspaceViewer && (viewItem == rootNode || viewItem == unavailableRootNode)"
         },
         {
           "command": "r.helpPanel.searchPackage",
@@ -2230,7 +2252,12 @@
         "r.session.watchGlobalEnvironment": {
           "type": "boolean",
           "default": true,
-          "markdownDescription": "Watch the global environment to provide hover, autocompletions, and workspace viewer information. Requires `#r.sessionWatcher#` to be set to `true`."
+          "markdownDescription": "Show the global environment in the Workspace viewer and enable live editor assistance, including the explicit session completion command."
+        },
+        "r.session.editorFeatures": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Use the connected R session for automatic completion, hover and fallback signature help. Turn this off to keep the Workspace viewer and **R: Complete from R Session** without automatic live suggestions. Requires `#r.session.watchGlobalEnvironment#`."
         },
         "r.session.emulateRStudioAPI": {
           "type": "boolean",
@@ -2794,7 +2821,7 @@
     "test:interactive:examples": "pnpm run compile && tsc && node src/test/examples/run.cjs"
   },
   "devDependencies": {
-    "@microsoft/tui-test": "0.1.1",
+    "@microsoft/tui-test": "0.1.2",
     "@types/ejs": "^3.1.5",
     "@types/mocha": "^10.0.10",
     "@types/node": "^22.20.8",
@@ -2802,13 +2829,13 @@
     "@types/vscode": "~1.101.0",
     "@types/winreg": "^1.2.36",
     "@vscode/test-cli": "^0.0.16",
-    "@vscode/test-electron": "^3.1.0",
+    "@vscode/test-electron": "^4.0.0",
     "@vscode/vsce": "^4.1.1",
     "arity-cli": "0.32.0",
     "esbuild": "^0.28.1",
     "git-cliff": "^2.14.2",
     "mocha": "^12.0.3",
-    "ovsx": "^1.4.0",
+    "ovsx": "^1.5.0",
     "oxfmt": "0.81.0",
     "sinon": "^22.1.0",
     "typescript": "~7.0.2",
@@ -2817,18 +2844,18 @@
   },
   "dependencies": {
     "@vscode/codicons": "0.0.46-24",
-    "ag-grid-community": "^36.3.0",
+    "ag-grid-community": "^37.0.0",
     "apache-arrow": "21.2.0",
     "cheerio": "1.2.0",
     "ejs": "^7.0.2",
-    "highlight.js": "^11.12.0",
+    "highlight.js": "^11.13.0",
     "js-yaml": "^5.5.0",
-    "tar": "8.1.7",
+    "tar": "8.1.9",
     "vscode-jsonrpc": "10.0.2",
     "vscode-languageclient": "^12.0.0",
     "webr": "0.6.1",
     "winreg": "^1.2.5",
-    "ws": "^8.23.2"
+    "ws": "^8.23.3"
   },
   "extensionDependencies": [
     "REditorSupport.r-syntax"

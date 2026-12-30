@@ -11,6 +11,7 @@ import * as rGitignore from './rGitignore';
 import * as lintrConfig from './lintrConfig';
 import * as cppProperties from './cppProperties';
 import * as rTerminal from './rTerminal';
+import { withRCommand } from './runCommand';
 import * as session from './session';
 import * as util from './util';
 import * as rstudioapi from './rstudioapi';
@@ -97,6 +98,8 @@ export async function activate(
         // create R terminal
         'r.createRTerm': rTerminal.createRTerm,
 
+        'r.completeFromSession': completions.completeFromSession,
+
         // run code from editor in terminal
         'r.nrow': () => rTerminal.runSelectionOrWord(['nrow']),
         'r.length': () => rTerminal.runSelectionOrWord(['length']),
@@ -110,9 +113,9 @@ export async function activate(
         'r.runFromLineToEnd': rTerminal.runFromLineToEnd,
         'r.runFromBeginningToLine': rTerminal.runFromBeginningToLine,
         'r.runSelectionRetainCursor': rTerminal.runSelectionRetainCursor,
-        'r.runCommandWithSelectionOrWord': rTerminal.runCommandWithSelectionOrWord,
-        'r.runCommandWithEditorPath': rTerminal.runCommandWithEditorPath,
-        'r.runCommand': rTerminal.runCommand,
+        'r.runCommandWithSelectionOrWord': withRCommand(rTerminal.runCommandWithSelectionOrWord),
+        'r.runCommandWithEditorPath': withRCommand(rTerminal.runCommandWithEditorPath),
+        'r.runCommand': withRCommand(rTerminal.runCommand),
         'r.runSourcewithEcho': rmarkdown.runSourceWithEcho,
 
         // chunk related
@@ -191,10 +194,8 @@ export async function activate(
 
         // workspace viewer
         'r.workspaceViewer.refreshEntry': session.updateWorkspace,
-        'r.workspaceViewer.view': (node: workspaceViewer.GlobalEnvItem) =>
-            node && workspaceViewer.viewItem(node),
-        'r.workspaceViewer.remove': (node: workspaceViewer.GlobalEnvItem) =>
-            node?.label && workspaceViewer.removeItem(node),
+        'r.workspaceViewer.view': workspaceViewer.viewItem,
+        'r.workspaceViewer.remove': workspaceViewer.removeItem,
         'r.workspaceViewer.clear': workspaceViewer.clearWorkspace,
         'r.workspaceViewer.load': workspaceViewer.loadWorkspace,
         'r.workspaceViewer.save': workspaceViewer.saveWorkspace,
@@ -346,14 +347,7 @@ export async function activate(
         rWorkspace = new workspaceViewer.WorkspaceDataProvider();
     }
 
-    const liveTriggerCharacters = ['', '[', '(', ',', '$', '@', '"', "'"];
-    context.subscriptions.push(
-        vscode.languages.registerCompletionItemProvider(
-            ['r', 'rmd'],
-            new completions.LiveCompletionItemProvider(),
-            ...liveTriggerCharacters,
-        ),
-    );
+    context.subscriptions.push(completions.registerSessionCompletionProviders());
     // Lower selector priority lets languageserver retain source-local definitions
     // and package documentation. Fall back to the owning session's live functions.
     context.subscriptions.push(

@@ -9,10 +9,13 @@ function copyResources() {
     const destDir = path.join(__dirname, 'dist', 'resources');
     fs.mkdirSync(destDir, { recursive: true });
 
+    // The Data Viewer uses the Theming API. Drop legacy styles from incremental builds.
+    for (const file of ['ag-grid.min.css', 'ag-theme-balham.min.css']) {
+        fs.rmSync(path.join(destDir, file), { force: true });
+    }
+
     const resources = [
         './node_modules/ag-grid-community/dist/ag-grid-community.min.noStyle.js',
-        './node_modules/ag-grid-community/styles/ag-grid.min.css',
-        './node_modules/ag-grid-community/styles/ag-theme-balham.min.css',
         './node_modules/@vscode/codicons/dist/codicon.css',
         './node_modules/@vscode/codicons/dist/codicon.ttf',
         './node_modules/@vscode/codicons/LICENSE',
@@ -29,6 +32,7 @@ function copyResources() {
             console.warn(`Warning: Resource not found: ${srcPath}`);
         }
     }
+    fs.copyFileSync(path.join(__dirname, 'node_modules/ag-grid-community/LICENSE.txt'), path.join(destDir, 'ag-grid-community-LICENSE.txt'));
     fs.copyFileSync(path.join(__dirname, 'node_modules/webr/LICENSE.md'), path.join(destDir, 'webr-LICENSE.md'));
     console.log('Resources copied.');
 }

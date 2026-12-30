@@ -308,6 +308,38 @@ suite('Workspace Viewer', () => {
         sinon.assert.notCalled(otherSendText);
     });
 
+    test('a variable that cannot be read has its own context until it is reassigned', async () => {
+        const withVariable = (
+            variable: session.WorkspaceData['globalenv'][string],
+        ): session.WorkspaceData => ({
+            search: [],
+            loaded_namespaces: [],
+            globalenv: { value: variable },
+        });
+        session.updateSessionWorkspace(
+            first,
+            withVariable({
+                class: 'unavailable',
+                type: 'unavailable',
+                str: '(unavailable)',
+                has_children: false,
+            }),
+        );
+        assert.strictEqual((await envNodes())[0].contextValue, 'unavailableRootNode');
+
+        session.updateSessionWorkspace(
+            first,
+            withVariable({
+                class: 'numeric',
+                type: 'double',
+                length: 1,
+                str: 'numeric, length 1',
+                has_children: false,
+            }),
+        );
+        assert.strictEqual((await envNodes())[0].contextValue, 'rootNode');
+    });
+
     test('Workspace explains why neither root nor nested items can open without jdv', async () => {
         session.updateSessionWorkspace(first, data('nested'));
         const request = sandbox.stub().resolves({

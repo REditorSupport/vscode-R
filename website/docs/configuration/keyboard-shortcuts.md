@@ -144,17 +144,15 @@ like to restore them, add these to `keybindings.json`:
 
 ## Creating keybindings for R commands
 
-There are 3 ways you can use extension functions to create keybindings that run
-R commands in the terminal:
+In `keybindings.json`, pass an R expression as a non-empty string in `args`.
+The Command Palette cannot supply this argument, so it hides these three commands.
 
-1. `r.runCommand` to make a keybinding to run any R expression.
-2. `r.runCommandWithEditorPath` to create a keybinding for an R expression where
-   the placeholder value `$$` is interpolated with the current file path.
-3. `runCommandWithSelectionOrWord` to create a keybinding for an R expression
-   where `$$` is interpolated with the current selection or the current word the
-   cursor is on.
+1. `r.runCommand` runs the expression as written.
+2. `r.runCommandWithEditorPath` replaces `$$` with the current file path.
+3. `r.runCommandWithSelectionOrWord` replaces `$$` with the selected text or the
+   word under the cursor.
 
-Here are some example entries from `keybindings.json`:
+For example, these keybindings run a project, load a target, and render a document.
 
 ```json
 [

@@ -205,6 +205,7 @@ suite('Interactive real R runtime', function () {
         const lines = startupJdvEnvironment.split(/\r?\n/);
         assert.ok(lines.includes(`pid=${manifest.rPid}`));
         assert.ok(lines.some((line) => line.startsWith('libraries=')));
+        assert.ok(lines.some((line) => /^userAgent=./.test(line)));
     });
 
     /** Whether the session's jdv loads and is a release that sess uses. */

@@ -450,8 +450,12 @@ export class GlobalEnvItem extends TreeItem {
         this.description = this.getDescription(dim, str, rClass, type);
         this.tooltip = this.getTooltip(label, rClass, treeLevel);
         this.iconPath = this.getIcon(type, dim);
-        this.contextValue =
-            treeLevel === 0 ? 'rootNode' : viewable ? 'viewableNode' : `childNode${this.treeLevel}`;
+        if (treeLevel === TreeLevel.Parent) {
+            // View would read the variable again and show the error it raises.
+            this.contextValue = type === 'unavailable' ? 'unavailableRootNode' : 'rootNode';
+        } else {
+            this.contextValue = viewable ? 'viewableNode' : `childNode${this.treeLevel}`;
+        }
     }
 
     private getDescription(
@@ -578,8 +582,13 @@ export async function loadWorkspace(): Promise<void> {
     }
 }
 
-export async function viewItem(node: GlobalEnvItem): Promise<void> {
-    if (node.owner && !node.owner.workspaceUnavailable && node.rootName) {
+export async function viewItem(node: unknown): Promise<void> {
+    if (
+        node instanceof GlobalEnvItem &&
+        node.owner &&
+        !node.owner.workspaceUnavailable &&
+        node.rootName
+    ) {
         if (node.owner.jdv === undefined) {
             void window.showWarningMessage(
                 'R Workspace: This R Interactive session was started by an earlier version of vscode-R. Restart the session, or detach and adopt it again, to use the data viewer.',
@@ -617,8 +626,8 @@ export async function viewItem(node: GlobalEnvItem): Promise<void> {
     }
 }
 
-export async function removeItem(node: GlobalEnvItem): Promise<void> {
-    if (node.owner && node.label) {
+export async function removeItem(node: unknown): Promise<void> {
+    if (node instanceof GlobalEnvItem && node.owner && node.label) {
         await runWorkspaceCode(
             `rm(list = ${JSON.stringify(node.label)}, envir = .GlobalEnv)`,
             node.owner,

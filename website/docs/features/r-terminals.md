@@ -30,17 +30,20 @@ R process preserved across the window reload without restarting it.
 
 ## Sending code to R terminals
 
-By default, if there is no active R terminal, then a new R terminal will be
-created before sending code to it. To always send code to the active terminal
-without creating a new one, turn on `r.alwaysUseActiveTerminal` in VS Code
-settings.
-
-The behavior of sending code to the terminal is following:
+By default, **R: Run Selection/Line** (`r.runSelection`) uses the selected
+R Interactive session or an R terminal. If neither is available, you can
+choose where to run the code.
 
 - If a range of code is selected, then the selected code will be sent to the
   terminal.
 - If no code is selected, then an executable range of code will be sent to the
   terminal and the cursor will move to the next line.
+
+To send code only to the active terminal, set `r.interactive.executionTarget`
+to `"terminal"` and enable `r.alwaysUseActiveTerminal`. Make sure the active
+terminal is running R. If no terminal is open, VS Code shows a message and
+leaves the code unsent. If a keybinding still uses the retired
+`r.runSelectionInActiveTerm` command, change it to `r.runSelection`.
 
 ## Using multiple R terminals
 

@@ -288,7 +288,10 @@ export class AliasProvider {
             return <AllPackageAliases>JSON.parse(json) || {};
         } catch (e) {
             console.log(e);
-            void window.showErrorMessage(catchAsError(e).message);
+            const detail = catchAsError(e).message.trim();
+            const guidance =
+                'Could not load R help topics. Check that r.executablePath points to R and that jsonlite is installed.';
+            void window.showErrorMessage(detail ? `${guidance} ${detail}` : guidance);
         }
     }
 }

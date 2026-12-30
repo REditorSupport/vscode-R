@@ -301,9 +301,16 @@ arrives. All are used by `rstudioapi` emulation:
 |---|---|---|
 | `workspace` | none | `globalenv` (objects with `class`, `type`, `length`, ...), `search`, `loaded_namespaces` |
 | `workspace_children` | `name`, `path`, `start` | `children`, `next_start` (paged expansion of lists, environments, S4/R6 objects) |
-| `hover` | `expr` | `str`: the `str()` output of the evaluated expression |
-| `completion` | `expr`, `trigger` (`$` or `@`) | Array of `{name, type, str}`, where `str` is the element's class |
+| `hover` | `expr` | `str` with the `str()` output of the resolved value |
+| `completion` | `expr`, `trigger` (`$` or `@`) | Array of `{name, type, str}` with optional type and class information |
 | `plot_latest` | `width`, `height`, `format` (`svglite` or `png`), `devArgs` | `format`, `data` (base64) |
+
+Completion returns `type = "unknown"` and `str = ""` when only a name is
+available. A known `NULL` has `type = "NULL"`. For environment members,
+`substitute()` leaves ordinary `.GlobalEnv` bindings as symbols and can
+return a literal from a promise without forcing it. A type hint therefore
+does not establish whether a promise has been forced. Resolving the receiver
+and calling `.DollarNames()` can still run code defined in the session.
 
 Example exchange:
 

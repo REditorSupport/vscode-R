@@ -46,8 +46,11 @@ a 2.x installation, remove the obsolete `source(...)` block.
 Configure session behavior with VS Code settings rather than R
 `options(vsc.*)`. In particular:
 
-- `r.session.watchGlobalEnvironment` controls workspace watching and
-  session-aware hover and completion.
+- `r.session.watchGlobalEnvironment` controls the global environment tree,
+  automatic session assistance and **R: Complete from R Session**.
+- Turn off `r.session.editorFeatures` to disable automatic session completion,
+  hover and signature help while keeping the Workspace viewer and explicit
+  member picker. You can use a separate language extension in this setup.
 - `r.session.emulateRStudioAPI` controls RStudio API emulation.
 - `r.session.viewers.viewColumn` controls where R webviews open.
 - `r.plot.backend` selects the plot backend.

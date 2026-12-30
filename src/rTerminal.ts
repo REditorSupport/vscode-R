@@ -31,6 +31,7 @@ import { config, delay, getRterm, getCurrentWorkspaceFolder, getRPathConfigEntry
 import { resolveBackend, jgdEnabled, CommonPlotManager } from './plotViewer';
 import { tryInteractiveExecution } from './interactive/executionTarget';
 import * as fs from 'fs';
+import { isChunkRange } from './rmarkdown/chunks';
 import { loadRMarkdownYaml } from './rmarkdown/yaml';
 
 export let rTerm: vscode.Terminal | undefined = undefined;
@@ -669,15 +670,23 @@ export async function runSelectionInTerm(moveCursor: boolean, useRepl = true): P
 
 export async function runChunksInTerm(chunks: vscode.Range[]): Promise<void> {
     const textEditor = vscode.window.activeTextEditor;
-    if (!textEditor) {
+    if (!textEditor || !Array.isArray(chunks)) {
         return;
     }
-    const paramsCmd = getRmdParamsCommand(textEditor.document);
-    const text = chunks
-        .map((chunk) => textEditor.document.getText(chunk).trim())
-        .filter((chunk) => chunk.length > 0)
-        .join('\n');
-    if (text.length > 0) {
+    // getText(undefined) would run the entire document.
+    const code: string[] = [];
+    for (const range of chunks) {
+        if (!isChunkRange(range, textEditor.document)) {
+            return;
+        }
+        const chunk = textEditor.document.getText(range).trim();
+        if (chunk) {
+            code.push(chunk);
+        }
+    }
+    if (code.length > 0) {
+        const text = code.join('\n');
+        const paramsCmd = getRmdParamsCommand(textEditor.document);
         await runTextInTerm(paramsCmd ? `${paramsCmd}\n${text}` : text);
     }
 }

@@ -41,9 +41,17 @@ Runtime availability and version (Node.js 22+) are checked before installation o
 
 ### Native R packages and project libraries
 
-The extension installs its bundled pure R sess into a private, content-addressed library when starting an arf Interactive session. It does not replace your installed sess package. Missing Imports are installed from the configured R repository; no global repository settings are changed. Installation diagnostics appear in the **R Interactive** output channel.
+The extension installs its bundled pure R sess into a private, content-addressed library when starting an arf Interactive session. It does not replace your installed sess package. Missing Imports are installed from the configured R repositories; no global repository settings are changed. Installation diagnostics appear in the **R Interactive** output channel.
 
 That private library is used only to load the bridge; it is not added to your session's `.libPaths()` or `R_LIBS`. Package installation follows ordinary R behavior: `install.packages()` defaults to the first library in `.libPaths()`, usually your user library. Startup files can customize that order, and an explicit `lib=` still takes precedence. The extension does not force a user-library destination over a project library.
+
+To choose the repositories, vscode-R starts R once in an empty directory without an interactive session and passes only its `repos` and `HTTPUserAgent` options to the installer. Repositories set in `Rprofile.site` or in the `.Rprofile` of your home directory are therefore used. The private library is shared between projects, so a project's `.Rprofile` is not read unless `R_PROFILE_USER` names it, and its renv lockfile and changes made later in a session are not considered. If R cannot start this way within 30 seconds, the installer uses R's default repositories, which can include the public CRAN mirror. To see the repository settings before the installer applies its fallback rules, run this in an empty directory with the same R installation:
+
+```sh
+R --slave -e 'invisible(loadNamespace("utils")); print(getOption("repos"))'
+```
+
+Other settings from startup files, such as proxies, do not reach the installer; set them in the environment of the extension host. Changing the repositories does not reinstall packages that are already in the private library.
 
 The `jgd` backend uses the R installation and library paths reported by arf for package discovery and font metrics. You can install `jgd` and `systemfonts` in a personal library configured through `.Renviron` or `.Rprofile` on the R host.
 

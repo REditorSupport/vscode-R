@@ -29,15 +29,18 @@ Interactive notebook on webR. If native R is unavailable, the webR notebook
 can still provide language features. Set `r.lsp.enabled` to `false` to disable
 the language service for both source editors and Interactive documents.
 
-The VSIX includes the Wasm languageserver package. The first webR language
-session downloads its pinned runtime, supporting packages and development R
-modules. Subsequent starts reuse cached assets. The worker analyzes
-open editor buffers locally, including unsaved changes. Cross-file navigation
-and rename cover open documents served by the same language client. Package
-completion and signatures reflect the language worker's library. Installing
-a package in an Interactive webR session changes that session's execution
-library only. Native R can additionally index closed files and use the
-project's R library.
+The first webR language session needs internet access to download the runtime,
+the WebAssembly build of languageserver from `reditorsupport.github.io`, and
+supporting packages from `repo.r-wasm.org`. The extension verifies package
+checksums and reuses cached copies while they remain available. Sessions using
+native R skip these downloads.
+
+The webR worker analyzes open editor buffers locally, including unsaved
+changes. Cross-file navigation and rename cover open documents served by the
+same language client. Package completion and signatures reflect the language
+worker's library. Installing a package in an Interactive webR session changes
+that session's execution library only. Native R can additionally index closed
+files and use the project's R library.
 
 When renaming a project-level symbol with webR, review the edits in VS Code.
 The preview covers open files in the same workspace folder. Closed files can
@@ -113,6 +116,43 @@ The R language server contributes the following features.
 
 The R language server provides global and scope-based autocompletion. You can
 scroll through the suggested signatures with the arrow keys.
+
+#### Member completion from a connected R session
+
+After `$` or `@`, a language extension's suggestions normally take priority
+over live members. If no higher-priority provider supplies suggestions,
+vscode-R can show names from the document's R session, marked `[session]`.
+These names describe the running object. A local binding or an assignment
+you have not run can make it different from the object in your script.
+
+If a column added in the console is missing from the list, place the cursor
+after `df$` or in the partial name and run **R: Complete from R Session**
+from the Command Palette. Pick a member to insert its name. This command
+queries the session directly, even when a language extension already
+provided other suggestions. It supports simple names and chains of `$` and
+`@` inside R code. It does not evaluate calls such as `make_data()$`.
+
+Live member suggestions and **R: Complete from R Session** scan from the
+start of the R file or the current R Markdown chunk through the end of the
+cursor line. If that span exceeds 200,000 UTF-16 code units, vscode-R skips
+the lookup. Starting partway through the code could mistake a multiline
+string for an object name. You can still use the picker in a shorter
+script or a new R chunk connected to the same session.
+
+#### Other live editor features
+
+A hover labeled **R session** describes the observed object. It may appear
+alongside documentation from any language extension. The same 200,000-unit
+scan limit applies to live hover. Signature help can fall back to cached
+function arguments when higher-priority providers have no answer.
+
+Turn off `r.session.editorFeatures` to keep the Workspace viewer and explicit
+member picker without automatic session suggestions, hovers or signatures.
+This is independent of `r.lsp.enabled`, which controls the bundled language
+client. Turn off `r.session.watchGlobalEnvironment` to disable both live
+editor features and the global environment tree.
+
+#### Global and scope-based completion
 
 Global autocompletion:
 
