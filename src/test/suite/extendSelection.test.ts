@@ -754,4 +754,121 @@ next_call()`,
         assert.strictEqual(extendSelection(3, f, doc.length).startLine, 3);
         assert.strictEqual(extendSelection(3, f, doc.length).endLine, 3);
     });
+
+    // Checks what is selected from each of the given lines: by default, that line only.
+    const selects = (doc: string[], lines: number[], startLine?: number, endLine = startLine) => {
+        for (const line of lines) {
+            const selected = extendSelection(line, (i) => doc[i], doc.length);
+            const expected = { startLine: startLine ?? line, endLine: endLine ?? line };
+            assert.deepStrictEqual(selected, expected, `${line}: ${doc.join('\n')}`);
+        }
+    };
+    // A block whose first line used to look like it ends in an operator and a comment (#2049).
+    const block = (...lines: string[]) => ['test_that("works (#123)", {', ...lines, '})'];
+    const js = ["js <- 'if (", '  document.querySelector("main > #panel")) {', '  render();', "}'"];
+
+    test('a # in a string does not join the first statement of a block to it', () => {
+        const doc = block('  x <- f(', '    1', '  )', '  expect_equal(x, 1)');
+        selects(doc, [1, 2, 3], 1, 3);
+        selects(doc, [4]);
+        selects(doc, [0, 5], 0, 5);
+
+        const fn = ['f <- function(x, sep = ", #") {', '  # note', '  paste(x,', '    sep)', '}'];
+        selects(fn, [1, 2, 3], 1, 3);
+        selects(fn, [0, 4], 0, 4);
+        selects(block('  if (x == "(#") {', '    a()', '  }', '  b()'), [2]);
+        selects(['x <-', '  f("a (#1)", {', '    y <- 1', '    z <- 2', '  })'], [2]);
+        for (const header of [
+            'test_that("escaped \\" (#1)", {',
+            'test_that("comment (#1)", { # don\'t',
+            'test_that("spaces (#1)", {  \t',
+            'test_that(paste("names (#1)", `n"`), {',
+            'test_that(r"|bars (#1) \\" " |", {',
+            'test_that(r"((#1) " )" %#% r"( " )", {',
+        ]) {
+            selects([header, '  x <- f(', '    1)', '  y <- 2', '})'], [1, 2], 1, 2);
+        }
+        // From the third review of #2050: code still being typed below the block changes nothing.
+        selects([...block('  x <- 1'), 'later <- "'], [1]);
+    });
+
+    test('a { in a string or a comment does not open a block', () => {
+        // From the first two reviews of #2050.
+        selects(['css <- "div > #panel {', '  color: red; }"', 'x <- 1'], [0, 1], 0, 1);
+        selects(js, [2, 3], 0, 3);
+        const css = ["css <- 'svg path,", '  svg [fill="url(#gradient)"] {', "  stroke: red; }'"];
+        selects(css, [0, 1, 2], 0, 2);
+        selects(["code <- 'x +", '  f(sep = ", #") {', '  a()', '  b()', "}'"], [2], 0, 4);
+        selects(['x <- { "div > #panel {', '  color: red;"', '}'], [1], 0, 2);
+        // Nor where a string or a call above is still being typed.
+        selects(["x <- 'unclosed", ...css], [1], 1, 3);
+        selects(["x <- 'unclosed +", ...js], [3], 0, 4);
+        const call = ['f <- function(sep = ", #") {', '  (', '  x <- r"({")"', '}', 'g("}", { # {'];
+        selects(call, [2], 0, 4);
+        // In R Markdown, the quotes in the prose around a chunk do not count.
+        const rmd = ["Don't", '```{r}', ...block('  x <- 1'), ...js, '```', "It's done."];
+        selects(rmd, [3]);
+        selects(rmd, [7], 5, 8);
+        // From an outside review: the body of an `if` is not a block here.
+        selects(['{', '  if', '    (x == r"(^#")") # {', '    y', '}'], [3], 2, 4);
+    });
+
+    test('strings and comments do not join the statements of a block', () => {
+        // From the fourth, fifth and sixth reviews of #2050.
+        const write = '  writeLines(p, path)';
+        selects(block('  p <- "^#"', write, '  q <- r"(^")"'), [1, 2, 3]);
+        selects(block('  p <- r"(^")"', write, '  q <- r"(^#\\s*")"'), [1, 2, 3]);
+        selects(block('  f <- function(x) (x + 1)', write, '  q <- r"(^")"'), [1, 2, 3]);
+        // The same where the old scan does not give up.
+        selects(block('  p <- "^#"', write), [1, 2]);
+        selects(block('  p <- r"-(a)"-#")-"', write), [1, 2]);
+    });
+
+    test('a statement in a block goes on where R says it does', () => {
+        // From the fifth review of #2050: an `if` without its body, or the body without the `if`,
+        // changes what runs. Each of these goes on to a second line, and no further.
+        for (const first of [
+            'if (grepl("^#", x))',
+            'while (grepl("^#", x)) # note',
+            'for (i in c("^#", x))',
+            'f <- function(x, sep = "(#")',
+            'f <- \\(x, sep = "(#")',
+            'if (x) y <- "(#" else',
+            'x[["(#"]]@',
+            'x <- "(#" + # note',
+        ]) {
+            selects(block(`  ${first}`, '    y', '  z <- 1'), [1, 2], 1, 2);
+        }
+        selects(block('  repeat', '    y', '  z <- 1'), [1], 1, 2);
+        selects(block('  for (`a (#1)` in', '    y', '  ) f(x)', '  z <- 1'), [1, 2, 3], 1, 3);
+        // From the sixth review of #2050: a body in parentheses is not another header.
+        for (const whole of ['f <- function(x) (x + 1)', 'if (x) (y)', 'for (i in x) (y)']) {
+            selects(block(`  ${whole}`, '  writeLines("a", path)'), [1, 2]);
+        }
+        // An `else` belongs to the `if` above, but not a name that begins with it.
+        const braces = ['  if (x == "(#") {', '    a()', '  }', '', '  # note', '  else b()'];
+        selects(block(...braces, '  z <- 1'), [1, 3], 1, 6);
+        selects(block('  if (grepl("^#", x)) a()', '  else b()'), [1], 1, 2);
+        selects(block('  if (grepl("^#", x)) a()', '  else.x <- 1'), [1]);
+        selects(block('  if (grepl("^#", x)) a()', '  else\u00e9 <- 1'), [1]);
+    });
+
+    test('nothing outside the old selection is read or selected', () => {
+        const readsOf = (doc: string[], line: number) => {
+            const read: number[] = [];
+            extendSelection(line, (i) => (read.push(i), doc[i]), doc.length);
+            return read;
+        };
+        const below = Array.from({ length: 200 }, () => 'x <- 1');
+        // From the third and sixth reviews of #2050, and with a string still being typed.
+        assert.ok(Math.max(...readsOf([...block('  x <- 1'), ...below], 1)) <= 2);
+        assert.ok(Math.max(...readsOf([...js, ...below], 2)) <= 3);
+        assert.ok(Math.max(...readsOf([...block('  x <- "a'), ...below], 1)) <= 2);
+        // From an outside review: the end of this string looks like the start of another one.
+        const code = ["s <- '", '  f("(#1)", {', '    x <- c(', '      1,', "'", "x <- ')+#'", 'y'];
+        selects(code, [3, 4], 1, 4);
+        // Where the old scan is not misled, its lines are read once.
+        assert.ok(readsOf(block(...below), 201).length < 210);
+        assert.ok(readsOf([...below.map(() => 'x |>'), 'f()'], 100).length < 210);
+    });
 });
