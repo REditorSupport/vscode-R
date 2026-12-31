@@ -30,8 +30,8 @@ importers:
         specifier: ^5.5.0
         version: 5.5.0
       tar:
-        specifier: 8.1.9
-        version: 8.1.9
+        specifier: 8.2.2
+        version: 8.2.2
       vscode-jsonrpc:
         specifier: 10.0.2
         version: 10.0.2
@@ -2507,8 +2507,8 @@ packages:
     resolution: {integrity: sha512-uxc/zpqFg6x7C8vOE7lh6Lbda8eEL9zmVm/PLeTPBRhh1xCgdWaQ+J1CUieGpIfm2HdtsUpRv+HshiasBMcc6A==}
     engines: {node: '>=6'}
 
-  tar@8.1.9:
-    resolution: {integrity: sha512-Plyss5boVYRxjz6MJKWsEvXdCsIHqIheY/E/ZqbNIbsPhh0IBIvfumnSHzjeZT3tNV3k5+37+YR5sGoFi9ZIBg==}
+  tar@8.2.2:
+    resolution: {integrity: sha512-SD0n5qq4mQyn/g6I2TpxzUPzMiCquZOH2E6dRmJ/E9PfV6XFz9Al2lKnGjFIBEVG69k8xnkBCmw+RmD1y7M90w==}
     engines: {node: '>=22'}
 
   test-exclude@8.0.0:
@@ -4801,7 +4801,7 @@ snapshots:
 
   tapable@2.3.3: {}
 
-  tar@8.1.9: {}
+  tar@8.2.2: {}
 
   test-exclude@8.0.0:
     dependencies:
