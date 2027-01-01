@@ -2840,7 +2840,7 @@
     "sinon": "^22.1.0",
     "typescript": "~7.0.2",
     "oxlint": "^1.97.0",
-    "oxlint-tsgolint": "~7.0.2009"
+    "oxlint-tsgolint": "~7.1.2000"
   },
   "dependencies": {
     "@vscode/codicons": "0.0.46-24",
