@@ -2838,7 +2838,7 @@
     "ovsx": "^1.5.0",
     "oxfmt": "0.84.0",
     "sinon": "^22.1.0",
-    "typescript": "~7.0.2",
+    "typescript": "~7.1.2",
     "oxlint": "^1.97.0",
     "oxlint-tsgolint": "~7.0.2009"
   },
