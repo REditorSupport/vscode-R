@@ -1227,7 +1227,7 @@ export class TreeAdapter {
 
     constructor(
         public descriptor: JdvDescriptor,
-        private readonly title: string,
+        title: string,
     ) {
         this.nodes.set('[]', {
             path: [],
